@@ -59,6 +59,127 @@ var funcMap = template.FuncMap{
 		}
 		return "\"" + s + "\""
 	},
+	// "raw" function hints to ConvertBody that the supplied value must be
+	// emitted as a raw array of bytes rather than its string representation.
+	// The bytes are base64-encoded and wrapped with sentinel markers that
+	// ConvertBody recognises and replaces with the decoded raw bytes.
+	"raw": rawFunc,
+}
+
+// Sentinel markers used by the "raw" template function to delimit a
+// base64-encoded payload that ConvertBody must replace with the decoded
+// raw bytes. The markers contain NUL bytes so they are extremely unlikely
+// to appear in normal template output.
+const (
+	rawBytesMarkerStart = "\x00__RAW_BYTES_BEGIN__\x00"
+	rawBytesMarkerEnd   = "\x00__RAW_BYTES_END__\x00"
+)
+
+// rawFunc encodes the supplied value as a base64 payload wrapped with the
+// raw-bytes sentinel markers so ConvertBody can substitute the decoded
+// bytes verbatim into the output. When the input is an array/slice of
+// positive numeric values (e.g. produced by `tensor "UINT8" ...`), each
+// element is converted to its corresponding byte value (0-255) before the
+// payload is encoded.
+func rawFunc(v any) (string, error) {
+	data, err := toRawBytes(v)
+	if err != nil {
+		return "", err
+	}
+	return rawBytesMarkerStart + base64.StdEncoding.EncodeToString(data) + rawBytesMarkerEnd, nil
+}
+
+// toRawBytes coerces the supplied value into a []byte. Byte slices, strings
+// and streams.Event are passed through directly. Numeric slices are
+// converted element-wise, requiring each value to be a non-negative integer
+// in the [0, 255] range.
+func toRawBytes(v any) ([]byte, error) {
+	switch val := v.(type) {
+	case nil:
+		return nil, nil
+	case []byte:
+		return val, nil
+	case string:
+		// If the string looks like a JSON array of numbers (e.g. from
+		// tensor), decode it element-wise into bytes.
+		if len(val) > 1 && val[0] == '[' {
+			var arr []float64
+			if err := json.Unmarshal([]byte(val), &arr); err == nil {
+				out := make([]byte, len(arr))
+				for i, n := range arr {
+					b, err := numericToByte(n, i)
+					if err != nil {
+						return nil, err
+					}
+					out[i] = b
+				}
+				return out, nil
+			}
+		}
+		return []byte(val), nil
+	case streams.Event:
+		return val.GetBody(), nil
+	case []any:
+		out := make([]byte, len(val))
+		for i, elem := range val {
+			n, ok := toFloat64(elem)
+			if !ok {
+				return nil, fmt.Errorf("raw: element at index %d has unsupported type %T", i, elem)
+			}
+			b, err := numericToByte(n, i)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = b
+		}
+		return out, nil
+	default:
+		return []byte(fmt.Sprintf("%v", val)), nil
+	}
+}
+
+func numericToByte(n float64, idx int) (byte, error) {
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, fmt.Errorf("raw: value %v at index %d is not a finite number", n, idx)
+	}
+	if n != math.Trunc(n) {
+		return 0, fmt.Errorf("raw: value %v at index %d is not an integer", n, idx)
+	}
+	if n < 0 || n > 255 {
+		return 0, fmt.Errorf("raw: value %v at index %d is out of byte range [0,255]", n, idx)
+	}
+	return byte(n), nil
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
 }
 
 func base64Encode(data []byte) string {
@@ -285,7 +406,7 @@ func float16ToFloat32(bits uint16) float32 {
 // Convert serialises in to JSON and decodes it into out. Decoding rejects
 // unknown fields so that misspelled or unsupported configuration keys are
 // surfaced to the caller instead of being silently ignored.
-func Convert(in, out interface{}) error {
+func Convert(in, out any) error {
 	data, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -387,7 +508,41 @@ func ConvertBody(in any, t *template.Template) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []byte(sb.String()), nil
+	return decodeRawBytesMarkers(sb.String())
+}
+
+// decodeRawBytesMarkers scans the rendered template output for raw-bytes
+// sentinel markers emitted by the "raw" template function and replaces
+// each marked span with the corresponding decoded byte payload. Content
+// outside the markers is preserved verbatim, so mixed textual and binary
+// output is supported.
+func decodeRawBytesMarkers(s string) ([]byte, error) {
+	if !strings.Contains(s, rawBytesMarkerStart) {
+		return []byte(s), nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(s))
+	for {
+		start := strings.Index(s, rawBytesMarkerStart)
+		if start < 0 {
+			out.WriteString(s)
+			break
+		}
+		out.WriteString(s[:start])
+		rest := s[start+len(rawBytesMarkerStart):]
+		end := strings.Index(rest, rawBytesMarkerEnd)
+		if end < 0 {
+			return nil, fmt.Errorf("raw: unterminated raw-bytes marker in template output")
+		}
+		encoded := rest[:end]
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("raw: failed to decode raw-bytes payload: %w", err)
+		}
+		out.Write(decoded)
+		s = rest[end+len(rawBytesMarkerEnd):]
+	}
+	return out.Bytes(), nil
 }
 
 // convert string representation of

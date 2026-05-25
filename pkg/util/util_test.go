@@ -631,3 +631,123 @@ func makeFloat64Bytes(values []float64) []byte {
 	}
 	return b
 }
+
+// Tests for the "raw" template function
+
+func TestTemplateFunc_Raw_ByteSlice(t *testing.T) {
+	ctx := context.Background()
+	input := []byte{0x48, 0x65, 0x6c, 0x6c, 0x6f} // "Hello"
+	event := streams.NewEventFrom(ctx, input)
+
+	tmpl, err := util.BuildTemplate(`{{. | raw}}`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	result, err := util.ConvertBody(event, tmpl)
+	if err != nil {
+		t.Fatalf("ConvertBody failed: %v", err)
+	}
+	if string(result) != "Hello" {
+		t.Errorf("expected %q, got %q", "Hello", string(result))
+	}
+}
+
+func TestTemplateFunc_Raw_NumericArray(t *testing.T) {
+	// When the template produces a numeric array (e.g. from tensor), raw
+	// should convert each element to a byte and produce the binary output.
+	ctx := context.Background()
+	// UINT8 bytes [72, 105] -> tensor produces []int{72, 105} -> raw -> []byte("Hi")
+	input := []byte{72, 105}
+	event := streams.NewEventFrom(ctx, input)
+
+	tmpl, err := util.BuildTemplate(`{{. | tensor "UINT8" | raw}}`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	result, err := util.ConvertBody(event, tmpl)
+	if err != nil {
+		t.Fatalf("ConvertBody failed: %v", err)
+	}
+	if string(result) != "Hi" {
+		t.Errorf("expected %q, got %q", "Hi", string(result))
+	}
+}
+
+func TestTemplateFunc_Raw_StringInput(t *testing.T) {
+	tmpl, err := util.BuildTemplate(`{{"hello" | raw}}`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	result, err := util.ConvertBody([]byte("unused"), tmpl)
+	if err != nil {
+		t.Fatalf("ConvertBody failed: %v", err)
+	}
+	if string(result) != "hello" {
+		t.Errorf("expected %q, got %q", "hello", string(result))
+	}
+}
+
+func TestTemplateFunc_Raw_MixedOutput(t *testing.T) {
+	ctx := context.Background()
+	input := []byte{0x41, 0x42} // "AB"
+	event := streams.NewEventFrom(ctx, input)
+
+	tmpl, err := util.BuildTemplate(`prefix-{{. | raw}}-suffix`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	result, err := util.ConvertBody(event, tmpl)
+	if err != nil {
+		t.Fatalf("ConvertBody failed: %v", err)
+	}
+	expected := "prefix-AB-suffix"
+	if string(result) != expected {
+		t.Errorf("expected %q, got %q", expected, string(result))
+	}
+}
+
+func TestTemplateFunc_Raw_BinaryPreservation(t *testing.T) {
+	// Verify that non-printable bytes survive the round-trip faithfully.
+	ctx := context.Background()
+	input := []byte{0x00, 0xFF, 0x01, 0xFE}
+	event := streams.NewEventFrom(ctx, input)
+
+	tmpl, err := util.BuildTemplate(`{{. | raw}}`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	result, err := util.ConvertBody(event, tmpl)
+	if err != nil {
+		t.Fatalf("ConvertBody failed: %v", err)
+	}
+	if len(result) != len(input) {
+		t.Fatalf("length mismatch: expected %d, got %d", len(input), len(result))
+	}
+	for i := range input {
+		if result[i] != input[i] {
+			t.Errorf("byte %d: expected 0x%02X, got 0x%02X", i, input[i], result[i])
+		}
+	}
+}
+
+func TestTemplateFunc_Raw_OutOfRange(t *testing.T) {
+	// Tensor UINT16 produces values > 255; raw should reject them.
+	ctx := context.Background()
+	input := makeUint16Bytes([]uint16{300, 400})
+	event := streams.NewEventFrom(ctx, input)
+
+	tmpl, err := util.BuildTemplate(`{{. | tensor "UINT16" | raw}}`, "test")
+	if err != nil {
+		t.Fatalf("failed to build template: %v", err)
+	}
+
+	_, err = util.ConvertBody(event, tmpl)
+	if err == nil {
+		t.Fatalf("expected error for out-of-range values, got nil")
+	}
+}

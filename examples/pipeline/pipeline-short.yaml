@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://localhost:1984/api/stream.mjpeg?src=example"
+    frame_interval: 10    
+    read_timeout: 10
+
+outputs:
+  - kind: "folder"
+    enabled: false
+    spec:
+      folder_path: "./output/anonymized_frames"
+      filename_pattern: "frame_{timestamp_ms}_{counter}.jpg"
+
+  - output:
+    kind: "mjpeg"
+    enabled: true
+    spec:
+      port: 7777
+      path: "/stream"
+
+
+flow:
+  type: "sequence"
+  name: "vqa-pipeline"
+  nodes:
+    - type: "service"
+      name: "anon-service"
+      config:
+        kind: "openinference"
+        spec:
+          address: "localhost:9000"
+          model_name: "haar_face_cascade"
+          num_instances: 4  
+          timeout: 10   
+          params:
+            method: "blur"
+            blur_factor: 75
+            draw_boxes: false
+            store_files: false
+
+          input_tensor_spec:
+            - name: "image"
+              datatype: "UINT8"
+              shape: [-1, -1]
+          
+          output_tensor_spec:
+            - name: "image"
+              datatype: "UINT8"
+              shape: [-1, -1]
+          output_template: |
+            {{. | jp "$.outputs[0].data" | raw}}                    

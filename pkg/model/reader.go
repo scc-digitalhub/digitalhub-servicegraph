@@ -90,10 +90,11 @@ func (r *Reader) ReadYAMLWithParams(reader io.Reader, params map[string]string) 
 // applyParams applies parameter overrides to the raw graph map.
 // Each key uses the syntax:
 //
-//	input.<spec-subpath>       → input.spec.<subpath>
-//	output.<spec-subpath>      → output.spec.<subpath>
-//	error.<spec-subpath>       → error.spec.<subpath>
-//	<node-name>.<spec-subpath> → find named node's config.spec.<subpath>
+//	input.<spec-subpath> 		       → input.spec.<subpath>
+//	output.<spec-subpath> 		       → output.spec.<subpath>
+//	outputs.<kind>.<spec-subpath>      → outputs.<kind>.spec.<subpath>
+//	error.<spec-subpath>       		   → error.spec.<subpath>
+//	<node-name>.<spec-subpath>  	   → find named node's config.spec.<subpath>
 func applyParams(raw map[string]any, params map[string]string) error {
 	nodeSpecs, err := collectNodeSpecs(raw)
 	if err != nil {
