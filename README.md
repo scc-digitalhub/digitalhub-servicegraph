@@ -532,6 +532,36 @@ output_template: "{\"values\": {{. | tensor \"UINT8\"}}}"
 - Data length must be a multiple of the element size
 - BYTES and UINT8 produce the same output
 
+#### raw - Raw Bytes Output
+
+Instructs the template engine to emit the value as a raw array of bytes rather than its string representation. This is essential when a pipeline must forward binary payloads (images, audio, serialised tensors, etc.) without converting them to text.
+
+When the input is a JSON array of numbers (e.g. produced by `tensor`), each element is interpreted as an unsigned byte value in the `[0, 255]` range and converted back to the corresponding byte. Byte slices, strings, and `streams.Event` values are passed through directly.
+
+**Signature:** `raw(v any) string`
+
+**Parameters:**
+- `v` (any): The value to emit as raw bytes — can be `[]byte`, `string`, `streams.Event`, or a JSON numeric array string
+
+**Returns:** A sentinel-wrapped payload that `ConvertBody` decodes into the original bytes
+
+**Examples:**
+```yaml
+# Forward an event body as raw bytes (e.g. a JPEG frame)
+output_template: "{{. | raw}}"
+
+# Reconstruct binary data from a UINT8 tensor
+output_template: "{{. | tensor \"UINT8\" | raw}}"
+
+# Combine with JSONPath to extract and emit raw data
+output_template: "{{. | jp \"$.binary_field\" | raw}}"
+```
+
+**Notes:**
+- Values outside the `[0, 255]` range, non-integer floats, and `NaN`/`Inf` produce a template error
+- The output of `raw` can be mixed with text in the same template; only the marked spans are replaced with binary data
+- When used without `tensor`, the input is treated as literal bytes (no numeric conversion)
+
 ### Combining Functions
 
 Functions can be chained using pipes for complex transformations:
