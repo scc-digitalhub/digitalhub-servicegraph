@@ -494,3 +494,25 @@ func TestRTSPSourceProcessor_Convert_InvalidSpec(t *testing.T) {
 		t.Fatalf("expected error for invalid spec, got nil")
 	}
 }
+
+// Validate and Convert share one configuration entry point: defaults are
+// applied and invalid values are rejected in both.
+func TestParseConfiguration_DefaultsAndValidation(t *testing.T) {
+	conf, err := parseConfiguration(map[string]any{"url": "rtsp://camera/live", "media_type": "video"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.FrameInterval != 1 || conf.JPEGQuality != 80 || conf.RetryBackoff != 1000 {
+		t.Errorf("defaults not applied: %+v", conf)
+	}
+	for name, spec := range map[string]map[string]any{
+		"missing url":      {"media_type": "video"},
+		"bad media type":   {"url": "rtsp://camera/live", "media_type": "text"},
+		"negative retries": {"url": "rtsp://camera/live", "media_type": "audio", "max_retries": -1},
+		"unknown key":      {"url": "rtsp://camera/live", "media_type": "audio", "retry_backoff_ms": 10},
+	} {
+		if _, err := parseConfiguration(spec); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

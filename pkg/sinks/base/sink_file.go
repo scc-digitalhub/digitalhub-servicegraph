@@ -122,24 +122,28 @@ type FileProcessor struct {
 }
 
 func (c *FileProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(output.Spec, conf)
+	conf, err := parseFileConfiguration(output.Spec)
 	if err != nil {
 		return nil, err
 	}
-	src := NewFileSink(conf.FileName)
-	return src, nil
+	return NewFileSink(conf.FileName), nil
 }
 
 func (c *FileProcessor) Validate(spec model.OutputSpec) error {
+	_, err := parseFileConfiguration(spec.Spec)
+	return err
+}
+
+// parseFileConfiguration is the single entry point turning a sink spec into
+// a Configuration (strict decode and validation), shared by Validate and
+// Convert.
+func parseFileConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.FileName == "" {
-		return fmt.Errorf("file_name is required for file sink")
+		return nil, fmt.Errorf("file_name is required for file sink")
 	}
-	return nil
+	return conf, nil
 }

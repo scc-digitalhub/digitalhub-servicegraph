@@ -71,6 +71,32 @@ func SplitMulti(outlet streams.Outlet, count int, predicate func(in any) int) []
 	return cond
 }
 
+// Route splits the stream into count flows. For every element, route returns
+// the index of the flow that receives it and the element to send there, which
+// may differ from the input (for example an error event replacing an element
+// that cannot be routed). An index outside [0, count) discards the element.
+func Route(outlet streams.Outlet, count int, route func(in any) (int, any)) []streams.Flow {
+	flows := make([]streams.Flow, count)
+	for i := range flows {
+		flows[i] = NewPassThrough()
+	}
+	// The goroutine reads its own copy: callers may overwrite the returned slice.
+	targets := append([]streams.Flow(nil), flows...)
+
+	go func() {
+		for element := range outlet.Out() {
+			if i, out := route(element); i >= 0 && i < count {
+				targets[i].In() <- out
+			}
+		}
+		for _, target := range targets {
+			close(target.In())
+		}
+	}()
+
+	return flows
+}
+
 // FanOut creates a number of identical flows from the single outlet.
 // This can be useful when writing to multiple sinks is required.
 func FanOut(outlet streams.Outlet, magnitude int) []streams.Flow {
@@ -279,7 +305,16 @@ func newMergedEvent(ctx context.Context, body []byte, contentType string) stream
 	return event
 }
 
+// Concat merges branch results into one event. Entries that are nil (a branch
+// that did not contribute) are skipped.
 func Concat(values []any) streams.Event {
+	present := make([]any, 0, len(values))
+	for _, v := range values {
+		if v != nil {
+			present = append(present, v)
+		}
+	}
+	values = present
 	if len(values) == 0 {
 		return streams.NewEventFrom(context.TODO(), "")
 	}
@@ -352,6 +387,11 @@ func concatWithTemplate(values []any, tmpl *template.Template) (streams.Event, e
 
 		// Extract content based on type
 		switch v := value.(type) {
+		case nil:
+			// A branch that did not contribute keeps its position, as an
+			// empty object, so the template can still index branches.
+			concatenatedData = append(concatenatedData, map[string]any{})
+			continue
 		case streams.Event:
 			data = v.GetBody()
 		case []byte:

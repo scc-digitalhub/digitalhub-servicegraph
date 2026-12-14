@@ -47,7 +47,7 @@ func (s *HTTPSource) init(factory sources.FlowFactory, handleHttp func(w http.Re
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	// Create server with timeouts
-	serverPort := fmt.Sprintf(":%d", s.Conf.Port)
+	serverPort := net.JoinHostPort(s.Conf.Host, strconv.Itoa(s.Conf.Port))
 
 	mux := http.NewServeMux()
 	withOtel := util.IsOTelTracingEnabled()
@@ -201,6 +201,10 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
+	// Give the event its ID now (rather than when it enters the flow) so every
+	// reply, including a timeout, can tell the caller which event it was.
+	streams.Admit(event)
+	w.Header().Set(streams.EventIDHeader, string(event.GetID()))
 	util.AddRequestToSpan(r.Context(), event.GetBody(), event.GetContentType())
 
 	// Send data for processing
@@ -324,6 +328,10 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The acknowledgement tells the caller the ID under which the event is
+	// processed (and under which a failure would appear in the error log).
+	streams.Admit(event)
+	w.Header().Set(streams.EventIDHeader, string(event.GetID()))
 	util.AddRequestToSpan(spanCtx, event.GetBody(), event.GetContentType())
 
 	// Send data for processing

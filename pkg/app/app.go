@@ -98,10 +98,12 @@ func NewApp(graph model.Graph) (*App, error) {
 }
 
 func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) {
-	// Count every event entering the flow.
+	// Every event entering the flow is counted and admitted: it gets its ID
+	// and a snapshot of the original request (see streams.Admit) before any
+	// node sees it.
 	counted := source.Via(flow.NewMap(func(e any) any {
 		metricEventsIn.Add(1)
-		return e
+		return streams.Admit(e)
 	}, 1))
 
 	f, err := generateFlow(counted, a.graph.Flow)
@@ -155,56 +157,71 @@ func generateFlow(outlet streams.Source, node *model.Node) (streams.Flow, error)
 		}
 		return f, nil
 	case model.Ensemble:
-		// The slice returned by FanOut is read by its distributing goroutine,
-		// so the branch outputs are collected in a separate slice: storing
-		// them back into fanOut would race with that goroutine and make it
-		// deliver events straight to the end of each branch.
-		fanOut := flow.FanOut(outlet, len(node.Nodes))
+		spec, err := flow.ParseEnsembleSpec(node.Config.Spec)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, len(node.Nodes))
+		for i := range node.Nodes {
+			names[i] = node.Nodes[i].Name
+		}
+		// The ensemble joins branch results by event ID, so branches may
+		// reorder or delay their outputs without mixing up events.
+		ensemble := flow.NewEnsemble(outlet, len(node.Nodes), spec.MergeFunction(), spec, names)
 		branches := make([]streams.Flow, len(node.Nodes))
 		for i := range node.Nodes {
-			f, err := generateFlow(fanOut[i], &node.Nodes[i])
+			f, err := generateFlow(ensemble.Branch(i), &node.Nodes[i])
 			if err != nil {
 				return nil, err
 			}
 			branches[i] = f
 		}
-		spec := node.Config.Spec
-		return flow.ZipWith(flow.MergeFunctionFromSpec(spec), branches...), nil
+		return ensemble.Join(branches...), nil
 	case model.Switch:
-		var conditions []jp.Expr
+		// A branch without a condition is the default branch: it receives the
+		// events that match no condition.
+		n := len(node.Nodes)
+		conditions := make([]jp.Expr, n)
+		defaultBranch := -1
 		for i := range node.Nodes {
-			x := node.Nodes[i].ConditionExpression()
-			conditions = append(conditions, x)
+			if node.Nodes[i].Condition == "" {
+				defaultBranch = i
+				continue
+			}
+			conditions[i] = node.Nodes[i].ConditionExpression()
 		}
-		splitFlows := flow.SplitMulti(outlet, len(node.Nodes), func(in any) int {
-			// Error events bypass condition evaluation so they propagate to the
-			// default branch and on to the graph-level ErrorFilter unchanged.
-			if ev, ok := in.(streams.Event); ok && ev.GetStatus() >= 400 {
-				return len(conditions) - 1
+		switchName := node.Name
+		// Flow n is a bypass around the branches, for events no branch should
+		// process: error events from upstream and events that match nothing.
+		routed := flow.Route(outlet, n+1, func(in any) (int, any) {
+			if streams.IsError(in) {
+				return n, in
 			}
 			for i, condition := range conditions {
-				res, err := util.EvaluateJSONPathOnExpr(in, condition)
-				if err != nil {
+				if condition == nil {
 					continue
 				}
-				if len(res) > 0 {
-					return i
+				if res, err := util.EvaluateJSONPathOnExpr(in, condition); err == nil && len(res) > 0 {
+					return i, in
 				}
 			}
-			// default to last flow if no condition matches
-			return len(conditions) - 1
+			if defaultBranch >= 0 {
+				return defaultBranch, in
+			}
+			parent, _ := in.(streams.Event)
+			err := fmt.Errorf("switch %q: the event matches no branch condition and there is no default branch", switchName)
+			return n, streams.NewErrorEventFrom(parent, err, http.StatusUnprocessableEntity)
 		})
-		// As for the ensemble: keep the branch outputs out of the slice the
-		// splitting goroutine reads from.
-		branches := make([]streams.Flow, len(node.Nodes))
+		outputs := make([]streams.Flow, n+1)
 		for i := range node.Nodes {
-			f, err := generateFlow(splitFlows[i], &node.Nodes[i])
+			f, err := generateFlow(routed[i], &node.Nodes[i])
 			if err != nil {
 				return nil, err
 			}
-			branches[i] = f
+			outputs[i] = f
 		}
-		return flow.Merge(branches...), nil
+		outputs[n] = routed[n]
+		return flow.Merge(outputs...), nil
 	case model.Service:
 		converter, err := nodes.RegistrySingleton.GetConverter(node.Config.Kind)
 		if err != nil {
@@ -490,26 +507,8 @@ func validateNode(node *model.Node) error {
 		if len(node.Nodes) < 2 {
 			return fmt.Errorf("ensemble node must have at least two child nodes")
 		}
-		spec := node.Config.Spec
-		if spec == nil {
-			return fmt.Errorf("ensemble node must have merge_mode in config spec")
-		}
-		mergeMode, ok := spec["merge_mode"].(string)
-		if !ok {
-			return fmt.Errorf("ensemble node must have merge_mode in config spec")
-		}
-
-		if model.MergeMode(mergeMode) != model.MergeModeConcat && model.MergeMode(mergeMode) != model.MergeModeConcatTemplate {
-			return fmt.Errorf("ensemble node must have a valid merge mode")
-		}
-		if model.MergeMode(mergeMode) == model.MergeModeConcatTemplate {
-			tmpl, ok := spec["template"].(string)
-			if !ok {
-				return fmt.Errorf("ensemble node with concat_template merge mode must have template in config spec")
-			}
-			if _, err := flow.BuildConcatTemplate(tmpl); err != nil {
-				return fmt.Errorf("ensemble node has an invalid template: %w", err)
-			}
+		if _, err := flow.ParseEnsembleSpec(node.Config.Spec); err != nil {
+			return err
 		}
 		for i := range node.Nodes {
 			if err := validateNode(&node.Nodes[i]); err != nil {
@@ -519,6 +518,15 @@ func validateNode(node *model.Node) error {
 	case model.Switch:
 		if len(node.Nodes) < 2 {
 			return fmt.Errorf("switch node must have at least two child nodes")
+		}
+		defaults := 0
+		for i := range node.Nodes {
+			if node.Nodes[i].Condition == "" {
+				defaults++
+			}
+		}
+		if defaults > 1 {
+			return fmt.Errorf("switch node can have at most one branch without a condition (the default branch), found %d", defaults)
 		}
 		for i := range node.Nodes {
 			if node.Nodes[i].Condition != "" {

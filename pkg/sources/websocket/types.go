@@ -18,8 +18,12 @@ const (
 )
 
 type Configuration struct {
-	Port     int `json:"port"`
-	Capacity int `json:"capacity"`
+	// Host is the address to listen on (an IP address or host name). Empty
+	// (the default) listens on all interfaces; "127.0.0.1" accepts local
+	// connections only.
+	Host     string `json:"host,omitempty"`
+	Port     int    `json:"port"`
+	Capacity int    `json:"capacity"`
 }
 
 type SocketEvent struct {

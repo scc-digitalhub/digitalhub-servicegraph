@@ -89,13 +89,15 @@ docker-compose up --build
 ```
 
 This starts:
-- VQA service on port 8000
-- Service graph with MJPEG processing
+- the VQA service as a PyTriton server (HTTP on port 8000, gRPC on port 8001)
+- a sample video source (go2rtc) serving the MJPEG stream `camera` on port 1984
 
-**View captions:**
+**Run the pipeline** (from the repository root, in another terminal):
 ```bash
-docker-compose logs -f servicegraph
+./digitalhub-servicegraph examples/vqa-blip/vqa-pipeline-v2.yaml
 ```
+
+Captions are printed to standard output. `vqa-pipeline-v2.yaml` talks to the PyTriton server over the Open Inference Protocol; `vqa-pipeline.yaml` is for the HTTP service started with `./start_service.sh`.
 
 ## Project Structure
 

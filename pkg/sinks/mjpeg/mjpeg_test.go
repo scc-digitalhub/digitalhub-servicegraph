@@ -18,6 +18,7 @@ import (
 func newTestSink(t *testing.T) *MJPEGSink {
 	t.Helper()
 	conf := NewConfiguration(0, defaultPath)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	s, err := NewMJPEGSink(*conf)
 	if err != nil {
 		t.Fatalf("failed to create MJPEGSink: %v", err)

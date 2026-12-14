@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -54,7 +55,7 @@ func NewMJPEGSink(conf Configuration) (*MJPEGSink, error) {
 		logger:  logger,
 	}
 
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(conf.Port))
+	ln, err := net.Listen("tcp", net.JoinHostPort(conf.Host, strconv.Itoa(conf.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("mjpeg sink: failed to listen on port %d: %w", conf.Port, err)
 	}
@@ -264,5 +265,7 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if _, set := spec["port"]; !set {
 		port = defaultPort
 	}
-	return NewConfiguration(port, conf.Path), nil
+	withDefaults := NewConfiguration(port, conf.Path)
+	withDefaults.Host = strings.TrimSpace(conf.Host)
+	return withDefaults, nil
 }

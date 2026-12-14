@@ -2,10 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+# Host names default to localhost, so the pipeline runs from the host against
+# the services started by docker-compose.yml:
+#
+#   servicegraph examples/asr/pipeline_http.yaml
+#
+# Inside the compose network set GO2RTC_HOST=go2rtc and ASR_HOST=asr (see the
+# commented servicegraph service in docker-compose.yml).
 input:
   kind: "rtsp"
   spec:
-    url: "rtsp://go2rtc:8554/mystream"
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/mystream"
     media_type: "audio"
     audio_chunk_size: 0
     audio_processing_interval: 2000
@@ -24,7 +31,7 @@ flow:
         kind: "http"
         spec:
           # ASR service endpoint
-          url: "http://asr:8081/transcribe"
+          url: "http://${ASR_HOST:-localhost}:8081/transcribe"
           method: "POST"
           output_template: "transcription: {{ . | json }}"
 

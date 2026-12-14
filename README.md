@@ -24,6 +24,7 @@ Receives HTTP requests and converts them into stream events.
 
 **Configuration:**
 - `port` (int): Server port (default: 8080)
+- `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
 - `read_timeout` (int): Read timeout in seconds (default: 10)
 - `write_timeout` (int): Time allowed in seconds to handle a request, from reading its headers to the end of the response (default: `process_timeout` + 5). Keep it above `process_timeout`: a request that outlives `write_timeout` has its connection closed without a reply.
 - `process_timeout` (int): Processing timeout in seconds (default: 30)
@@ -48,6 +49,7 @@ Receives WebSocket messages and converts them into stream events.
 
 **Configuration:**
 - `port` (int): Server port (default: 8080)
+- `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
 - `capacity` (int): Maximum number of concurrent client connections (default: 10). Further connection attempts are rejected with HTTP 503.
 
 Clients connect to the `/ws` path. In request/reply mode (no output configured) a failed message is answered with a text message `{"status": <code>, "error": <details>}` (see [Error handling](#error-handling)).
@@ -184,6 +186,7 @@ Sends processed data via HTTP POST to a specified URL.
 - `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers
 - `parallelism` (int): Number of concurrent requests (default: 1)
+- `forward_headers` ([]string): Which headers of the original request are sent with the call; same rules as for the [HTTP service](#header-forwarding) (omitted: all; empty list: none)
 
 Failed deliveries (connection errors or a response status ≥ 400) are logged; they are not retried.
 
@@ -224,6 +227,7 @@ Exposes an HTTP endpoint that serves a live [MJPEG](https://en.wikipedia.org/wik
 **Configuration:**
 - `port` (int): TCP port the HTTP server listens on (default: `8091`; `8090` is the default of the [health endpoint](#health-endpoint))
 - `path` (string): HTTP path that serves the MJPEG stream (default: `"/stream"`)
+- `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
 
 **Usage:**
 ```yaml
@@ -336,7 +340,17 @@ Executes multiple child nodes in parallel and merges their outputs.
      -  `merge_mode` (string): Merge mode ("concat" or "concat_template")
      -  `template` (string): Go text template in case of `concat_template`. It accepts the slice of maps as input, where each map represents the JSON-structured ouputs of the corresponding branches. The [custom template functions](#custom-template-functions) are available; output is not HTML-escaped.
 
-If any branch fails (produces an event with status ≥ 400) the ensemble fails with that branch's error instead of merging; see [Error handling](#error-handling). A merge that cannot be performed (for example a branch output that is not JSON in `concat_template` mode) is an error with status 500.
+     -  `on_error` (string): What to do when a branch fails (produces an event with status ≥ 400) or produces no result: `fail_fast` (default) fails the ensemble with the error of the first failed branch; `partial` merges the branches that succeeded and fails only if none did.
+     -  `join_timeout_ms` (int): How long to wait for all branch results of one event; when it expires the missing branches count as failed (status 504 with `fail_fast`). Default: 0, no time limit.
+     -  `max_pending` (int): Maximum number of events waiting for branch results (default: 1024). When exceeded, the oldest waiting event is resolved as if its join timeout had expired.
+
+The spec is validated strictly: unknown keys are rejected at startup.
+
+Branch results are joined **by event**, not by arrival order: each event keeps its ID through every node (see [Events and correlation](#events-and-correlation)), so branches may use several `num_instances` or take different times without the results of different events being merged together. A result that arrives after its event was resolved by `join_timeout_ms` or `max_pending` is discarded.
+
+With `on_error: partial`, failed branches are left out of a `concat` merge; in a `concat_template` merge they keep their position as an empty object. The merged event carries the header `X-Ensemble-Failed-Branches` listing the names of the branches that did not contribute (add it to the HTTP source's `response_headers` to return it to the caller).
+
+A merge that cannot be performed (for example a branch output that is not JSON in `concat_template` mode) is an error with status 500. See also [Error handling](#error-handling).
 
 ### Switch Node
 Routes data to different child nodes based on conditions.
@@ -344,8 +358,27 @@ Routes data to different child nodes based on conditions.
 **Configuration:**
 - `type`: "switch"
 - `name` (string): Optional node name
-- `nodes` ([]Node): Array of child nodes with conditions
-  - Each node can have a `condition` (string): JSONPath expression
+- `nodes` ([]Node): Array of child nodes (the branches)
+  - Each node can have a `condition` (string): an expression over the JSON body of the event, for example `$.kind == "cat"`
+
+An event is sent to the **first branch whose condition matches**. A branch without a `condition` is the **default branch**: it receives the events that match no condition (including events whose body is not JSON). At most one branch may be the default; its position in the list does not matter.
+
+If no condition matches and there is no default branch, the event becomes an error with status 422 (see [Error handling](#error-handling)). Error events arriving from earlier nodes go around the switch: no branch is called for them.
+
+```yaml
+- type: "switch"
+  name: "by-kind"
+  nodes:
+    - type: "service"
+      name: "cats"
+      condition: '$.kind == "cat"'
+      config: { kind: "http", spec: { url: "http://cats:5000/classify" } }
+    - type: "service"
+      name: "everything-else"        # no condition: the default branch
+      config: { kind: "http", spec: { url: "http://generic:5000/classify" } }
+```
+
+Branches run independently, so the switch does not guarantee that events leave it in the order they arrived.
 
 ### Service Node
 Applies a specific service transformation (e.g., HTTP call, WebSocket message).
@@ -364,7 +397,9 @@ Makes HTTP requests.
 - `url` (string): Target URL
 - `method` (string): HTTP method (default: "POST")
 - `params` (map[string]string): Query parameters appended to the URL
-- `headers` (map[string]string): HTTP headers; they are added to (and override) the headers of the incoming event
+- `forward_params` ([]string): Query parameters of the original request to append to the URL as well (`"*"` for all). Not specified: none. A configured `params` entry wins over a forwarded parameter of the same name.
+- `headers` (map[string]string): HTTP headers sent with every request; they override forwarded headers of the same name
+- `forward_headers` ([]string): Which headers of the original request are passed to the service (names are case-insensitive). Omitted: all headers. An explicit empty list (`[]`): none. A list: exactly those names (`"*"` for all). See [Header forwarding](#header-forwarding).
 - `num_instances` (int): Number of concurrent instances (default: 1)
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data; applied to successful responses only
@@ -374,7 +409,34 @@ Makes HTTP requests.
 
 A response with status ≥ 400 (after retries) becomes an error event carrying the upstream status and body; a service that cannot be reached yields status 502, a timeout 504. See [Error handling](#error-handling).
 
-Hop-by-hop headers, `Content-Length` and `Accept-Encoding` of the incoming event are not forwarded to the service.
+##### Header forwarding
+
+The request sent to a service carries, in increasing order of precedence:
+
+1. The headers of the **original request** selected by `forward_headers`. They are taken from the event's origin (see [Events and correlation](#events-and-correlation)), so every node of a flow can receive the caller's headers, not only the first one. For stream sources these are the metadata headers of the source event, for example `X-Frame-Number` or `X-Audio-Sample-Rate`.
+2. `Content-Type` of the event being sent, because it describes the body: the caller's content type at the first node, the previous service's response content type afterwards.
+3. `X-Event-Id`, the ID of the event being processed (see [Events and correlation](#events-and-correlation)).
+4. The node's configured `headers`.
+
+`forward_headers` has three forms:
+
+| Setting | Headers of the original request that are forwarded |
+|---------|------------------------------------------------------|
+| not specified | all |
+| `forward_headers: []` | none |
+| `forward_headers: ["X-Tenant", "Accept"]` | only the named ones (`"*"` stands for all) |
+
+"All" includes the caller's credentials (`Authorization`, `Cookie`, API keys), and they reach **every** node that does not restrict forwarding, not only the first. Give a list, or an empty one, on nodes that call services which should not receive them:
+
+```yaml
+spec:
+  url: "http://third-party-model:5000/predict"
+  forward_headers: []                # nothing from the caller
+  headers:
+    Authorization: "Bearer ${MODEL_API_KEY}"
+```
+
+The response headers of one service are never sent as request headers to the next (apart from `Content-Type` as described above). Connection and framing headers (`Host`, `Content-Length`, `Accept-Encoding`, `Expect`, hop-by-hop headers) are never forwarded.
 
 #### OpenInference Node
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
@@ -695,6 +757,25 @@ If a template function fails (e.g., invalid JSONPath, type mismatch), the pipeli
 - JSONPath expressions are valid
 - Data types match expected formats
 - Binary data lengths are correct multiples for tensor operations
+
+## Events and correlation
+
+Every message a source accepts becomes an **event** with:
+
+- an **ID**, unique per accepted message;
+- an **origin**: a snapshot of the request as the source received it (method, URL, headers, query parameters, timestamp).
+
+Each node answers an event with a new event (the response of its service, or an error) that keeps the ID and the origin of the event it processed. The body, headers and status change from node to node; the ID and origin do not. This is what allows:
+
+- ensembles to join the results that belong to the same event regardless of the order in which branches deliver them;
+- any node to forward the caller's original headers (see [Header forwarding](#header-forwarding));
+- error events to be traced back: the error log includes the ID of the event that failed.
+
+The ID is also visible outside Service Graph, as the `X-Event-Id` header: it is sent with every request the HTTP node and the webhook sink make, it is the request `id` of OpenInference calls, and the HTTP source returns it to the caller with every response (in asynchronous mode, with the acknowledgement). A caller reporting a problem can quote it, and service logs can be matched with the Service Graph error log.
+
+A WebSocket service node is the exception to correlation: the messages it receives from the remote service are new events, not continuations of the ones it sent, because nothing in a WebSocket stream says which message answers which. An ensemble branch that contains a WebSocket node is therefore joined by arrival order.
+
+Events are immutable: a node never modifies the event it receives, which may be shared by several ensemble branches.
 
 ## Error handling
 

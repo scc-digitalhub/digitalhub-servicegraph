@@ -212,11 +212,56 @@ func (p *RTSPSourceProcessor) RequiresOutput() bool { return true }
 
 // Convert constructs an RTSPSource from the provided InputSpec.
 func (p *RTSPSourceProcessor) Convert(input model.InputSpec) (sources.Source, error) {
-	conf := &Configuration{}
-	if err := util.Convert(input.Spec, conf); err != nil {
+	conf, err := parseConfiguration(input.Spec)
+	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(
+	return NewRTSPSource(conf), nil
+}
+
+// Validate checks that the Configuration is coherent.
+func (p *RTSPSourceProcessor) Validate(input model.InputSpec) error {
+	_, err := parseConfiguration(input.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a source spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree.
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
+	conf := &Configuration{}
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
+	}
+	if conf.URL == "" {
+		return nil, fmt.Errorf("rtsp source: 'url' is required")
+	}
+	if conf.MediaType != MediaTypeVideo && conf.MediaType != MediaTypeAudio {
+		return nil, fmt.Errorf("rtsp source: 'media_type' must be %q or %q, got %q",
+			MediaTypeVideo, MediaTypeAudio, conf.MediaType)
+	}
+	if conf.FrameInterval < 0 {
+		return nil, fmt.Errorf("rtsp source: frame_interval must be >= 0")
+	}
+	if conf.JPEGQuality < 0 || conf.JPEGQuality > 100 {
+		return nil, fmt.Errorf("rtsp source: jpeg_quality must be between 1 and 100")
+	}
+	if conf.AudioMaxSize < 0 {
+		return nil, fmt.Errorf("rtsp source: audio_max_size must be >= 0")
+	}
+	if conf.AudioProcessingInterval < 0 {
+		return nil, fmt.Errorf("rtsp source: audio_processing_interval must be >= 0")
+	}
+	if conf.AudioChunkSize < 0 {
+		return nil, fmt.Errorf("rtsp source: audio_chunk_size must be >= 0")
+	}
+	if conf.MaxRetries < 0 {
+		return nil, fmt.Errorf("rtsp source: max_retries must be >= 0")
+	}
+	if conf.RetryBackoff < 0 {
+		return nil, fmt.Errorf("rtsp source: retry_backoff must be >= 0")
+	}
+	return NewConfiguration(
 		conf.URL,
 		conf.MediaType,
 		WithFrameInterval(conf.FrameInterval),
@@ -226,34 +271,5 @@ func (p *RTSPSourceProcessor) Convert(input model.InputSpec) (sources.Source, er
 		WithAudioChunkSize(conf.AudioChunkSize),
 		WithMaxRetries(conf.MaxRetries),
 		WithRetryBackoff(conf.RetryBackoff),
-	)
-	return NewRTSPSource(conf), nil
-}
-
-// Validate checks that the Configuration is coherent.
-func (p *RTSPSourceProcessor) Validate(input model.InputSpec) error {
-	conf := &Configuration{}
-	if err := util.Convert(input.Spec, conf); err != nil {
-		return err
-	}
-	if conf.URL == "" {
-		return fmt.Errorf("rtsp source: 'url' is required")
-	}
-	if conf.MediaType != MediaTypeVideo && conf.MediaType != MediaTypeAudio {
-		return fmt.Errorf("rtsp source: 'media_type' must be %q or %q, got %q",
-			MediaTypeVideo, MediaTypeAudio, conf.MediaType)
-	}
-	if conf.FrameInterval < 0 {
-		return fmt.Errorf("rtsp source: frame_interval must be >= 0")
-	}
-	if conf.AudioMaxSize < 0 {
-		return fmt.Errorf("rtsp source: audio_max_size must be >= 0")
-	}
-	if conf.AudioProcessingInterval < 0 {
-		return fmt.Errorf("rtsp source: audio_processing_interval must be >= 0")
-	}
-	if conf.AudioChunkSize < 0 {
-		return fmt.Errorf("rtsp source: audio_chunk_size must be >= 0")
-	}
-	return nil
+	), nil
 }

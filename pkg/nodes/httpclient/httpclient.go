@@ -149,7 +149,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	// enrich message via grounding function
 	req, err := hc.conf.Ground(msg)
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, err, 500)
+		return streams.NewErrorEventFrom(msg, err, 500)
 	}
 
 	// process request body template if specified
@@ -157,7 +157,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	if req.GetBody() != nil {
 		body, err := util.ConvertBody(req.GetBody(), hc.conf.inTemplateObj)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, err, 500)
+			return streams.NewErrorEventFrom(msg, err, 500)
 		}
 		bodyReader = bytes.NewReader(body)
 		// add request body to span
@@ -189,7 +189,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 		}
 		httpReq2, err2 := http.NewRequestWithContext(rootContext, strings.ToUpper(req.GetMethod()), req.GetURL(), reqBody)
 		if err2 != nil {
-			return streams.NewErrorEvent(rootContext, err2, http.StatusInternalServerError)
+			return streams.NewErrorEventFrom(msg, err2, http.StatusInternalServerError)
 		}
 		for header, value := range req.GetHeaders() {
 			httpReq2.Header.Set(header, value)
@@ -217,7 +217,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	if lastErr != nil {
 		// No response from the upstream service: report it the way a gateway
 		// does (504 on timeout, 502 otherwise).
-		return streams.NewErrorEvent(rootContext, lastErr, transportErrorStatus(lastErr))
+		return streams.NewErrorEventFrom(msg, lastErr, transportErrorStatus(lastErr))
 	}
 
 	body := resBody
@@ -227,7 +227,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 		// error payload reach the caller / error sink.
 		body, err = util.ConvertBody(resBody, hc.conf.outTemplateObj)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, err, http.StatusInternalServerError)
+			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError)
 		}
 	}
 
@@ -240,7 +240,8 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	delete(headers, "Content-Length")
 	delete(headers, "Transfer-Encoding")
 
-	result, err := streams.NewGenericEventBuilder(rootContext).
+	// The result continues the processing of msg: same ID and origin.
+	result, err := streams.Derive(msg).
 		WithBody(body).
 		WithURL(req.GetURL()).
 		WithMethod(req.GetMethod()).
@@ -248,7 +249,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 		WithStatus(resp.StatusCode).
 		Build()
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, err, http.StatusInternalServerError)
+		return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError)
 	}
 
 	util.AddResponseToSpan(childCtx, result.GetBody(), result.GetContentType())

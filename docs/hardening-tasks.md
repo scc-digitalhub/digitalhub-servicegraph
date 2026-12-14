@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 This list tracks the work that came out of the December 2026 implementation review. It is ordered by phase; each phase states when it is done. Tick an item when its change and its regression test are merged.
 
-- Status: Phase 0 and Phase 1 are implemented, with one Phase 0 consistency item still open (see below). Phases 2–5 are not started.
+- Status: Phases 0, 1 and 2 are implemented and their follow-ups closed, apart from the few items marked open below. Phases 3–5 are not started.
 - Checks: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...` must pass; CI runs both on every pull request.
 
 ## Phase 0 — Safety net
@@ -20,7 +20,7 @@ Done when the suite is green under the race detector and every defect has a regr
 - [x] CI workflow running `gofmt`, `go vet` and `go test -race` (`.github/workflows/ci.yml`).
 - [x] Test that every documented kind is registered in the binary (`main_test.go`).
 - [x] One configuration entry point per plugin (`parseConfiguration`: strict decode, validation, defaults), used by both `Validate` and `Convert`. Done for the HTTP, WebSocket and MJPEG sources, the webhook, WebSocket and MJPEG sinks, and the HTTP, WebSocket and OpenInference nodes.
-- [ ] Apply the same entry point to the RTSP source and the file and folder sinks. They have no known defaulting defect; this is for consistency.
+- [x] The same entry point for the RTSP source and the file and folder sinks.
 
 ### Defects
 
@@ -70,14 +70,21 @@ Fixed while running them:
 - [x] `pipeline` Dockerfiles: unquoted `>=` version specifiers were parsed by the shell as output redirections.
 - [x] `video-anonymization/README.md` used a `-config` flag that the binary does not have.
 
-Open, in the examples themselves (they needed command-line overrides to run):
+Fixed afterwards, in the examples themselves (they had needed command-line overrides to run):
 
-- [ ] `asr/pipeline_http.yaml` uses the compose host names `go2rtc` and `asr`, but the `servicegraph` service is commented out in its compose file. From the host it needs `input.url=rtsp://localhost:8554/mystream asr-service.url=http://localhost:8081/transcribe`.
-- [ ] `vqa-blip/vqa-pipeline-v2.yaml` points at `localhost:9000`, while the PyTriton service of that example listens for gRPC on 8001. Neither VQA pipeline has a video source of its own: the `camera` stream must be provided.
-- [ ] `pipeline/pipeline-short.yaml` targets ports that do not match its compose file (`localhost:9000` and go2rtc on 1984, versus 9002 and 1985) and has a stray `output:` key in its `outputs` entry.
-- [ ] Output templates in the `pipeline` and `vqa-blip` examples produce invalid JSON (`"caption": [text],`): they use `jp` without `json` and leave a trailing comma.
-- [ ] `vqa-blip/docker-compose.yml` health check calls `curl`, which the image does not contain.
-- [ ] The root `.dockerignore` does not exclude `examples/`, so model and video files are copied into the image build context.
+- [x] `asr/pipeline_http.yaml` used the compose host names although the `servicegraph` service is commented out in its compose file. The host names now come from `GO2RTC_HOST` and `ASR_HOST` and default to `localhost`.
+- [x] `vqa-blip/vqa-pipeline-v2.yaml` pointed at `localhost:9000`; it now uses 8001, the gRPC port of the example's PyTriton service. The compose file gained a go2rtc service that serves the sample video as the `camera` stream both pipelines read.
+- [x] `pipeline/pipeline-short.yaml` used ports that did not match its compose file and had a stray `output:` key.
+- [x] Caption templates in `pipeline` and `vqa-blip` produced invalid JSON.
+- [x] `vqa-blip` health checks called `curl` or `requests`, neither of which the image is guaranteed to contain; they use the Python standard library.
+- [x] The root `.dockerignore` excludes `examples/`.
+
+The repaired `vqa-blip` compose setup was run end to end without overrides. The `asr` and `pipeline` edits were checked by loading the pipelines and validating the compose files, not by a new container run.
+
+### Test reliability
+
+- [x] Integration tests failed intermittently when the whole suite ran in parallel. Cause: a source listening on all interfaces can have its OS-assigned port bound again on `127.0.0.1` by a test server of another test binary (allowed on macOS), which then receives the requests. The HTTP and WebSocket sources and the MJPEG sink gained a `host` setting (bind address, default all interfaces) and the tests listen on loopback only.
+- [ ] `TestSlidingWindow/earlyStreamClosure` in `pkg/streams/flow` is timing-based and fails occasionally under load. It tests an operator inherited with the stream library that is not reachable from YAML; fix or relax it when the windowing operators are exposed (Phase 5).
 
 ## Phase 1 — Synchronous error contract
 
@@ -97,13 +104,32 @@ Regression tests: `pkg/app/contract_test.go`.
 
 ## Phase 2 — Event envelope and correlation
 
-Done when the ensemble mixing experiment yields zero mismatches and header forwarding is explicit.
+Done when the ensemble mixing experiment yields zero mismatches and header forwarding is explicit. Both hold: the experiment that merged 23 of 60 requests wrongly is now a test and reports none.
 
-- [ ] Immutable event with ID, creation timestamp and copy-on-write headers. Today `GenericEvent.GetTimestamp` returns the current time and events have no ID.
-- [ ] Ensemble joins branch outputs by event ID instead of by position. Today an ensemble with `num_instances > 1` on a branch of a long-lived flow can merge outputs of different requests.
-- [ ] Per-ensemble failure policy: `fail_fast` (current behaviour) or `partial`.
-- [ ] Explicit header-forwarding policy per node, default deny for credentials. Today the caller's `Authorization` and `Cookie` reach the first service, and that service's response headers (including `Set-Cookie`) are sent as request headers to the next.
-- [ ] Carry the original request metadata (headers, query fields) alongside the body through the flow.
+- [x] Events have an ID and a stable timestamp, and are not modified after creation: constructors copy the header and field maps, accessors return copies, header lookup is case-insensitive. Nodes build their output with `streams.Derive`, which carries the ID, origin and timestamp of the input event; error events do the same (`streams.NewErrorEventFrom`).
+- [x] Original request metadata travels with the event: `Event.GetOrigin()` returns a snapshot of the source request (method, URL, headers, query fields, timestamp), taken once when the event enters the flow (`streams.Admit`) and shared by every derived event.
+- [x] Ensemble joins branch results by event ID (`flow.Ensemble`). Results with an ID the ensemble does not know (a branch that does not derive its output, such as the WebSocket node) are still matched by arrival order.
+- [x] Per-ensemble failure policy: `on_error: fail_fast` (default) or `partial`. A partial result names the missing branches in the `X-Ensemble-Failed-Branches` header.
+- [x] An event whose branch results never all arrive no longer waits for ever: `join_timeout_ms` (off by default) and `max_pending` (default 1024) resolve it, and results arriving afterwards are discarded rather than attached to another event.
+- [x] Ensemble spec is validated strictly, like the other specs.
+- [x] Explicit header forwarding for the HTTP node and the webhook sink (`forward_headers`). Decision taken: when it is not specified all headers of the original request are forwarded, to every node; an explicit empty list forwards none; a list forwards the named ones. Response headers of one service are no longer sent as request headers to the next, except `Content-Type`, which describes the body.
+- [x] Error log entries include the event ID.
+- [x] Designer: `forward_headers` on the HTTP node; `on_error`, `join_timeout_ms` and `max_pending` on the ensemble.
+- [x] Examples re-checked after the header change: `video-anonymization`, `detections_consensus` and `asr` give the same results as before.
+
+Regression tests: `pkg/streams/envelope_test.go`, `pkg/streams/flow/ensemble_test.go`, `pkg/util/headers_test.go`, `pkg/app/correlation_test.go`.
+
+Follow-ups, with the decisions taken:
+
+- [x] `forward_params` on the HTTP node. Decision: nothing is forwarded unless listed (`"*"` for all); configured `params` win.
+- [x] Switch node. Decision: a branch without a condition is the default branch (at most one, anywhere in the list); an event that matches no condition, when there is no default branch, becomes an error with status 422. Error events from earlier nodes go around the switch. Previously unmatched events went to the last branch even if its own condition did not match.
+- [x] The event ID is visible outside servicegraph as `X-Event-Id`: sent by the HTTP node and the webhook sink, used as the request id of OpenInference calls, and returned by the HTTP source with every reply and acknowledgement.
+- [x] WebSocket node correlation. Decision: left as is. Messages received from a WebSocket service are new events, so an ensemble branch containing a WebSocket node is joined by arrival order. This is documented in the README.
+
+Open:
+
+- [ ] Templates only see the event body. Giving them access to the event ID and the origin (headers, query parameters) needs a change to how templates are executed.
+- [ ] The switch node does not preserve input order across branches (documented).
 
 ## Phase 3 — Runtime lifecycle
 

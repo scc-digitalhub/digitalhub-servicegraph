@@ -19,6 +19,11 @@ type Configuration struct {
 	Params      map[string]string `json:"params,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	Parallelism int               `json:"parallelism,omitempty"`
+	// ForwardHeaders selects which headers of the original request are sent
+	// with the webhook call (see util.HeaderForwarding). Omitted: all. An
+	// empty list: none. A list: exactly those names ("*" for all).
+	ForwardHeaders *[]string `json:"forward_headers,omitempty"`
+	forwarding     util.HeaderForwarding
 }
 
 const defaultParallelism = 1
@@ -37,7 +42,10 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.Parallelism < 0 {
 		return nil, fmt.Errorf("parallelism must be non-negative for webhook sink")
 	}
+	forwardHeaders := conf.ForwardHeaders
 	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.Parallelism)
+	conf.ForwardHeaders = forwardHeaders
+	conf.forwarding = util.NewHeaderForwarding(forwardHeaders)
 	if _, err := conf.targetURL(); err != nil {
 		return nil, fmt.Errorf("invalid url for webhook sink: %w", err)
 	}
@@ -83,29 +91,36 @@ func NewConfiguration(url string, params, headers map[string]string, parallelism
 }
 
 // Ground builds the outgoing request event: the configured URL (with query
-// parameters), POST, and the event headers with the configured headers on top.
-// The incoming event is not modified (events may be shared between sinks).
+// parameters), POST, the headers of the original request selected by
+// ForwardHeaders, the Content-Type of the event being delivered, and the
+// configured headers on top. The incoming event is not modified (events may be
+// shared between sinks).
 func (c *Configuration) Ground(in streams.Event) (streams.Event, error) {
 	target, err := c.targetURL()
 	if err != nil {
 		return nil, err
 	}
 
-	inHeaders := in.GetHeaders()
-	headers := make(map[string]string, len(inHeaders)+len(c.Headers))
-	for k, v := range inHeaders {
-		// Framing headers describe the upstream response, not this request.
-		switch http.CanonicalHeaderKey(k) {
-		case "Content-Length", "Transfer-Encoding", "Connection", "Host":
-			continue
-		}
-		headers[k] = v
+	// An event that did not enter through a source has no origin: it is then
+	// its own origin.
+	originHeaders, originFields := in.GetHeaders(), in.GetFields()
+	if origin := in.GetOrigin(); origin != nil {
+		originHeaders, originFields = origin.Headers, origin.Fields
 	}
-	maps.Copy(headers, c.Headers)
 
-	inFields := in.GetFields()
-	fields := make(map[string]string, len(inFields)+len(c.Params))
-	maps.Copy(fields, inFields)
+	headers := c.forwarding.Select(originHeaders)
+	if contentType := in.GetContentType(); contentType != "" {
+		headers["Content-Type"] = contentType
+	}
+	if id := in.GetID(); id != "" {
+		util.SetHeader(headers, streams.EventIDHeader, string(id))
+	}
+	for k, v := range c.Headers {
+		util.SetHeader(headers, k, v)
+	}
+
+	fields := make(map[string]string, len(originFields)+len(c.Params))
+	maps.Copy(fields, originFields)
 	maps.Copy(fields, c.Params)
 
 	event, err := streams.NewGenericEvent(in.GetContext(), in.GetBody(), target, http.MethodPost, headers, fields, 200)

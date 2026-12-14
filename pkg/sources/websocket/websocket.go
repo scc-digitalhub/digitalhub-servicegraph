@@ -63,7 +63,7 @@ func NewWSSource(conf *Configuration) *WSSource {
 
 func (s *WSSource) init(factory sources.FlowFactory) error {
 	s.factory = factory
-	serverPort := fmt.Sprintf(":%d", s.Conf.Port)
+	serverPort := net.JoinHostPort(s.Conf.Host, strconv.Itoa(s.Conf.Port))
 
 	s.connections = make(map[*websocket.Conn]bool)
 	s.mutex = &sync.Mutex{}
@@ -405,5 +405,7 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if _, set := spec["port"]; !set {
 		port = defaultServerPort
 	}
-	return NewConfiguration(port, conf.Capacity), nil
+	withDefaults := NewConfiguration(port, conf.Capacity)
+	withDefaults.Host = strings.TrimSpace(conf.Host)
+	return withDefaults, nil
 }

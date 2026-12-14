@@ -96,6 +96,7 @@ func TestHandleHttp_BodyTooLarge(t *testing.T) {
 
 func TestWriteMessage_ContentTypePropagation(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	ctx := context.Background()
@@ -161,6 +162,7 @@ func TestHTTPEvent_Getters(t *testing.T) {
 
 func TestWriteMessage_ByteAndStringAndDefault(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	ctx := context.Background()
@@ -212,6 +214,7 @@ func TestHTTPSourceProcessor_ConvertAndValidate(t *testing.T) {
 // TestHandleHttp_Post and others from http_handlers_test.go
 func TestHandleHttp_Post(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	// set a fake factory so chainProcessor has a non-nil factory
@@ -231,6 +234,7 @@ func TestHandleHttp_Post(t *testing.T) {
 
 func TestHandleHttp_NonPost(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 	// prevent nil factory usage later
 	src.factory = &echoFactory{}
@@ -245,6 +249,7 @@ func TestHandleHttp_NonPost(t *testing.T) {
 
 func TestHandleHttpAsync_Ack(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	out := make(chan any, 1)
@@ -280,6 +285,7 @@ func TestHandleHttpAsync_Ack(t *testing.T) {
 // SIGTERM to trigger the shutdown branch so init returns quickly.
 func TestInitAndStartShutdown(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	done := make(chan struct{})
@@ -310,6 +316,7 @@ func TestInitAndStartShutdown(t *testing.T) {
 // return when a shutdown signal is sent.
 func TestStartAsync_Shutdown(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	done := make(chan struct{})
@@ -369,6 +376,7 @@ func TestValidate_NegativeTimeouts(t *testing.T) {
 
 func TestStartShutdown(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
 	done := make(chan struct{})
@@ -391,7 +399,7 @@ func TestStartShutdown(t *testing.T) {
 
 func TestHandleHttp_ProcessingTimeout(t *testing.T) {
 	// use a configuration with zero ProcessTimeout (no defaults applied)
-	conf := &Configuration{Port: 0, ReadTimeout: 0, WriteTimeout: 0, ProcessTimeout: 0, MaxInputSize: 1024}
+	conf := &Configuration{Host: "127.0.0.1", Port: 0, ReadTimeout: 0, WriteTimeout: 0, ProcessTimeout: 0, MaxInputSize: 1024}
 	src := NewHTTPSource(conf)
 
 	// slowFactory (package-level) delays forwarding so processing exceeds timeout
@@ -408,7 +416,7 @@ func TestHandleHttp_ProcessingTimeout(t *testing.T) {
 }
 
 func TestHandleHttpAsync_ProcessingTimeout(t *testing.T) {
-	conf := &Configuration{Port: 0, ReadTimeout: 0, WriteTimeout: 0, ProcessTimeout: 0, MaxInputSize: 1024}
+	conf := &Configuration{Host: "127.0.0.1", Port: 0, ReadTimeout: 0, WriteTimeout: 0, ProcessTimeout: 0, MaxInputSize: 1024}
 	src := NewHTTPSource(conf)
 	src.input = make(chan any)
 

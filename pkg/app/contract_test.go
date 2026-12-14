@@ -87,6 +87,13 @@ func startYAML(t *testing.T, y string) int {
 	require.NoError(t, err)
 	graph, err := reader.ReadYAML(strings.NewReader(y))
 	require.NoError(t, err)
+	// Listen on loopback only. A source listening on all interfaces can have
+	// its OS-assigned port bound again, on 127.0.0.1 specifically, by a test
+	// server of another test binary running in parallel, which then receives
+	// the requests meant for this source.
+	if graph.Input.Kind == "http" {
+		graph.Input.Spec["host"] = "127.0.0.1"
+	}
 	a, err := NewApp(*graph)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())

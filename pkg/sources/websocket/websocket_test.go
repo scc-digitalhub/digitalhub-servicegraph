@@ -143,6 +143,7 @@ func TestWSSource(t *testing.T) {
 	testLock.Lock()
 	defer testLock.Unlock()
 	conf := wspkg.NewConfiguration(0, 10) // OS-assigned port
+	conf.Host = "127.0.0.1"               // loopback only, so no other process can take over the port
 	src := wspkg.NewWSSource(conf)
 	eventChan := make(chan any, 10)
 	factory := &testFactory{eventChan: eventChan}
@@ -161,7 +162,7 @@ func TestWSSource(t *testing.T) {
 		t.Fatalf("server failed to bind")
 	}
 	dialer := websocket.DefaultDialer
-	conn, _, err := dialer.Dial(fmt.Sprintf("ws://localhost:%d/ws", port), nil)
+	conn, _, err := dialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws", port), nil)
 	if err != nil {
 		t.Fatalf("failed to dial: %v", err)
 	}

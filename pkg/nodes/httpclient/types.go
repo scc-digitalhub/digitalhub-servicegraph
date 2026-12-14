@@ -30,6 +30,15 @@ type Configuration struct {
 	NumInstances   int               `json:"num_instances,omitempty"`
 	InputTemplate  string            `json:"input_template,omitempty"`
 	OutputTemplate string            `json:"output_template,omitempty"`
+	// ForwardHeaders selects which headers of the original request are sent
+	// to the service (see util.HeaderForwarding). Omitted: all. An empty
+	// list: none. A list: exactly those names ("*" for all).
+	ForwardHeaders *[]string `json:"forward_headers,omitempty"`
+	// ForwardParams lists the query parameters of the original request that
+	// are appended to the service URL ("*" for all). Unlike headers, nothing
+	// is forwarded when it is not specified. Configured Params win over a
+	// forwarded parameter of the same name.
+	ForwardParams []string `json:"forward_params,omitempty"`
 	// RetryOn is a list of HTTP status codes that trigger a retry.
 	// Defaults to [500, 502, 503, 504] when nil.
 	RetryOn []int `json:"retry_on,omitempty"`
@@ -43,31 +52,45 @@ type Configuration struct {
 	outTemplateObj *template.Template
 	// targetURL is URL with the configured Params appended as query parameters.
 	targetURL string
+	// forwarding is the compiled ForwardHeaders policy.
+	forwarding util.HeaderForwarding
+	// baseURL is the parsed URL, used to build per-event URLs when
+	// ForwardParams is set.
+	baseURL *url.URL
+}
+
+// forwardsParam reports whether the named query parameter of the original
+// request is passed on to the service.
+func (c *Configuration) forwardsParam(name string) bool {
+	return slices.Contains(c.ForwardParams, "*") || slices.Contains(c.ForwardParams, name)
+}
+
+// targetFor returns the URL to call for an event with the given original
+// query parameters.
+func (c *Configuration) targetFor(originFields map[string]string) string {
+	if c.baseURL == nil || len(c.ForwardParams) == 0 {
+		// Nothing depends on the event: the URL was computed once.
+		if c.targetURL != "" {
+			return c.targetURL
+		}
+		return c.URL
+	}
+	target := *c.baseURL
+	query := target.Query()
+	for name, value := range originFields {
+		if c.forwardsParam(name) {
+			query.Set(name, value)
+		}
+	}
+	for name, value := range c.Params {
+		query.Set(name, value)
+	}
+	target.RawQuery = query.Encode()
+	return target.String()
 }
 
 // defaultRetryOn lists the response status codes retried when RetryOn is unset.
 var defaultRetryOn = []int{500, 502, 503, 504}
-
-// skippedRequestHeaders are headers of the incoming event that are never
-// copied onto the outgoing request: hop-by-hop headers, headers the transport
-// computes itself, and Accept-Encoding (forwarding it would disable the
-// transport's transparent decompression and hand compressed bodies to the
-// next node). Headers set explicitly in the node configuration always apply.
-var skippedRequestHeaders = map[string]bool{
-	"Accept-Encoding":     true,
-	"Connection":          true,
-	"Content-Encoding":    true,
-	"Content-Length":      true,
-	"Host":                true,
-	"Keep-Alive":          true,
-	"Proxy-Authenticate":  true,
-	"Proxy-Authorization": true,
-	"Proxy-Connection":    true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Transfer-Encoding":   true,
-	"Upgrade":             true,
-}
 
 // NewConfiguration returns a Configuration with defaults applied.
 func NewConfiguration(url, method string, params, headers map[string]string, numInstances int) *Configuration {
@@ -150,12 +173,16 @@ func (conf *Configuration) applyDefaults() error {
 	maps.Copy(headers, conf.Headers)
 	conf.Headers = headers
 
+	conf.forwarding = util.NewHeaderForwarding(conf.ForwardHeaders)
+
 	conf.targetURL = conf.URL
-	if len(conf.Params) > 0 {
+	if len(conf.Params) > 0 || len(conf.ForwardParams) > 0 {
 		parsed, err := url.Parse(conf.URL)
 		if err != nil {
 			return fmt.Errorf("httpclient node has an invalid url: %w", err)
 		}
+		base := *parsed
+		conf.baseURL = &base
 		query := parsed.Query()
 		for k, v := range conf.Params {
 			query.Set(k, v)
@@ -180,40 +207,45 @@ func (conf *Configuration) setOutputTemplate(templateStr string) {
 	}
 }
 
-// Ground builds the outgoing request event for an incoming event: the node's
-// URL (with configured query parameters) and method, the incoming headers
-// minus skippedRequestHeaders, and the configured headers on top.
+// Ground builds the outgoing request event for an incoming event:
+//
+//   - the node's URL and method, with the query parameters of the original
+//     request selected by ForwardParams and the configured Params;
+//   - the headers of the original request selected by ForwardHeaders. These
+//     come from the event's origin, so every node of a flow sees the caller's
+//     headers, and the response headers of an earlier node are never sent on
+//     as request headers;
+//   - the Content-Type of the incoming event, which describes the body being
+//     sent;
+//   - the ID of the event (streams.EventIDHeader);
+//   - the configured headers, which override all of the above.
 //
 // The incoming event is never modified: events are shared between ensemble
-// branches, so its header and field maps must be treated as read-only.
+// branches.
 func (c *Configuration) Ground(in streams.Event) (streams.Event, error) {
-	inHeaders := in.GetHeaders()
-	headers := make(map[string]string, len(inHeaders)+len(c.Headers))
-	for k, v := range inHeaders {
-		if skippedRequestHeaders[http.CanonicalHeaderKey(k)] {
-			continue
-		}
-		headers[k] = v
+	// An event that did not enter through a source has no origin: it is then
+	// its own origin.
+	originHeaders, originFields := in.GetHeaders(), in.GetFields()
+	if origin := in.GetOrigin(); origin != nil {
+		originHeaders, originFields = origin.Headers, origin.Fields
+	}
+
+	headers := c.forwarding.Select(originHeaders)
+	if contentType := in.GetContentType(); contentType != "" {
+		headers["Content-Type"] = contentType
+	}
+	if id := in.GetID(); id != "" {
+		util.SetHeader(headers, streams.EventIDHeader, string(id))
 	}
 	for k, v := range c.Headers {
-		// A configured header replaces an incoming one regardless of case.
-		for existing := range headers {
-			if existing != k && strings.EqualFold(existing, k) {
-				delete(headers, existing)
-			}
-		}
-		headers[k] = v
+		util.SetHeader(headers, k, v)
 	}
 
-	inFields := in.GetFields()
-	fields := make(map[string]string, len(inFields)+len(c.Params))
-	maps.Copy(fields, inFields)
+	fields := make(map[string]string, len(originFields)+len(c.Params))
+	maps.Copy(fields, originFields)
 	maps.Copy(fields, c.Params)
 
-	target := c.targetURL
-	if target == "" {
-		target = c.URL
-	}
+	target := c.targetFor(originFields)
 	event, err := streams.NewGenericEvent(in.GetContext(), in.GetBody(), target, c.Method, headers, fields, 200)
 	if err != nil {
 		return nil, err

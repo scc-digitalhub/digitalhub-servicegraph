@@ -396,6 +396,7 @@ func TestIntegration_SimpleHTTPSync(t *testing.T) {
 
 	// Use OS-assigned port to avoid clashes when tests run in parallel.
 	graph.Input.Spec["port"] = 0
+	graph.Input.Spec["host"] = "127.0.0.1" // loopback only: see startYAML
 	graph.Flow.Nodes[0].Config.Spec["url"] = mockServer.URL
 
 	app, err := NewApp(*graph)
@@ -414,7 +415,7 @@ func TestIntegration_SimpleHTTPSync(t *testing.T) {
 	assert.NotZero(t, port, "server failed to bind")
 
 	// Send HTTP request
-	resp, err := http.Post(fmt.Sprintf("http://localhost:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
 	assert.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -459,6 +460,7 @@ func TestIntegration_SimpleHTTPAsync(t *testing.T) {
 
 	// Use OS-assigned port to avoid clashes when tests run in parallel.
 	graph.Input.Spec["port"] = 0
+	graph.Input.Spec["host"] = "127.0.0.1" // loopback only: see startYAML
 	graph.Flow.Nodes[0].Config.Spec["url"] = mockServer.URL
 
 	app, err := NewApp(*graph)
@@ -477,7 +479,7 @@ func TestIntegration_SimpleHTTPAsync(t *testing.T) {
 	assert.NotZero(t, port, "server failed to bind")
 
 	// Send HTTP request (async - no response expected, just verify no error)
-	resp, err := http.Post(fmt.Sprintf("http://localhost:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
 	assert.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -520,6 +522,7 @@ func TestIntegration_SimpleHTTPSyncEnsemble(t *testing.T) {
 
 	// Use OS-assigned port.
 	graph.Input.Spec["port"] = 0
+	graph.Input.Spec["host"] = "127.0.0.1" // loopback only: see startYAML
 	graph.Flow.Nodes[0].Nodes[0].Config.Spec["url"] = mockServer.URL
 	graph.Flow.Nodes[0].Nodes[1].Config.Spec["url"] = mockServer.URL
 
@@ -539,7 +542,7 @@ func TestIntegration_SimpleHTTPSyncEnsemble(t *testing.T) {
 	assert.NotZero(t, port, "server failed to bind")
 
 	// Send HTTP request
-	resp, err := http.Post(fmt.Sprintf("http://localhost:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d", port), "text/plain", bytes.NewReader([]byte("test message")))
 	assert.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -563,32 +566,31 @@ func TestIntegration_SimpleHTTPSyncEnsemble(t *testing.T) {
 
 func TestIntegration_SimpleHTTPSyncSwitch(t *testing.T) {
 	// Create mock servers for each service
+	var mu sync.Mutex
 	var calledServices []string
-	mockServer1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			calledServices = append(calledServices, "service-1")
+	record := func(name string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calledServices = append(calledServices, name)
+			mu.Unlock()
 			body, _ := io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusOK)
 			w.Write(body)
-		} else {
-			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
-	}))
+	}
+	called := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := calledServices
+		calledServices = nil
+		return out
+	}
+	mockServer1 := httptest.NewServer(record("service-1"))
 	defer mockServer1.Close()
-
-	mockServer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			calledServices = append(calledServices, "service-2")
-			body, _ := io.ReadAll(r.Body)
-			w.WriteHeader(http.StatusOK)
-			w.Write(body)
-		} else {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
+	mockServer2 := httptest.NewServer(record("service-2"))
 	defer mockServer2.Close()
 
-	// Read YAML
+	// Read YAML: two branches, conditions $.value == "test1" and $.value == "test2"
 	file, err := os.Open("../../test/simple-http-sync-switch.yaml")
 	assert.NoError(t, err)
 	defer file.Close()
@@ -601,56 +603,44 @@ func TestIntegration_SimpleHTTPSyncSwitch(t *testing.T) {
 
 	// Use OS-assigned port.
 	graph.Input.Spec["port"] = 0
+	graph.Input.Spec["host"] = "127.0.0.1" // loopback only: see startYAML
 	graph.Flow.Nodes[0].Nodes[0].Config.Spec["url"] = mockServer1.URL
 	graph.Flow.Nodes[0].Nodes[1].Config.Spec["url"] = mockServer2.URL
-
-	// Debug: modify conditions
-	graph.Flow.Nodes[0].Nodes[0].Condition = `$[?(@.value == "test1")]`
-	graph.Flow.Nodes[0].Nodes[1].Condition = `$[?(@.value == "test2")]`
 
 	app, err := NewApp(*graph)
 	assert.NoError(t, err)
 
-	// Run app in goroutine
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- app.Run()
-	}()
+	go func() { _ = app.RunWithContext(ctx) }()
 
 	port := waitForPort(app, 5*time.Second)
 	assert.NotZero(t, port, "server failed to bind")
-	baseURL := fmt.Sprintf("http://localhost:%d", port)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
-	// Test condition 1: value == "test1" (currently defaults to service-2 due to condition evaluation issue)
-	calledServices = nil // Reset
-	resp, err := http.Post(baseURL, "application/json", bytes.NewReader([]byte(`{"value": "test1"}`)))
-	assert.NoError(t, err)
-	resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	// Currently defaults to last service due to condition evaluation issue
-	assert.Equal(t, []string{"service-2"}, calledServices)
-
-	// Test condition 2: value == "test2"
-	calledServices = nil // Reset
-	resp, err = http.Post(baseURL, "application/json", bytes.NewReader([]byte(`{"value": "test2"}`)))
-	assert.NoError(t, err)
-	resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	// Should match service-2 condition
-	assert.Equal(t, []string{"service-2"}, calledServices)
-
-	// Wait for context timeout or error
-	select {
-	case err := <-done:
+	post := func(body string) (int, string) {
+		resp, err := http.Post(baseURL, "application/json", bytes.NewReader([]byte(body)))
 		assert.NoError(t, err)
-	case <-ctx.Done():
-		// Timeout, app is still running, but test passed
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
 	}
+
+	// Each event goes to the branch whose condition it matches.
+	status, _ := post(`{"value": "test1"}`)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []string{"service-1"}, called())
+
+	status, _ = post(`{"value": "test2"}`)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []string{"service-2"}, called())
+
+	// No condition matches and there is no default branch: the event is an
+	// error (it used to be sent to the last branch regardless of its condition).
+	status, body := post(`{"value": "something else"}`)
+	assert.Equal(t, http.StatusUnprocessableEntity, status)
+	assert.Contains(t, body, "matches no branch condition")
+	assert.Empty(t, called())
 }
 
 func TestValidateGraph_OutputsList_NoEnabledEntry(t *testing.T) {

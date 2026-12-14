@@ -31,8 +31,12 @@ const (
 )
 
 type Configuration struct {
-	Port        int `json:"port"`
-	ReadTimeout int `json:"read_timeout,omitempty"`
+	// Host is the address to listen on (an IP address or host name). Empty
+	// (the default) listens on all interfaces; "127.0.0.1" accepts local
+	// connections only.
+	Host        string `json:"host,omitempty"`
+	Port        int    `json:"port"`
+	ReadTimeout int    `json:"read_timeout,omitempty"`
 	// WriteTimeout bounds the handling of a request, from the moment its
 	// headers are read to the end of the response write. When unset it is
 	// derived from ProcessTimeout (plus writeTimeoutMargin).
@@ -54,7 +58,9 @@ var defaultResponseHeaders = []string{"Content-Type", "Content-Language", "Conte
 // copied to the HTTP response. Content-Length is never forwarded: it is
 // computed from the body actually written.
 func (c *Configuration) forwardsResponseHeader(name string) bool {
-	if strings.EqualFold(name, "Content-Length") {
+	// Content-Length is computed from the body; the event ID header is set by
+	// the source itself.
+	if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, streams.EventIDHeader) {
 		return false
 	}
 	for _, allowed := range defaultResponseHeaders {
@@ -102,6 +108,7 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	}
 	withDefaults := NewConfiguration(port, conf.ReadTimeout, conf.WriteTimeout, conf.ProcessTimeout, conf.MaxInputSize)
 	withDefaults.ResponseHeaders = conf.ResponseHeaders
+	withDefaults.Host = strings.TrimSpace(conf.Host)
 	if withDefaults.WriteTimeout <= withDefaults.ProcessTimeout {
 		// Explicitly configured: honour it, but say what it implies.
 		slog.Warn("http source: write_timeout does not exceed process_timeout; a request that takes longer than write_timeout has its connection closed without a reply",

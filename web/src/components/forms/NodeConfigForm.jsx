@@ -40,6 +40,16 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
     onChange(u)
   }
 
+  // forward_headers has three states: not specified (all headers), an empty
+  // list (none) and a list of names. "Listing" is kept as UI state so the
+  // names field stays visible while its content is empty.
+  const forwardHeaders = data.config?.spec?.forward_headers
+  const [listingHeaders, setListingHeaders] = React.useState(
+    Array.isArray(forwardHeaders) && forwardHeaders.length > 0)
+  const forwardMode = listingHeaders || (Array.isArray(forwardHeaders) && forwardHeaders.length > 0)
+    ? 'list'
+    : (forwardHeaders === undefined ? 'all' : 'none')
+
   const setSpec = (key, value) => {
     const spec = { ...(data.config?.spec || {}) }
     if (value === '' || value === null || value === undefined) delete spec[key]
@@ -88,6 +98,37 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
         onChange={(v) => setSpec('headers', Object.keys(v).length ? v : undefined)} />
       <KVEditor label="Query Params" value={spec.params  || {}} keyPlaceholder="param"
         onChange={(v) => setSpec('params',  Object.keys(v).length ? v : undefined)} />
+      <TextField label="Forward Query Params" size="small" fullWidth
+        value={(spec.forward_params || []).join(', ')} placeholder="none"
+        helperText="Caller query parameters appended to the URL, comma-separated; * for all. Blank: none."
+        onChange={(e) => {
+          const names = e.target.value.split(',').map((n) => n.trim()).filter(Boolean)
+          setSpec('forward_params', names.length ? names : undefined)
+        }}
+        sx={{ mb: 2 }} />
+      <FormControl fullWidth size="small" sx={{ mb: 2 }}>
+        <InputLabel>Forward Caller Headers</InputLabel>
+        <Select value={forwardMode} label="Forward Caller Headers"
+          onChange={(e) => {
+            const mode = e.target.value
+            setListingHeaders(mode === 'list')
+            if (mode === 'all') setSpec('forward_headers', undefined)
+            else if (mode === 'none') setSpec('forward_headers', [])
+            else if (spec.forward_headers === undefined) setSpec('forward_headers', [])
+          }}>
+          <MenuItem value="all">All headers (default)</MenuItem>
+          <MenuItem value="none">None</MenuItem>
+          <MenuItem value="list">Only the listed headers</MenuItem>
+        </Select>
+      </FormControl>
+      {forwardMode === 'list' && (
+        <TextField label="Headers to Forward" size="small" fullWidth
+          value={(spec.forward_headers || []).join(', ')} placeholder="X-Tenant, Accept"
+          helperText="Comma-separated header names. An empty list forwards none."
+          onChange={(e) => setSpec('forward_headers',
+            e.target.value.split(',').map((n) => n.trim()).filter(Boolean))}
+          sx={{ mb: 2 }} />
+      )}
       <TextField label="Input Template" multiline rows={3} size="small" fullWidth
         value={spec.input_template || ''} placeholder="Go text/template — transforms input before sending"
         helperText="Functions: jp, json, tensor"
@@ -273,6 +314,24 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
           {...fe('template')}
           sx={{ mb: 2 }} />
       )}
+      <FormControl fullWidth size="small" sx={{ mb: 2 }}>
+        <InputLabel>On Branch Error</InputLabel>
+        <Select value={spec.on_error || 'fail_fast'} label="On Branch Error"
+          onChange={(e) => setSpec('on_error', e.target.value === 'fail_fast' ? undefined : e.target.value)}>
+          <MenuItem value="fail_fast">fail_fast — a failed branch fails the ensemble</MenuItem>
+          <MenuItem value="partial">partial — merge the branches that succeeded</MenuItem>
+        </Select>
+      </FormControl>
+      <TextField label="Join Timeout (ms)" type="number" size="small" fullWidth
+        value={spec.join_timeout_ms ?? ''} placeholder="0"
+        helperText="How long to wait for all branch results of one event. Default: 0 (no limit)"
+        onChange={(e) => setSpec('join_timeout_ms', e.target.value === '' ? undefined : parseInt(e.target.value))}
+        sx={{ mb: 2 }} />
+      <TextField label="Max Pending" type="number" size="small" fullWidth
+        value={spec.max_pending ?? ''} placeholder="1024"
+        helperText="Maximum number of events waiting for branch results. Default: 1024"
+        onChange={(e) => setSpec('max_pending', e.target.value === '' ? undefined : parseInt(e.target.value))}
+        sx={{ mb: 2 }} />
     </>)
   }
 
@@ -303,7 +362,7 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
 
       <TextField label="Condition" size="small" fullWidth
         value={data.condition || ''} placeholder='$.field == "value"'
-        helperText='For child nodes inside a switch. JSONPath expression.'
+        helperText='For child nodes inside a switch. Leave blank to make this the default branch (at most one per switch).'
         onChange={(e) => set('condition', e.target.value)} sx={{ mb: 2 }} />
 
       {nodeType === 'service' && (<>
@@ -333,7 +392,7 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           {nodeType === 'sequence'
             ? 'Child nodes will be executed sequentially. Use "Add Child Node" to add them.'
-            : 'Routes to the first child whose condition evaluates to a non-empty match. Use "Add Child Node" to add children.'}
+            : 'Routes to the first child whose condition matches. A child without a condition is the default branch; without one, unmatched events become errors. Use "Add Child Node" to add children.'}
         </Typography>
       )}
     </Box>

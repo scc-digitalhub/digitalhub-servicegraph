@@ -209,14 +209,14 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Build inference request from input
 		request, err := oic.buildInferRequest(msg)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to build request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500)
 		}
 
 		// Build REST JSON request according to Open Inference REST spec
 		restReq := buildRESTRequestFromProto(request)
 		reqJSON, err := json.Marshal(restReq)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to marshal rest request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to marshal rest request: %w", err), 500)
 		}
 
 		// Prepare URL
@@ -272,19 +272,19 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
-				return streams.NewErrorEvent(rootContext, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), 500)
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), 500)
 			}
 			body, restErr = io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if restErr != nil {
-				return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to read rest response: %w", restErr), 500)
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to read rest response: %w", restErr), 500)
 			}
 			restStatusCode = resp.StatusCode
 			restErr = nil
 			break
 		}
 		if restErr != nil {
-			return streams.NewErrorEvent(rootContext, restErr, 500)
+			return streams.NewErrorEventFrom(msg, restErr, 500)
 		}
 
 		oic.getLogger().Debug("Read REST response body", slog.Int("body_bytes", len(body)))
@@ -292,7 +292,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Unmarshal into REST response model
 		var restResp RESTInferResponse
 		if err := json.Unmarshal(body, &restResp); err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to unmarshal rest response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to unmarshal rest response: %w", err), 500)
 		}
 
 		oic.getLogger().Debug("Unmarshalled REST response",
@@ -306,9 +306,10 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Process response, forwarding the actual HTTP status code.
 		result, err := oic.processResponse(rootContext, response, restStatusCode)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to process response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500)
 		}
-		return result
+		// The result continues the processing of msg: same ID and origin.
+		return streams.Inherit(result, msg)
 	}
 
 	// Default: gRPC
@@ -318,7 +319,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	// Build inference request from input
 	request, err := oic.buildInferRequest(msg)
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to build request: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500)
 	}
 
 	oic.getLogger().Debug("Sending gRPC inference request",
@@ -355,7 +356,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		}
 	}
 	if lastErr != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("inference failed: %w", lastErr), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("inference failed: %w", lastErr), 500)
 	}
 
 	oic.getLogger().Debug("Received gRPC inference response",
@@ -366,10 +367,11 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	// Process response
 	result, err := oic.processResponse(rootContext, response, 200)
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to process response: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500)
 	}
 
-	return result
+	// The result continues the processing of msg: same ID and origin.
+	return streams.Inherit(result, msg)
 }
 
 // buildInferRequest builds a ModelInferRequest from the input event
@@ -437,6 +439,9 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 	request := &pb.ModelInferRequest{
 		ModelName:    oic.conf.ModelName,
 		ModelVersion: oic.conf.ModelVersion,
+		// The protocol's request id carries the event ID, so the inference
+		// server's logs can be matched with servicegraph's.
+		Id: string(msg.GetID()),
 	}
 
 	// Add parameters if specified
