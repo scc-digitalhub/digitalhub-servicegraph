@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 )
 
@@ -513,6 +514,26 @@ func TestParseConfiguration_DefaultsAndValidation(t *testing.T) {
 	} {
 		if _, err := parseConfiguration(spec); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// MJPEG announced with a dynamic payload type (as go2rtc does) is accepted;
+// it used to be reported as "no supported video format".
+func TestIsDynamicMJPEG(t *testing.T) {
+	cases := []struct {
+		forma format.Format
+		want  bool
+	}{
+		{&format.Generic{PayloadTyp: 96, RTPMa: "JPEG/90000"}, true},
+		{&format.Generic{PayloadTyp: 97, RTPMa: "jpeg/90000"}, true},
+		{&format.Generic{PayloadTyp: 96, RTPMa: "H265/90000"}, false},
+		{&format.Generic{PayloadTyp: 96}, false},
+		{&format.H264{PayloadTyp: 96}, false},
+	}
+	for _, tc := range cases {
+		if got := isDynamicMJPEG(tc.forma); got != tc.want {
+			t.Errorf("isDynamicMJPEG(%#v) = %v, want %v", tc.forma, got, tc.want)
 		}
 	}
 }

@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -60,8 +61,10 @@ func TestSetupOTelSDK(t *testing.T) {
 		os.Setenv(OtelServiceNameKey, originalServiceName)
 	}()
 
-	// Test with tracing disabled
-	os.Setenv(OtelTracesExporterKey, "")
+	// Exporters that need no collector: the shutdown function now really
+	// flushes the providers, which fails when there is nothing to export to.
+	t.Setenv(OtelTracesExporterKey, "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "none")
 	shutdown, err := SetupOTelSDK(context.Background())
 	if err != nil {
 		t.Errorf("SetupOTelSDK() with tracing disabled should not error, got %v", err)
@@ -293,5 +296,32 @@ func TestAddRequestToSpan_BodiesAreOffByDefault(t *testing.T) {
 	attrs := record()
 	if len(attrs) != 1 || string(attrs[0].Key) != RequestBodyValueAttributeKey || attrs[0].Value.AsString() != `{"secret":"value"}` {
 		t.Errorf("the body must be recorded when TRACE_BODIES=true, got %v", attrs)
+	}
+}
+
+// The shutdown function must shut the tracer provider down: that is what
+// exports the spans still waiting in its batch. It used to do nothing, so the
+// spans of the last seconds before exit were lost.
+func TestSetupOTelSDK_ShutdownStopsTheProviders(t *testing.T) {
+	t.Setenv(OtelTracesExporterKey, "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "none")
+	previous := otel.GetTracerProvider()
+	defer otel.SetTracerProvider(previous)
+
+	shutdown, err := SetupOTelSDK(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, span := otel.Tracer("test").Start(context.Background(), "before")
+	if !span.IsRecording() {
+		t.Fatal("the SDK tracer provider must be installed and recording")
+	}
+	span.End()
+
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if _, after := otel.Tracer("test").Start(context.Background(), "after"); after.IsRecording() {
+		t.Error("the tracer provider is still recording: shutdown did not reach it")
 	}
 }

@@ -87,7 +87,7 @@ input:
 The MJPEG source emits events where `GetBody()` returns the JPEG bytes and `GetFrameNumber()` exposes the 1-based frame index.
 
 ### RTSP Source
-Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 audio chunks as events. For audio, LPCM is preferred; G.711 µ-law/A-law is used as a fallback when LPCM is not present in the stream. G.711 samples are expanded to 16-bit linear PCM before being emitted. The codec is auto-detected from the stream; an error is returned if no supported format is found. Supports automatic reconnection with exponential back-off.
+Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 audio chunks as events. For audio, LPCM is preferred; G.711 µ-law/A-law is used as a fallback when LPCM is not present in the stream. G.711 samples are expanded to 16-bit linear PCM before being emitted. The codec is auto-detected from the stream; an error is returned if no supported format is found. For video, MJPEG is recognised both with the standard payload type and when the server announces it with a dynamic one (`a=rtpmap:96 JPEG/90000`, as go2rtc does). Supports automatic reconnection with exponential back-off.
 
 **Configuration:**
 - `url` (string): RTSP stream address (required).

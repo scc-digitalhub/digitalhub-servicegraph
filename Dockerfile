@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ─── Build stage ─────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH

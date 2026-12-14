@@ -19,8 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	gortsplib "github.com/bluenviron/gortsplib/v4"
-	"github.com/bluenviron/gortsplib/v4/pkg/base"
+	gortsplib "github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
@@ -158,8 +158,8 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 		return fmt.Errorf("parsing RTSP URL: %w", err)
 	}
 
-	c := &gortsplib.Client{}
-	if err := c.Start(u.Scheme, u.Host); err != nil {
+	c := &gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
+	if err := c.Start(); err != nil {
 		return fmt.Errorf("starting RTSP client: %w", err)
 	}
 	defer c.Close()

@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -66,12 +66,13 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 	if name == "" {
 		name = defaultServiceName
 	}
+	// The service name is added without a schema URL of its own: the merged
+	// resource then takes the schema of resource.Default(), i.e. the one the
+	// SDK was built with. Naming a schema here would make the merge fail
+	// ("conflicting Schema URL") whenever the SDK is upgraded to a newer one.
 	r, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
-			semconv.ServiceName(name),
-		),
+		resource.NewSchemaless(semconv.ServiceName(name)),
 	)
 	if err != nil {
 		return shutdown, err
@@ -83,6 +84,9 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 		return shutdown, err
 	}
 	tracerProvider := newTracerProvider(r, exp)
+	// Shutting the provider down exports the spans still waiting in its
+	// batch; without it the spans of the last few seconds are lost on exit.
+	shutdownFuncs = append(shutdownFuncs, tracerProvider.Shutdown)
 	otel.SetTracerProvider(tracerProvider)
 
 	metricReader, err := newMetricExporter(ctx)
@@ -94,6 +98,7 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 	if err != nil {
 		return shutdown, err
 	}
+	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
 	otel.SetMeterProvider(meterProvider)
 
 	return shutdown, err

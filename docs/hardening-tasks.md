@@ -183,6 +183,28 @@ Open:
 - [ ] Sinks have no metrics of their own (deliveries, failures, retries).
 - [ ] The queue depth metric is shared by all flows of a node, so it is not meaningful in HTTP request/reply mode (one flow per request).
 
+## Dependency upgrade (14 December 2026)
+
+All Go dependencies were upgraded to their latest releases and the result verified: build, vet, the race-enabled test suite, static Linux builds for amd64 and arm64, the container image (built and run), and real RTSP audio and video streams.
+
+- [x] OpenTelemetry 1.43 → 1.48 (contrib 0.64 → 0.73), gRPC 1.80 → 1.86, Prometheus client 1.23 → 1.25, ojg 1.27 → 1.28, pion/rtp, testify, protobuf, and the indirect dependencies.
+- [x] gortsplib v4 → v5 (5.7.1). The v4 line is discontinued: its latest release, v4.16.3, is an empty module that only says to switch. The API used here is unchanged apart from the import path and how the client is given its scheme and host.
+- [x] The required Go version is now 1.26 (set by the upgraded dependencies); the Dockerfile builds with `golang:1.26-alpine`.
+- [x] Web designer: Vite 5 → 6, which removes the esbuild development-server advisory; other packages updated within their declared ranges.
+
+Found while verifying:
+
+- [x] Tracing set-up failed with the upgraded SDK ("conflicting Schema URL"), because the code named an attribute schema version of its own. The service name is now added without one, so the SDK's schema applies and later upgrades cannot conflict.
+- [x] The function that shuts tracing down did nothing, so the spans of the last seconds before exit were never exported. The tracer and meter providers are now shut down, which flushes them. This corrects the Phase 4 statement that tracing was flushed on stop.
+- [x] RTSP video did not recognise MJPEG announced with a dynamic payload type (as go2rtc does) and reported "no supported video format". This was already the case with the old library; such streams are now accepted.
+
+Not upgraded:
+
+- [ ] Web designer major versions: React 19, MUI 9, zustand 5, js-yaml 5, lucide-react 1.x, Vite 7/8. They change the UI framework or need a newer Node.js than the 18 in use, and the designer has no tests to verify them with.
+- [ ] ESLint 8 → 9 in the designer. It needs a configuration migration, and the designer has no ESLint configuration at present, so `npm run lint` does not work either way. The five remaining `npm audit` findings (moderate, `glob` via ESLint 8) come from this development-only chain.
+- [ ] GitHub Actions versions and the Python packages of the example services were left as they are.
+- [ ] No vulnerability scan (`govulncheck`) was run on the Go dependencies.
+
 ## Phase 5 — Security and expressiveness
 
 Scheduled by demand.

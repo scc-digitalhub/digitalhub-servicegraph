@@ -14,14 +14,15 @@ import (
 	"log/slog"
 	"time"
 
-	gortsplib "github.com/bluenviron/gortsplib/v4"
-	"github.com/bluenviron/gortsplib/v4/pkg/description"
-	"github.com/bluenviron/gortsplib/v4/pkg/format"
-	"github.com/bluenviron/gortsplib/v4/pkg/format/rtpmjpeg"
+	gortsplib "github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtpmjpeg"
 	"github.com/pion/rtp"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/h264"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"strings"
 )
 
 // RTSPVideoEvent carries a JPEG-encoded video frame from an RTSP stream.
@@ -61,6 +62,16 @@ func (e *RTSPVideoEvent) GetHeaders() map[string]string {
 
 func (e *RTSPVideoEvent) GetHeader(key string) string { return e.GetHeaders()[key] }
 
+// isDynamicMJPEG reports whether forma is MJPEG announced with a dynamic RTP
+// payload type ("a=rtpmap:96 JPEG/90000") instead of the static type 26 that
+// RFC 2435 assigns to it. Some servers do this (go2rtc among them); the
+// library then presents the format as a generic one, although its payload is
+// ordinary RTP/JPEG.
+func isDynamicMJPEG(forma format.Format) bool {
+	generic, ok := forma.(*format.Generic)
+	return ok && strings.HasPrefix(strings.ToUpper(generic.RTPMa), "JPEG/")
+}
+
 // setupVideoTrack finds the MJPEG track in the RTSP session, registers the RTP
 // callback that emits RTSPVideoEvents, and calls c.Setup on the media.
 // It returns an error if no supported video format is present in the stream.
@@ -68,15 +79,18 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 	desc *description.Session, output chan<- any, logger *slog.Logger) error {
 
 	var medi *description.Media
-	var mjpegFmt *format.MJPEG
+	// mjpegFmt is the format MJPEG packets are received on: *format.MJPEG, or
+	// a generic format when the server announces MJPEG with a dynamic payload
+	// type (see isDynamicMJPEG).
+	var mjpegFmt format.Format
 	var h264Fmt *format.H264
 
 	// Initialize H.264 decoders for video formats
 	for _, media := range desc.Medias {
 		for _, forma := range media.Formats {
-			if f, ok := forma.(*format.MJPEG); ok {
+			if _, ok := forma.(*format.MJPEG); ok || isDynamicMJPEG(forma) {
 				medi = media
-				mjpegFmt = f
+				mjpegFmt = forma
 			} else if f, ok := forma.(*format.H264); ok {
 				medi = media
 				h264Fmt = f
@@ -95,8 +109,10 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 	var frameNum int64
 
 	if mjpegFmt != nil {
-		mjpegDec, err := mjpegFmt.CreateDecoder()
-		if err != nil {
+		// The RTP payload format is that of RFC 2435 whichever payload type
+		// the stream uses.
+		mjpegDec := &rtpmjpeg.Decoder{}
+		if err := mjpegDec.Init(); err != nil {
 			return err
 		}
 
