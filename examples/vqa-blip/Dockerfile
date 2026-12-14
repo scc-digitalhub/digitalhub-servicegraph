@@ -12,6 +12,13 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements and install Python dependencies
+# CPU-only PyTorch wheels: the default index pulls the CUDA runtime packages,
+# which add several GB to the image and are not used by this example.
+# pip is upgraded first because the version bundled with the base image
+# rejects some current wheels and cannot build them from the PyTorch-only index.
+RUN pip install --no-cache-dir --upgrade pip
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

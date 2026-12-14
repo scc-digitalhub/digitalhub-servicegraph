@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,7 +28,6 @@ import (
 
 // MJPEGSource represents an MJPEG stream source
 type MJPEGSource struct {
-	sources.Source
 	Conf    *Configuration
 	factory sources.FlowFactory
 	logger  *slog.Logger
@@ -44,6 +44,13 @@ func NewMJPEGSource(conf *Configuration) *MJPEGSource {
 		slog.String("type", "source")))
 
 	return source
+}
+
+// Start is not supported: an MJPEG stream has no caller to reply to, so the
+// source needs an output sink (see StartAsync). Graph validation rejects such
+// configurations before this is reached.
+func (s *MJPEGSource) Start(factory sources.FlowFactory) error {
+	return errors.New("mjpeg source has no request/reply mode: configure an 'output' or 'outputs' section")
 }
 
 // StartAsync begins processing the MJPEG stream asynchronously.
@@ -124,11 +131,18 @@ func (s *MJPEGSource) StartAsync(factory sources.FlowFactory, sink streams.Sink)
 func (s *MJPEGSource) streamFrames(ctx context.Context, output chan any) error {
 	s.logger.Info("Connecting to MJPEG stream", slog.String("url", s.Conf.URL))
 
-	// Create HTTP client with timeout
+	// The stream is open-ended, so a whole-request timeout cannot be used.
+	// Instead a watchdog cancels the request when no frame arrives within
+	// ReadTimeout; it covers connecting as well as a stalled stream.
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	wd := newReadWatchdog(time.Duration(s.Conf.ReadTimeout)*time.Second, cancelReq)
+	defer wd.stop()
+
 	client := &http.Client{}
 
 	// Create request
-	req, err := http.NewRequestWithContext(ctx, "GET", s.Conf.URL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", s.Conf.URL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -136,6 +150,9 @@ func (s *MJPEGSource) streamFrames(ctx context.Context, output chan any) error {
 	// Send request
 	resp, err := client.Do(req)
 	if err != nil {
+		if wd.expired() {
+			return fmt.Errorf("failed to connect to MJPEG stream: %w", errReadTimeout)
+		}
 		return fmt.Errorf("failed to connect to MJPEG stream: %w", err)
 	}
 	defer resp.Body.Close()
@@ -159,7 +176,50 @@ func (s *MJPEGSource) streamFrames(ctx context.Context, output chan any) error {
 		slog.String("boundary", boundary))
 
 	// Process multipart stream
-	return s.processMultipartStream(ctx, resp.Body, boundary, output)
+	err = s.processMultipartStream(ctx, resp.Body, boundary, output, wd)
+	if err != nil && wd.expired() && ctx.Err() == nil {
+		// The watchdog cancelled the request: report a timeout (which is
+		// retried) rather than a cancellation (which means shutdown).
+		return fmt.Errorf("no frame received within %ds: %w", s.Conf.ReadTimeout, errReadTimeout)
+	}
+	return err
+}
+
+// errReadTimeout reports that the stream produced no data within ReadTimeout.
+var errReadTimeout = errors.New("mjpeg read timeout")
+
+// readWatchdog calls cancel when reset has not been called for timeout.
+type readWatchdog struct {
+	timeout time.Duration
+	timer   *time.Timer
+	fired   atomic.Bool
+}
+
+func newReadWatchdog(timeout time.Duration, cancel context.CancelFunc) *readWatchdog {
+	wd := &readWatchdog{timeout: timeout}
+	if timeout > 0 {
+		wd.timer = time.AfterFunc(timeout, func() {
+			wd.fired.Store(true)
+			cancel()
+		})
+	}
+	return wd
+}
+
+func (wd *readWatchdog) reset() {
+	if wd != nil && wd.timer != nil {
+		wd.timer.Reset(wd.timeout)
+	}
+}
+
+func (wd *readWatchdog) stop() {
+	if wd != nil && wd.timer != nil {
+		wd.timer.Stop()
+	}
+}
+
+func (wd *readWatchdog) expired() bool {
+	return wd != nil && wd.fired.Load()
 }
 
 func (s *MJPEGSource) extractBoundary(contentType string) string {
@@ -178,7 +238,7 @@ func (s *MJPEGSource) extractBoundary(contentType string) string {
 }
 
 // processMultipartStream reads and processes the multipart MJPEG stream
-func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader, boundary string, output chan any) error {
+func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader, boundary string, output chan any, wd *readWatchdog) error {
 	// multipart.NewReader expects the boundary without the leading "--"
 	boundary = strings.TrimPrefix(boundary, "--")
 	mr := multipart.NewReader(body, boundary)
@@ -208,6 +268,10 @@ func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader
 		}
 
 		frameNum++
+		// A frame arrived: the stream is alive. The watchdog is paused while
+		// the frame is handed to the (possibly slow) pipeline below, so
+		// back-pressure is not mistaken for a stalled camera.
+		wd.stop()
 
 		// Apply processing factor: process frames where (frameNum-1) % FrameInterval == 0
 		if (frameNum-1)%int64(s.Conf.FrameInterval) == 0 {
@@ -222,6 +286,7 @@ func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader
 				slog.Int64("frame", frameNum),
 				slog.Int("factor", s.Conf.FrameInterval))
 		}
+		wd.reset()
 	}
 }
 
@@ -236,33 +301,53 @@ type MJPEGSourceProcessor struct {
 	sources.Validator
 }
 
+// RequiresOutput implements sources.OutputRequirer: the MJPEG source has no
+// request/reply mode.
+func (c *MJPEGSourceProcessor) RequiresOutput() bool { return true }
+
 // Convert converts a model.InputSpec to an MJPEG source
 func (c *MJPEGSourceProcessor) Convert(input model.InputSpec) (sources.Source, error) {
-	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
+	conf, err := parseConfiguration(input.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.URL, conf.FrameInterval, conf.ReadTimeout)
-	src := NewMJPEGSource(conf)
-	return src, nil
+	return NewMJPEGSource(conf), nil
 }
 
 // Validate validates the MJPEG source configuration
 func (c *MJPEGSourceProcessor) Validate(input model.InputSpec) error {
+	_, err := parseConfiguration(input.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a source spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree.
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
-	if err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.URL == "" {
-		return fmt.Errorf("URL is required")
+		return nil, fmt.Errorf("URL is required")
 	}
-	if conf.FrameInterval < 1 {
-		return fmt.Errorf("frame interval must be at least 1")
+	if conf.FrameInterval < 0 {
+		return nil, fmt.Errorf("frame interval must be at least 1")
+	}
+	if _, set := spec["frame_interval"]; set && conf.FrameInterval < 1 {
+		return nil, fmt.Errorf("frame interval must be at least 1")
 	}
 	if conf.ReadTimeout < 0 {
-		return fmt.Errorf("read timeout must be non-negative")
+		return nil, fmt.Errorf("read timeout must be non-negative")
 	}
-	return nil
+	if conf.MaxRetries < 0 {
+		return nil, fmt.Errorf("max retries must be non-negative")
+	}
+	if conf.RetryBackoffMs < 0 {
+		return nil, fmt.Errorf("retry backoff must be non-negative")
+	}
+	withDefaults := NewConfiguration(conf.URL, conf.FrameInterval, conf.ReadTimeout)
+	withDefaults.MaxRetries = conf.MaxRetries
+	withDefaults.RetryBackoffMs = conf.RetryBackoffMs
+	return withDefaults, nil
 }

@@ -99,7 +99,7 @@ func TestMJPEGSource_ProcessMultipartStream(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		src.processMultipartStream(ctx, &buf, mw.Boundary(), output)
+		src.processMultipartStream(ctx, &buf, mw.Boundary(), output, nil)
 		close(output)
 	}()
 
@@ -145,7 +145,7 @@ func TestMJPEGSource_FrameInterval(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		src.processMultipartStream(ctx, &buf, mw.Boundary(), output)
+		src.processMultipartStream(ctx, &buf, mw.Boundary(), output, nil)
 		close(output)
 	}()
 
@@ -198,9 +198,17 @@ func TestMJPEGSourceProcessor_Validate(t *testing.T) {
 		{
 			name: "negative timeout",
 			spec: map[string]interface{}{
-				"url": "http://example.com/stream",
+				"url":          "http://example.com/stream",
+				"read_timeout": -1,
 			},
 			wantErr: true,
+		},
+		{
+			name: "defaults applied when optional fields are omitted",
+			spec: map[string]interface{}{
+				"url": "http://example.com/stream",
+			},
+			wantErr: false,
 		},
 	}
 

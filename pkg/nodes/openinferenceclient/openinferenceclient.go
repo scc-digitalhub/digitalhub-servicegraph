@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,9 @@ type OpenInferenceClient struct {
 	client pb.GRPCInferenceServiceClient
 	conn   *grpc.ClientConn
 	logger *slog.Logger
+	// shapeWarn makes the "data does not fit the configured shape" warning
+	// fire once per client instead of once per event.
+	shapeWarn sync.Once
 }
 
 // Verify OpenInferenceClient satisfies the Flow interface
@@ -46,10 +50,9 @@ var _ streams.Flow = (*OpenInferenceClient)(nil)
 
 // NewOpenInferenceClient creates a new OpenInferenceClient operator
 func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
-	// Ensure protocol default
-	if conf.Protocol == "" {
-		conf.Protocol = "grpc"
-	}
+	// Ensure defaults (num_instances, timeout, protocol) also for
+	// configurations built without parseConfiguration.
+	conf.applyDefaults()
 
 	logger := slog.Default().With(
 		slog.Group("node",
@@ -170,6 +173,11 @@ func (oic *OpenInferenceClient) stream() {
 			}()
 			oic.getLogger().Debug("Worker started", slog.Int("worker_id", workerID))
 			for element := range oic.in {
+				// Pass error events through without calling the model.
+				if streams.IsError(element) {
+					oic.out <- element
+					continue
+				}
 				oic.getLogger().Debug("Received element for inference", slog.String("model_name", oic.conf.ModelName), slog.Int("worker_id", workerID))
 				ctx := streams.ExtractContext(element)
 				oic.out <- oic.infer(streams.NewEventFrom(ctx, element))
@@ -408,6 +416,9 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 		// no templates: consider a single tensor using raw body as input
 	} else {
 		// No templates: use raw body. Determine element count based on datatype
+		if len(oic.conf.InputTensorSpec) == 0 {
+			return nil, errors.New("no input tensor configured")
+		}
 		raw := msg.GetBody()
 		name := oic.conf.InputTensorSpec[0].Name
 		mapData[name] = raw
@@ -473,10 +484,22 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 
 // buildInferInputTensor builds an InferInputTensor from a map
 func (oic *OpenInferenceClient) buildInferInputTensor(length int64, inputSpec TensorSpec) (*pb.ModelInferRequest_InferInputTensor, error) {
+	shape, ok := resolveShape(inputSpec.Shape, length)
+	if !ok {
+		// The data does not fit the configured shape: keep the historical
+		// flat shape so existing pipelines continue to work, and say so.
+		shape = []int64{1, length}
+		oic.shapeWarn.Do(func() {
+			oic.getLogger().Warn("Input data does not fit the configured tensor shape; sending a flat [1, N] shape",
+				slog.String("tensor_name", inputSpec.Name),
+				slog.Any("configured_shape", inputSpec.Shape),
+				slog.Int64("element_count", length))
+		})
+	}
 	tensor := &pb.ModelInferRequest_InferInputTensor{
 		Name:     inputSpec.Name,
 		Datatype: inputSpec.DataType,
-		Shape:    []int64{1, length},
+		Shape:    shape,
 	}
 	return tensor, nil
 }
@@ -778,12 +801,16 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 			outputMap["data"] = oic.extractTensorData(output.Datatype, output.Contents)
 		} else if i < len(response.RawOutputContents) {
 			// Use raw output contents
-			outputMap["data"] = response.RawOutputContents[i]
-			d, err := util.BytesToTensor(output.Datatype, response.RawOutputContents[i])
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert raw output contents: %w", err)
+			raw := response.RawOutputContents[i]
+			if elements, ok := decodeRawBytesTensor(output.Datatype, raw); ok {
+				outputMap["data"] = elements
+			} else {
+				d, err := util.BytesToTensor(output.Datatype, raw)
+				if err != nil {
+					return nil, fmt.Errorf("failed to convert raw output contents: %w", err)
+				}
+				outputMap["data"] = d
 			}
-			outputMap["data"] = d
 		}
 
 		responseData["outputs"] = append(responseData["outputs"].([]map[string]any), outputMap)
@@ -817,6 +844,32 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 	}
 
 	return result, nil
+}
+
+// decodeRawBytesTensor decodes a BYTES tensor from its raw representation.
+// In raw_output_contents every element of a BYTES tensor is serialized as a
+// 4-byte little-endian length followed by that many bytes (this is what
+// Triton returns). ok is false when the datatype is not BYTES or the data is
+// not framed that way; the caller then treats it as one opaque string, as
+// before.
+func decodeRawBytesTensor(datatype string, raw []byte) (elements []string, ok bool) {
+	if !strings.EqualFold(datatype, "BYTES") || len(raw) < 4 {
+		return nil, false
+	}
+	elements = []string{}
+	for offset := 0; offset < len(raw); {
+		if len(raw)-offset < 4 {
+			return nil, false
+		}
+		length := int(binary.LittleEndian.Uint32(raw[offset : offset+4]))
+		offset += 4
+		if length > len(raw)-offset {
+			return nil, false
+		}
+		elements = append(elements, string(raw[offset:offset+length]))
+		offset += length
+	}
+	return elements, true
 }
 
 // extractTensorData extracts data from InferTensorContents based on datatype
@@ -894,99 +947,22 @@ type OpenInferenceProcessor struct {
 
 // Convert creates an OpenInferenceClient from the node configuration
 func (p *OpenInferenceProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
-	// Check cache first
+	var conf *Configuration
 	if cached := spec.ConfigCache(); cached != nil {
-		conf := (*cached).(*Configuration)
-		client, err := NewOpenInferenceClient(*conf)
-		return client, err
+		conf = (*cached).(*Configuration)
+	} else {
+		parsed, err := parseConfiguration(spec.Spec)
+		if err != nil {
+			return nil, err
+		}
+		conf = parsed
+		spec.SetConfigCache(conf)
 	}
-
-	// Parse configuration
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return nil, err
-	}
-
-	// Set templates
-	if err := conf.setInputTemplates(conf.InputTemplates); err != nil {
-		return nil, err
-	}
-	if err := conf.setOutputTemplate(conf.OutputTemplate); err != nil {
-		return nil, err
-	}
-
-	// Cache configuration
-	spec.SetConfigCache(conf)
-
-	// Create client
-	client, err := NewOpenInferenceClient(*conf)
-	return client, err
+	return NewOpenInferenceClient(*conf)
 }
 
 // Validate validates the node configuration
 func (p *OpenInferenceProcessor) Validate(spec *model.NodeConfig) error {
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
-	}
-
-	if conf.Address == "" {
-		return errors.New("openinference node requires an address")
-	}
-
-	if conf.ModelName == "" {
-		return errors.New("openinference node requires a model_name")
-	}
-
-	if conf.NumInstances < 0 {
-		return errors.New("openinference node requires a non-negative num_instances")
-	}
-
-	if conf.Timeout < 0 {
-		return errors.New("openinference node requires a non-negative timeout")
-	}
-
-	// Validate input tensors
-	if conf.InputTensorSpec != nil {
-		for _, tensorSpec := range conf.InputTensorSpec {
-			if tensorSpec.DataType == "" {
-				return errors.New("input tensor spec requires a datatype")
-			}
-			if len(tensorSpec.Shape) == 0 {
-				return errors.New("input tensor spec requires a shape")
-			}
-		}
-	} else {
-		return errors.New("input tensor cannot be empty")
-	}
-
-	// Validate output tensors
-	if conf.OutputTensorSpec != nil {
-		for _, tensorSpec := range conf.OutputTensorSpec {
-			if tensorSpec.DataType == "" {
-				return errors.New("output tensor spec requires a datatype")
-			}
-			if len(tensorSpec.Shape) == 0 {
-				return errors.New("output tensor spec requires a shape")
-			}
-		}
-	} else {
-		return errors.New("output tensor cannot be empty")
-	}
-
-	// Validate input templates
-	if conf.InputTemplates != nil {
-		for _, templateSpec := range conf.InputTemplates {
-			if templateSpec.Name == "" {
-				return errors.New("input template spec requires a name")
-			}
-			if templateSpec.Template == "" {
-				return errors.New("input template spec requires a template")
-			}
-		}
-	}
-
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

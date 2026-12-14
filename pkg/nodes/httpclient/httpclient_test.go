@@ -25,8 +25,9 @@ func TestNewConfigurationDefaultsAndGround(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Ground returned error: %v", err)
 	}
-	if grounded.GetURL() != "http://example" {
-		t.Fatalf("expected URL set, got: %s", grounded.GetURL())
+	// Configured params are sent as query parameters.
+	if grounded.GetURL() != "http://example?p=v" {
+		t.Fatalf("expected URL with query params, got: %s", grounded.GetURL())
 	}
 	if grounded.GetMethod() != "GET" {
 		t.Fatalf("expected Method GET, got: %s", grounded.GetMethod())

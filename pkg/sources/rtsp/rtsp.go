@@ -34,7 +34,6 @@ import (
 // RTSPSource connects to an RTSP server and feeds video or audio events into the
 // service-graph processing pipeline.
 type RTSPSource struct {
-	sources.Source
 	Conf    *Configuration
 	factory sources.FlowFactory
 	logger  *slog.Logger
@@ -51,6 +50,13 @@ func NewRTSPSource(conf *Configuration) *RTSPSource {
 		),
 	)
 	return s
+}
+
+// Start is not supported: an RTSP stream has no caller to reply to, so the
+// source needs an output sink (see StartAsync). Graph validation rejects such
+// configurations before this is reached.
+func (s *RTSPSource) Start(factory sources.FlowFactory) error {
+	return errors.New("rtsp source has no request/reply mode: configure an 'output' or 'outputs' section")
 }
 
 // StartAsync begins reading the RTSP stream and forwarding events to the
@@ -199,6 +205,10 @@ type RTSPSourceProcessor struct {
 	sources.Converter
 	sources.Validator
 }
+
+// RequiresOutput implements sources.OutputRequirer: the RTSP source has no
+// request/reply mode.
+func (p *RTSPSourceProcessor) RequiresOutput() bool { return true }
 
 // Convert constructs an RTSPSource from the provided InputSpec.
 func (p *RTSPSourceProcessor) Convert(input model.InputSpec) (sources.Source, error) {

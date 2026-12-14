@@ -6,6 +6,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,10 +29,10 @@ import (
 )
 
 type HTTPSource struct {
-	Conf     *Configuration
-	factory  sources.FlowFactory
-	logger   *slog.Logger
-	input    chan any
+	Conf    *Configuration
+	factory sources.FlowFactory
+	logger  *slog.Logger
+	input   chan any
 
 	// listenAddr is populated once the underlying TCP listener is bound.
 	// Tests that use port 0 read this to discover the OS-assigned port.
@@ -174,22 +175,22 @@ func (s *HTTPSource) Start(factory sources.FlowFactory) error {
 func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	// Validate method
 	if r.Method != http.MethodPost {
-		http.Error(w, "Only POST method is allowed", http.StatusMethodNotAllowed)
+		writeError(w, http.StatusMethodNotAllowed, "Only POST method is allowed")
 		return
 	}
 
 	// Create context with timeout
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout*int(time.Second)))
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
 	defer cancel()
 
-	// Create channels for processing
+	// Create channels for processing. The output channel is buffered so a
+	// result that arrives after the handler gave up (timeout, client gone)
+	// does not block the flow, which can then terminate when the input closes.
 	inputChan := make(chan any)
-	outputChan := make(chan any)
-	errorChan := make(chan error, 1)
+	outputChan := make(chan any, 1)
 
-	// Ensure channels are closed
+	// Ensure the per-request flow terminates
 	defer close(inputChan)
-	defer close(errorChan)
 
 	// Start the processor
 	go chainProcessor(inputChan, outputChan, s.factory)
@@ -197,7 +198,7 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	// Read request event
 	event, err := NewHTTPEvent(r, s.Conf.MaxInputSize)
 	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
 	util.AddRequestToSpan(r.Context(), event.GetBody(), event.GetContentType())
@@ -206,31 +207,64 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	select {
 	case inputChan <- event:
 	case <-ctx.Done():
-		http.Error(w, "Processing timeout", http.StatusGatewayTimeout)
+		writeError(w, http.StatusGatewayTimeout, "Processing timeout")
 		return
 	}
 
-	// Wait for processing result or error
+	// Wait for the processing result. Failures arrive on the same channel as
+	// error events (see extension.ReplySink) and are reported to the caller
+	// with their status instead of leaving it waiting for the timeout.
 	select {
-	case result := <-outputChan:
+	case result, ok := <-outputChan:
+		if !ok {
+			writeError(w, http.StatusBadGateway, "The pipeline completed without producing a response")
+			return
+		}
 		s.writeMessage(r.Context(), w, result)
-	case err := <-errorChan:
-		http.Error(w, err.Error(), http.StatusInternalServerError)
 	case <-ctx.Done():
-		http.Error(w, "Processing timeout", http.StatusGatewayTimeout)
+		writeError(w, http.StatusGatewayTimeout, "Processing timeout")
 	}
 }
 
+// writeError replies with the given status and a JSON body {"error": "<msg>"},
+// the same shape used for pipeline failures.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	body, _ := json.Marshal(map[string]string{"error": msg})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// writeMessage writes the pipeline result as the HTTP response.
+//
+// A successful event is returned with status 200. An error event (status >=
+// 400) is returned with its own status - the status of the upstream service
+// that failed, or 502/504 when the service could not be reached - and a JSON
+// body (see streams.ErrorBody).
+//
+// Only allow-listed event headers are copied to the response (see
+// Configuration.ResponseHeaders); Content-Length is always computed from the
+// body actually written.
 func (s *HTTPSource) writeMessage(ctx context.Context, w http.ResponseWriter, msg any) {
-	var contentType string = "application/json"
+	status := http.StatusOK
+	contentType := "application/json"
 	var body []byte
 
 	switch v := msg.(type) {
 	case streams.Event:
-		body = v.GetBody()
-		contentType = v.GetContentType()
 		for k, val := range v.GetHeaders() {
-			w.Header().Set(k, val)
+			if s.Conf.forwardsResponseHeader(k) {
+				w.Header().Set(k, val)
+			}
+		}
+		if streams.IsError(v) {
+			status = streams.ErrorStatus(v)
+			body = streams.ErrorBody(v)
+		} else {
+			body = v.GetBody()
+			contentType = v.GetContentType()
 		}
 	case []byte:
 		contentType = "application/octet-stream"
@@ -239,21 +273,29 @@ func (s *HTTPSource) writeMessage(ctx context.Context, w http.ResponseWriter, ms
 		contentType = "text/plain"
 		body = []byte(v)
 	default:
-		s.logger.Warn("Received unsupported message type", slog.Any("type", v))
+		s.logger.Warn("Received unsupported message type", slog.String("type", fmt.Sprintf("%T", v)))
+		writeError(w, http.StatusBadGateway, "The pipeline produced an unsupported response type")
+		return
 	}
 
 	util.AddResponseToSpan(ctx, body, contentType)
 
-	w.Header().Set("Content-Type", contentType)
-	w.WriteHeader(http.StatusOK)
-	w.Write(body)
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 func (s *HTTPSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) error {
+	// Publish the input channel before the flow goroutine and the HTTP server
+	// start, so neither can observe it unset.
+	input := make(chan any)
+	s.input = input
 	go func() {
-		s.input = make(chan any)
-		s.factory.GenerateFlow(
-			extension.NewChanSource(s.input),
+		factory.GenerateFlow(
+			extension.NewChanSource(input),
 			sink,
 		)
 	}()
@@ -263,14 +305,12 @@ func (s *HTTPSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) 
 func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	// Validate method
 	if r.Method != http.MethodPost {
-		http.Error(w, "Only POST method is allowed", http.StatusMethodNotAllowed)
+		writeError(w, http.StatusMethodNotAllowed, "Only POST method is allowed")
 		return
 	}
 
-	contentType := r.Header.Get("Content-Type")
-
 	// Create context with timeout
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout*int(time.Second)))
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
 	defer cancel()
 
 	newCtx := context.Background()
@@ -280,7 +320,7 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	// Read request event
 	event, err := NewHTTPEventAsync(spanCtx, r, s.Conf.MaxInputSize)
 	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
 
@@ -290,21 +330,23 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	select {
 	case s.input <- event:
 	case <-ctx.Done():
-		http.Error(w, "Processing timeout", http.StatusGatewayTimeout)
+		writeError(w, http.StatusGatewayTimeout, "Processing timeout")
 		return
 	}
 
 	// Acknowledge receipt
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("ack"))
-
+	_, _ = w.Write([]byte("ack"))
 }
+
 func chainProcessor(input chan any, output chan any, factory sources.FlowFactory) {
 
+	// A ReplySink also receives error events, so the waiting caller is told
+	// about a failure.
 	factory.GenerateFlow(
 		extension.NewChanSource(input),
-		extension.NewChanSink(output),
+		extension.NewReplySink(output),
 	)
 }
 
@@ -318,35 +360,14 @@ type HTTPSourceProcessor struct {
 }
 
 func (c *HTTPSourceProcessor) Convert(input model.InputSpec) (sources.Source, error) {
-	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
+	conf, err := parseConfiguration(input.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.Port, conf.ReadTimeout, conf.WriteTimeout, conf.ProcessTimeout, conf.MaxInputSize)
-	src := NewHTTPSource(conf)
-	return src, nil
+	return NewHTTPSource(conf), nil
 }
+
 func (c *HTTPSourceProcessor) Validate(input model.InputSpec) error {
-	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
-	if err != nil {
-		return err
-	}
-	if conf.Port < 0 || conf.Port > 65535 {
-		return fmt.Errorf("invalid port number: %d", conf.Port)
-	}
-	if conf.ReadTimeout < 0 {
-		return fmt.Errorf("invalid read timeout: %d", conf.ReadTimeout)
-	}
-	if conf.WriteTimeout < 0 {
-		return fmt.Errorf("invalid write timeout: %d", conf.WriteTimeout)
-	}
-	if conf.ProcessTimeout < 0 {
-		return fmt.Errorf("invalid process timeout: %d", conf.ProcessTimeout)
-	}
-	if conf.MaxInputSize < 0 {
-		return fmt.Errorf("invalid max input size: %d", conf.MaxInputSize)
-	}
-	return nil
+	_, err := parseConfiguration(input.Spec)
+	return err
 }

@@ -53,7 +53,7 @@ func NewWebSocketClient(conf Configuration) (*WebSocketClient, error) {
 		slog.String("url", conf.URL)))
 
 	initialBackoff := time.Duration(conf.RetryBackoffMs) * time.Millisecond
-	conn, err := dialWithBackoff(ctx, logger, conf.URL, conf.MaxRetries, initialBackoff)
+	conn, err := dialWithBackoff(ctx, logger, &conf, conf.MaxRetries, initialBackoff)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("websocket: failed to connect to %s: %w", conf.URL, err)
@@ -77,14 +77,19 @@ func NewWebSocketClient(conf Configuration) (*WebSocketClient, error) {
 
 // dialWithBackoff attempts to connect to url, retrying up to maxRetries times
 // (0 = no retry, -1 = unlimited) with doubling backoff starting at initialBackoff.
-func dialWithBackoff(ctx context.Context, logger *slog.Logger, url string, maxRetries int, initialBackoff time.Duration) (*ws.Conn, error) {
+func dialWithBackoff(ctx context.Context, logger *slog.Logger, conf *Configuration, maxRetries int, initialBackoff time.Duration) (*ws.Conn, error) {
 	if initialBackoff <= 0 {
 		initialBackoff = time.Second
 	}
 	backoff := initialBackoff
+	url, err := conf.dialURL()
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+	header := conf.dialHeader()
 
 	for attempt := 1; ; attempt++ {
-		conn, _, err := ws.DefaultDialer.DialContext(ctx, url, nil)
+		conn, _, err := ws.DefaultDialer.DialContext(ctx, url, header)
 		if err == nil {
 			return conn, nil
 		}
@@ -109,7 +114,7 @@ func dialWithBackoff(ctx context.Context, logger *slog.Logger, url string, maxRe
 // backoff policy as the initial connection.
 func (wsc *WebSocketClient) reconnect() error {
 	initialBackoff := time.Duration(wsc.conf.RetryBackoffMs) * time.Millisecond
-	conn, err := dialWithBackoff(wsc.ctx, wsc.logger, wsc.conf.URL, wsc.conf.MaxRetries, initialBackoff)
+	conn, err := dialWithBackoff(wsc.ctx, wsc.logger, &wsc.conf, wsc.conf.MaxRetries, initialBackoff)
 	if err != nil {
 		return err
 	}
@@ -283,44 +288,21 @@ type WSProcessor struct {
 }
 
 func (c *WSProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
-	var newConf *Configuration
+	var conf *Configuration
 	if cached := spec.ConfigCache(); cached != nil {
-		newConf = (*cached).(*Configuration)
+		conf = (*cached).(*Configuration)
 	} else {
-		conf := &Configuration{}
-		err := util.Convert(spec.Spec, conf)
+		parsed, err := parseConfiguration(spec.Spec)
 		if err != nil {
 			return nil, err
 		}
-		conf.setInputTemplate(conf.InputTemplate)
-		conf.setOutputTemplate(conf.OutputTemplate)
-		newConf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.MsgType)
-		newConf.inTemplateObj = conf.inTemplateObj
-		newConf.outTemplateObj = conf.outTemplateObj
-		newConf.MaxRetries = conf.MaxRetries
-		newConf.RetryBackoffMs = conf.RetryBackoffMs
-		spec.SetConfigCache(newConf)
+		conf = parsed
+		spec.SetConfigCache(conf)
 	}
-	src, err := NewWebSocketClient(*newConf)
-	if err != nil {
-		return nil, err
-	}
-	return src, nil
+	return NewWebSocketClient(*conf)
 }
 
 func (c *WSProcessor) Validate(spec *model.NodeConfig) error {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-
-	if err != nil {
-		return err
-	}
-	if conf.URL == "" {
-		return fmt.Errorf("wsclient node requires a valid URL")
-	}
-	if conf.MsgType != ws.TextMessage && conf.MsgType != ws.BinaryMessage {
-		return fmt.Errorf("wsclient node requires a valid message type")
-	}
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

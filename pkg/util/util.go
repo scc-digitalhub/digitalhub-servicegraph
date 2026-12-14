@@ -648,7 +648,42 @@ func ConvertElement(elem any, dataType string) []byte {
 	return nil
 }
 
+// float32ToFloat16 converts a float32 to IEEE 754 half precision (binary16),
+// rounding to nearest even. Values beyond the half-precision range become
+// infinity; values below the smallest subnormal become (signed) zero.
 func float32ToFloat16(f float32) uint16 {
 	bits := math.Float32bits(f)
-	return uint16(bits >> 16)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits>>23)&0xFF) - 127 // unbiased exponent
+	mant := bits & 0x7FFFFF
+
+	switch {
+	case exp == 128: // Inf or NaN
+		if mant != 0 {
+			return sign | 0x7E00 // quiet NaN
+		}
+		return sign | 0x7C00
+	case exp > 15: // overflow -> Inf
+		return sign | 0x7C00
+	case exp >= -14: // normalized half
+		half := uint32(exp+15)<<10 | mant>>13
+		// round to nearest even on the 13 dropped bits; a carry correctly
+		// rolls into the exponent (and into Inf at the top of the range)
+		if rem := mant & 0x1FFF; rem > 0x1000 || (rem == 0x1000 && half&1 == 1) {
+			half++
+		}
+		return sign | uint16(half)
+	case exp >= -25: // subnormal half (exp == -25 can still round up to the smallest subnormal)
+		mant |= 0x800000 // restore the implicit leading 1
+		shift := uint(-exp - 1)
+		half := mant >> shift
+		rem := mant & (1<<shift - 1)
+		halfway := uint32(1) << (shift - 1)
+		if rem > halfway || (rem == halfway && half&1 == 1) {
+			half++
+		}
+		return sign | uint16(half)
+	default: // underflow -> signed zero
+		return sign
+	}
 }

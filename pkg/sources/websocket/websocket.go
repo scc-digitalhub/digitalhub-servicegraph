@@ -6,6 +6,7 @@ package websocket
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,7 @@ type WSSource struct {
 	factory     sources.FlowFactory
 	Conf        *Configuration
 	connections map[*websocket.Conn]bool
+	active      int // connection slots in use (guarded by mutex)
 	mutex       *sync.Mutex
 	logger      *slog.Logger
 	sink        *streams.Sink
@@ -155,16 +157,21 @@ func (s *WSSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) er
 }
 
 func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
+	// Reserve a connection slot before upgrading so the capacity limit holds
+	// under concurrent handshakes and a rejected client gets a proper reply.
+	if !s.reserveSlot() {
+		s.logger.Warn("Capacity limit reached, rejecting connection",
+			slog.Int("capacity", s.Conf.Capacity),
+			slog.String("remote", r.RemoteAddr))
+		http.Error(w, "connection capacity reached", http.StatusServiceUnavailable)
+		return
+	}
+
 	// Upgrade the HTTP connection to a WebSocket connection
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		s.releaseSlot(nil)
 		s.logger.Error("Error upgrading:", slog.Any("error", err))
-		return
-	}
-	// defer conn.Close()
-
-	if len(s.connections) >= s.Conf.Capacity {
-		s.logger.Error("Capacity limit reached")
 		return
 	}
 
@@ -175,16 +182,49 @@ func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
 	go s.handleConnection(conn)
 }
 
+// reserveSlot claims one of the Capacity connection slots.
+func (s *WSSource) reserveSlot() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.active >= s.Conf.Capacity {
+		return false
+	}
+	s.active++
+	return true
+}
+
+// releaseSlot frees a connection slot and forgets the connection (if any).
+func (s *WSSource) releaseSlot(conn *websocket.Conn) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if conn != nil {
+		delete(s.connections, conn)
+	}
+	if s.active > 0 {
+		s.active--
+	}
+}
+
 func (s *WSSource) handleConnection(conn *websocket.Conn) {
 	input := make(chan any)
-	var output chan any
 	var sink streams.Sink
+	// outputDone is closed once everything the flow produced for this
+	// connection has been written back (request/reply mode only).
+	outputDone := make(chan struct{})
 	if s.sink == nil {
-		output = make(chan any)
-		sink = extension.NewChanSink(output)
-		go s.handleOutput(conn, output)
+		output := make(chan any)
+		// A ReplySink also receives error events, so the client is told
+		// about a failure instead of getting no answer.
+		sink = extension.NewReplySink(output)
+		go func() {
+			defer close(outputDone)
+			s.handleOutput(conn, output)
+		}()
 	} else {
-		sink = *s.sink
+		// The output sink is shared by all connections: the per-connection
+		// flow must not close it when this connection goes away.
+		sink = newSharedSinkRef(*s.sink)
+		close(outputDone)
 	}
 
 	go func() {
@@ -198,26 +238,52 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 	for {
 		messageType, message, err := conn.ReadMessage()
 		if err != nil {
-			s.cleanConnection(conn, err)
+			s.logReadEnd(err)
 			break
 		}
 
 		event, err := NewSocketEvent(context.Background(), message, messageType)
 		if err != nil {
-			s.cleanConnection(conn, err)
+			s.logReadEnd(err)
 			break
 		}
 		input <- event
-		// output <- event
 	}
 	s.logger.Info("Input processing closed")
 
+	// Closing the input lets the per-connection flow drain and terminate.
+	close(input)
+	// Give in-flight results a bounded time to be written back, then close
+	// the connection and free its slot.
+	select {
+	case <-outputDone:
+	case <-time.After(connectionDrainTimeout):
+	}
+	_ = conn.Close()
+	s.releaseSlot(conn)
+}
+
+// connectionDrainTimeout bounds how long a closing connection waits for the
+// results of messages it already submitted.
+const connectionDrainTimeout = 5 * time.Second
+
+func (s *WSSource) logReadEnd(err error) {
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
+		s.logger.Info("Connection closed by client", slog.Any("reason", err))
+		return
+	}
+	s.logger.Error("Error reading message:", slog.Any("error", err))
 }
 
 func (s *WSSource) handleOutput(conn *websocket.Conn, output chan any) {
 	s.logger.Info("Start processing output")
 
+	failed := false
 	for msg := range output {
+		if failed {
+			// The connection is gone; keep draining so the flow can finish.
+			continue
+		}
 		var err error
 		switch message := msg.(type) {
 		case SocketEvent:
@@ -225,7 +291,9 @@ func (s *WSSource) handleOutput(conn *websocket.Conn, output chan any) {
 		case *SocketEvent:
 			err = conn.WriteMessage(message.messageType, message.body)
 		case streams.Event:
-			if strings.EqualFold("application/octet-stream", message.GetContentType()) {
+			if streams.IsError(message) {
+				err = conn.WriteMessage(websocket.TextMessage, errorMessage(message))
+			} else if strings.EqualFold("application/octet-stream", message.GetContentType()) {
 				err = conn.WriteMessage(websocket.BinaryMessage, message.GetBody())
 			} else {
 				err = conn.WriteMessage(websocket.TextMessage, message.GetBody())
@@ -240,18 +308,56 @@ func (s *WSSource) handleOutput(conn *websocket.Conn, output chan any) {
 
 		if err != nil {
 			s.logger.Error("Error processing message:", slog.Any("error", err))
+			failed = true
 		}
 	}
 	s.logger.Info("Output processing closed")
-
 }
 
-func (s *WSSource) cleanConnection(conn *websocket.Conn, err error) {
-	s.logger.Error("Error reading message:", slog.Any("error", err))
-	s.mutex.Lock()
-	delete(s.connections, conn)
-	s.mutex.Unlock()
+// errorMessage renders an error event as the text message sent to the client:
+//
+//	{"status": <code>, "error": <message or upstream error object>}
+//
+// A WebSocket message has no status line, so the status travels in the body.
+func errorMessage(ev streams.Event) []byte {
+	var detail any
+	if err := json.Unmarshal(streams.ErrorBody(ev), &detail); err != nil {
+		detail = string(ev.GetBody())
+	}
+	// Unwrap {"error": X} so the envelope is not nested.
+	if obj, ok := detail.(map[string]any); ok && len(obj) == 1 {
+		if inner, has := obj["error"]; has {
+			detail = inner
+		}
+	}
+	out, _ := json.Marshal(map[string]any{
+		"status": streams.ErrorStatus(ev),
+		"error":  detail,
+	})
+	return out
 }
+
+// sharedSinkRef lets a per-connection flow write to a sink shared by all
+// connections: closing the ref (which a flow does when its input ends) stops
+// the forwarding but leaves the shared sink open for the other connections.
+type sharedSinkRef struct {
+	in   chan any
+	done chan struct{}
+}
+
+func newSharedSinkRef(target streams.Sink) *sharedSinkRef {
+	ref := &sharedSinkRef{in: make(chan any), done: make(chan struct{})}
+	go func() {
+		defer close(ref.done)
+		for e := range ref.in {
+			target.In() <- e
+		}
+	}()
+	return ref
+}
+
+func (r *sharedSinkRef) In() chan<- any   { return r.in }
+func (r *sharedSinkRef) AwaitCompletion() { <-r.done }
 
 func init() {
 	sources.RegistrySingleton.Register("websocket", &WebSocketProcessor{})
@@ -263,27 +369,41 @@ type WebSocketProcessor struct {
 }
 
 func (c *WebSocketProcessor) Convert(input model.InputSpec) (sources.Source, error) {
-	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
+	conf, err := parseConfiguration(input.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.Port, conf.Capacity)
-	src := NewWSSource(conf)
-	return src, nil
+	return NewWSSource(conf), nil
 }
 
 func (c *WebSocketProcessor) Validate(input model.InputSpec) error {
+	_, err := parseConfiguration(input.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a source spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree.
+//
+// An omitted port means the documented default (8080); an explicit "port: 0"
+// asks the OS for a free port. An omitted capacity means the default (10).
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	err := util.Convert(input.Spec, conf)
-	if err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.Port < 0 || conf.Port > 65535 {
-		return fmt.Errorf("invalid port number: %d", conf.Port)
+		return nil, fmt.Errorf("invalid port number: %d", conf.Port)
 	}
-	if conf.Capacity <= 0 {
-		return fmt.Errorf("invalid capacity: %d", conf.Capacity)
+	if conf.Capacity < 0 {
+		return nil, fmt.Errorf("invalid capacity: %d", conf.Capacity)
 	}
-	return nil
+	if _, set := spec["capacity"]; set && conf.Capacity == 0 {
+		return nil, fmt.Errorf("invalid capacity: %d", conf.Capacity)
+	}
+	port := conf.Port
+	if _, set := spec["port"]; !set {
+		port = defaultServerPort
+	}
+	return NewConfiguration(port, conf.Capacity), nil
 }

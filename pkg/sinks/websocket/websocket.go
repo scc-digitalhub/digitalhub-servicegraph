@@ -35,7 +35,11 @@ func NewWebSocketSink(conf Configuration) (*WebSocketSink, error) {
 // NewWebSocketSinkWithDialer returns a new [WebSocketSink] using the provided dialer.
 func NewWebSocketSinkWithDialer(conf Configuration, dialer *ws.Dialer) (*WebSocketSink, error) {
 	// create a new client connection
-	conn, _, err := dialer.Dial(conf.URL, nil)
+	target, err := conf.dialURL()
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	conn, _, err := dialer.Dial(target, conf.dialHeader())
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
@@ -108,28 +112,38 @@ type WebSocketProcessor struct {
 }
 
 func (c *WebSocketProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(output.Spec, conf)
+	conf, err := parseConfiguration(output.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.MsgType)
-	src, err := NewWebSocketSink(*conf)
-	if err != nil {
-		return nil, err
-	}
-	return src, nil
+	return NewWebSocketSink(*conf)
 }
 
 func (c *WebSocketProcessor) Validate(spec model.OutputSpec) error {
+	_, err := parseConfiguration(spec.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a sink spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree. An omitted msg_type means text (1).
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.URL == "" {
-		return fmt.Errorf("url is required for websocket sink")
+		return nil, fmt.Errorf("url is required for websocket sink")
 	}
-	return nil
+	if conf.MsgType == 0 {
+		conf.MsgType = ws.TextMessage
+	}
+	if conf.MsgType != ws.TextMessage && conf.MsgType != ws.BinaryMessage {
+		return nil, fmt.Errorf("msg_type must be 1 (text) or 2 (binary) for websocket sink")
+	}
+	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.MsgType)
+	if _, err := conf.dialURL(); err != nil {
+		return nil, fmt.Errorf("invalid url for websocket sink: %w", err)
+	}
+	return conf, nil
 }

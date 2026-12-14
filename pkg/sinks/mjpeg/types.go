@@ -5,14 +5,14 @@
 package mjpeg
 
 const (
-	defaultPort   = 8090
+	defaultPort   = 8091
 	defaultPath   = "/stream"
 	mjpegBoundary = "mjpegboundary"
 )
 
 // Configuration holds the MJPEG sink configuration.
 type Configuration struct {
-	// Port is the TCP port the HTTP server listens on. Defaults to 8090.
+	// Port is the TCP port the HTTP server listens on. Defaults to 8091 (8090 is the health server default).
 	Port int `json:"port,omitempty"`
 	// Path is the HTTP path that serves the MJPEG stream. Defaults to "/stream".
 	Path string `json:"path,omitempty"`

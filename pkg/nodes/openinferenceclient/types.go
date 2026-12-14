@@ -5,6 +5,8 @@ package openinferenceclient
 // SPDX-License-Identifier: Apache-2.0
 
 import (
+	"errors"
+	"strings"
 	"text/template"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
@@ -66,17 +68,149 @@ type InputTemplateSpec struct {
 	Template string `json:"template"`
 }
 
+const (
+	defaultNumInstances = 1
+	defaultTimeout      = 30 // seconds
+	defaultProtocol     = "grpc"
+)
+
 // NewConfiguration creates a new Configuration with default values
 func NewConfiguration(address, modelName string) *Configuration {
 	conf := &Configuration{
 		Address:             address,
 		ModelName:           modelName,
-		NumInstances:        1,
-		Timeout:             30,
-		Protocol:            "grpc",
 		inputTemplateObjMap: make(map[string]*template.Template),
 	}
+	conf.applyDefaults()
 	return conf
+}
+
+// applyDefaults fills unset fields with the documented defaults.
+func (conf *Configuration) applyDefaults() {
+	if conf.NumInstances <= 0 {
+		conf.NumInstances = defaultNumInstances
+	}
+	if conf.Timeout <= 0 {
+		conf.Timeout = defaultTimeout
+	}
+	if conf.Protocol == "" {
+		conf.Protocol = defaultProtocol
+	}
+	conf.Protocol = strings.ToLower(conf.Protocol)
+}
+
+// parseConfiguration is the single entry point turning a node spec into a
+// Configuration: decode (strict), validate, apply defaults, compile templates.
+// Both Validate and Convert use it so they always agree.
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
+	conf := &Configuration{}
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
+	}
+
+	if conf.Address == "" {
+		return nil, errors.New("openinference node requires an address")
+	}
+	if conf.ModelName == "" {
+		return nil, errors.New("openinference node requires a model_name")
+	}
+	if conf.NumInstances < 0 {
+		return nil, errors.New("openinference node requires a non-negative num_instances")
+	}
+	if conf.Timeout < 0 {
+		return nil, errors.New("openinference node requires a non-negative timeout")
+	}
+	if conf.MaxRetries < 0 {
+		return nil, errors.New("openinference node requires a non-negative max_retries")
+	}
+	conf.applyDefaults()
+	if conf.Protocol != "grpc" && conf.Protocol != "rest" {
+		return nil, errors.New("openinference node protocol must be \"grpc\" or \"rest\"")
+	}
+
+	// Validate input tensors
+	if len(conf.InputTensorSpec) == 0 {
+		return nil, errors.New("input tensor cannot be empty")
+	}
+	for _, tensorSpec := range conf.InputTensorSpec {
+		if tensorSpec.DataType == "" {
+			return nil, errors.New("input tensor spec requires a datatype")
+		}
+		if len(tensorSpec.Shape) == 0 {
+			return nil, errors.New("input tensor spec requires a shape")
+		}
+	}
+
+	// Validate output tensors
+	if conf.OutputTensorSpec == nil {
+		return nil, errors.New("output tensor cannot be empty")
+	}
+	for _, tensorSpec := range conf.OutputTensorSpec {
+		if tensorSpec.DataType == "" {
+			return nil, errors.New("output tensor spec requires a datatype")
+		}
+		if len(tensorSpec.Shape) == 0 {
+			return nil, errors.New("output tensor spec requires a shape")
+		}
+	}
+
+	// Validate and compile templates
+	for _, templateSpec := range conf.InputTemplates {
+		if templateSpec.Name == "" {
+			return nil, errors.New("input template spec requires a name")
+		}
+		if templateSpec.Template == "" {
+			return nil, errors.New("input template spec requires a template")
+		}
+	}
+	if err := conf.setInputTemplates(conf.InputTemplates); err != nil {
+		return nil, err
+	}
+	if err := conf.setOutputTemplate(conf.OutputTemplate); err != nil {
+		return nil, err
+	}
+	return conf, nil
+}
+
+// resolveShape returns the tensor shape to send for elementCount elements.
+//
+// A fully specified shape is used as configured when it holds exactly
+// elementCount elements. Wildcard dimensions (-1) are resolved: all but the
+// last wildcard become 1 and the last one takes the remaining elements, so
+// [-1, -1] yields [1, N] and [-1, 3, 224, 224] yields [1, 3, 224, 224].
+// ok is false when the data does not fit the configured shape; the caller then
+// falls back to the flat [1, N] shape.
+func resolveShape(shape []int64, elementCount int64) (resolved []int64, ok bool) {
+	if len(shape) == 0 || elementCount < 0 {
+		return nil, false
+	}
+	fixed := int64(1)
+	lastWildcard := -1
+	for i, dim := range shape {
+		switch {
+		case dim == -1:
+			lastWildcard = i
+		case dim <= 0:
+			return nil, false
+		default:
+			fixed *= dim
+		}
+	}
+	resolved = make([]int64, len(shape))
+	for i, dim := range shape {
+		if dim == -1 {
+			dim = 1
+		}
+		resolved[i] = dim
+	}
+	if lastWildcard < 0 {
+		return resolved, fixed == elementCount
+	}
+	if elementCount%fixed != 0 {
+		return nil, false
+	}
+	resolved[lastWildcard] = elementCount / fixed
+	return resolved, true
 }
 
 // setInputTemplate compiles the input tensor specification template

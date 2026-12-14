@@ -35,7 +35,7 @@ function InputConfigForm({ data, onChange, errors = [] }) {
       {...fe('port')}
       sx={{ mb: 2 }} />
     {numField('Read Timeout (s)',    'read_timeout',    '10',      'Default: 10 s')}
-    {numField('Write Timeout (s)',   'write_timeout',   '10',      'Default: 10 s')}
+    {numField('Write Timeout (s)',   'write_timeout',   '35',      'Default: process timeout + 5 s')}
     {numField('Process Timeout (s)', 'process_timeout', '30',      'Default: 30 s')}
     {numField('Max Input Size (B)',  'max_input_size',  '10485760','Default: 10 MB')}
   </>)

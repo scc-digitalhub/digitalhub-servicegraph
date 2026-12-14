@@ -25,3 +25,11 @@ type Source interface {
 type Stoppable interface {
 	Stop(ctx context.Context) error
 }
+
+// OutputRequirer is an optional capability of a source plugin (the value
+// registered in the registry). A plugin returning true from RequiresOutput
+// only supports StartAsync: it has no request/reply mode, so a graph using it
+// must declare an output. Graph validation rejects such graphs up front.
+type OutputRequirer interface {
+	RequiresOutput() bool
+}

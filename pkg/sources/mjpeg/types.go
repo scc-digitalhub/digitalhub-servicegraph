@@ -6,6 +6,7 @@ package mjpeg
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -86,7 +87,7 @@ func (e *MJPEGEvent) GetFrameNumber() int64 {
 func (e *MJPEGEvent) GetHeaders() map[string]string {
 	return map[string]string{
 		"Content-Type":   "image/jpeg",
-		"X-Frame-Number": string(rune(e.frameNum)),
+		"X-Frame-Number": strconv.FormatInt(e.frameNum, 10),
 	}
 }
 

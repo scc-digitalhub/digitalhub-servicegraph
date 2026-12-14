@@ -98,7 +98,7 @@ make start
 
 2. In a separate terminal, run the service graph:
 ```bash
-../../servicegraph -config anonymization-pipeline.yaml
+../../servicegraph anonymization-pipeline.yaml
 ```
 
 #### Option 2: Manual Execution
@@ -111,7 +111,7 @@ python3 anonymization_service.py
 
 2. In a separate terminal, run the service graph:
 ```bash
-../../servicegraph -config anonymization-pipeline.yaml
+../../servicegraph anonymization-pipeline.yaml
 ```
 
 #### Option 3: Docker Compose

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -493,10 +494,10 @@ func TestIntegration_SimpleHTTPAsync(t *testing.T) {
 
 func TestIntegration_SimpleHTTPSyncEnsemble(t *testing.T) {
 	// Create mock server that tracks requests
-	requestCount := 0
+	var requestCount atomic.Int32 // both branches call the mock concurrently
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			requestCount++
+			requestCount.Add(1)
 			body, _ := io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusOK)
 			w.Write(body)
@@ -549,7 +550,7 @@ func TestIntegration_SimpleHTTPSyncEnsemble(t *testing.T) {
 	assert.Contains(t, string(body), "test message")
 
 	// Verify both services were called (ensemble with concat mode)
-	assert.Equal(t, 2, requestCount)
+	assert.Equal(t, int32(2), requestCount.Load())
 
 	// Wait for context timeout or error
 	select {

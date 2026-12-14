@@ -454,8 +454,8 @@ func TestMergeFunctionByNameAndConcat_StringAndBytesAndEvents_Merged(t *testing.
 	e1, _ := streams.NewGenericEvent(ctx, []byte("t1"), "", "", map[string]string{"content-type": "text/plain"}, nil, 200)
 	e2, _ := streams.NewGenericEvent(ctx, []byte("t2"), "", "", map[string]string{"content-type": "text/plain"}, nil, 200)
 	ev = flow.Concat([]interface{}{e1, e2})
-	if string(ev.GetBody()) != "[116 49][116 50]" {
-		t.Fatalf("expected numeric representation got %s", string(ev.GetBody()))
+	if string(ev.GetBody()) != "t1t2" {
+		t.Fatalf("expected concatenated text got %s", string(ev.GetBody()))
 	}
 
 	// Concat streams.Event with application/json

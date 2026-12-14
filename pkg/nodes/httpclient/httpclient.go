@@ -6,10 +6,12 @@ package httpclient
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -135,6 +137,9 @@ func (hc *HttpClient) stream() {
 
 func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	rootContext := msg.GetContext()
+	if rootContext == nil {
+		rootContext = context.Background()
+	}
 
 	// create span for http client call
 	tr := otel.Tracer("example/client")
@@ -162,7 +167,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	// Determine which status codes should be retried.
 	retryOn := hc.conf.RetryOn
 	if retryOn == nil {
-		retryOn = []int{500, 502, 503, 504}
+		retryOn = defaultRetryOn
 	}
 	backoff := time.Duration(hc.conf.RetryBackoffMs) * time.Millisecond
 	if backoff <= 0 {
@@ -170,6 +175,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	}
 
 	var resp *http.Response
+	var resBody []byte
 	var lastErr error
 	for attempt := 1; attempt <= hc.conf.MaxRetries+1; attempt++ {
 		if bodyReader != nil {
@@ -177,60 +183,62 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 			_, _ = bodyReader.Seek(0, io.SeekStart)
 		}
 		// Create a fresh request for each attempt (bodies cannot be replayed).
-		httpReq2, err2 := http.NewRequestWithContext(rootContext, strings.ToUpper(req.GetMethod()), req.GetURL(), bodyReader)
+		var reqBody io.Reader
+		if bodyReader != nil {
+			reqBody = bodyReader
+		}
+		httpReq2, err2 := http.NewRequestWithContext(rootContext, strings.ToUpper(req.GetMethod()), req.GetURL(), reqBody)
 		if err2 != nil {
-			return streams.NewErrorEvent(rootContext, err2, 500)
+			return streams.NewErrorEvent(rootContext, err2, http.StatusInternalServerError)
 		}
-		if req.GetHeaders() != nil {
-			for header, value := range req.GetHeaders() {
-				httpReq2.Header.Set(header, value)
-			}
+		for header, value := range req.GetHeaders() {
+			httpReq2.Header.Set(header, value)
 		}
-		resp, lastErr = hc.httpClient.Do(httpReq2)
-		if lastErr != nil {
-			if resp != nil {
-				resp.Body.Close()
-				resp = nil
-			}
-		} else if slices.Contains(retryOn, resp.StatusCode) {
-			// Consume and close the body before retry.
-			_, _ = io.ReadAll(resp.Body)
-			resp.Body.Close()
-			lastErr = fmt.Errorf("retryable status code: %d", resp.StatusCode)
-			resp = nil
-		} else {
+		resp, resBody, lastErr = hc.do(httpReq2)
+		retryable := lastErr != nil || slices.Contains(retryOn, resp.StatusCode)
+		if !retryable || attempt > hc.conf.MaxRetries || rootContext.Err() != nil {
 			break
 		}
-		if attempt <= hc.conf.MaxRetries {
-			hc.logger.Warn("HTTP call failed, retrying",
-				slog.String("url", req.GetURL()),
-				slog.Int("attempt", attempt),
-				slog.Duration("backoff", backoff),
-				slog.Any("error", lastErr))
-			time.Sleep(backoff)
-			backoff = min(backoff*2, 10*time.Second)
+		cause := lastErr
+		if cause == nil {
+			cause = fmt.Errorf("retryable status code: %d", resp.StatusCode)
 		}
+		hc.logger.Warn("HTTP call failed, retrying",
+			slog.String("url", req.GetURL()),
+			slog.Int("attempt", attempt),
+			slog.Duration("backoff", backoff),
+			slog.Any("error", cause))
+		select {
+		case <-time.After(backoff):
+		case <-rootContext.Done():
+		}
+		backoff = min(backoff*2, 10*time.Second)
 	}
 	if lastErr != nil {
-		return streams.NewErrorEvent(rootContext, lastErr, 500)
+		// No response from the upstream service: report it the way a gateway
+		// does (504 on timeout, 502 otherwise).
+		return streams.NewErrorEvent(rootContext, lastErr, transportErrorStatus(lastErr))
 	}
-	defer resp.Body.Close()
 
-	// read response body
-	resBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return streams.NewErrorEvent(rootContext, err, 500)
-	}
-	// process response body template if specified
-	body, err := util.ConvertBody(resBody, hc.conf.outTemplateObj)
-	if err != nil {
-		return streams.NewErrorEvent(rootContext, err, 500)
+	body := resBody
+	if resp.StatusCode < 400 {
+		// The output template describes the shape of a successful response;
+		// error responses are passed on untouched so the upstream status and
+		// error payload reach the caller / error sink.
+		body, err = util.ConvertBody(resBody, hc.conf.outTemplateObj)
+		if err != nil {
+			return streams.NewErrorEvent(rootContext, err, http.StatusInternalServerError)
+		}
 	}
 
 	headers := make(map[string]string)
 	for key, values := range resp.Header {
 		headers[key] = strings.Join(values, ", ")
 	}
+	// The body may have been rewritten by the output template (and is fully
+	// buffered either way), so the upstream framing headers no longer apply.
+	delete(headers, "Content-Length")
+	delete(headers, "Transfer-Encoding")
 
 	result, err := streams.NewGenericEventBuilder(rootContext).
 		WithBody(body).
@@ -240,12 +248,39 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 		WithStatus(resp.StatusCode).
 		Build()
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, err, 500)
+		return streams.NewErrorEvent(rootContext, err, http.StatusInternalServerError)
 	}
 
 	util.AddResponseToSpan(childCtx, result.GetBody(), result.GetContentType())
 
 	return result
+}
+
+// do performs a single request attempt and reads the whole response body.
+func (hc *HttpClient) do(req *http.Request) (*http.Response, []byte, error) {
+	resp, err := hc.httpClient.Do(req)
+	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, body, nil
+}
+
+// transportErrorStatus maps a failed round trip (no response received) to the
+// status a gateway reports: 504 for timeouts, 502 for everything else.
+func transportErrorStatus(err error) int {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
 }
 
 func createClient() *http.Client {
@@ -280,60 +315,21 @@ type HTTPProcessor struct {
 }
 
 func (c *HTTPProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
-	// marshal to json, unmarshal to config
-	var newConf *Configuration
+	var conf *Configuration
 	if cached := spec.ConfigCache(); cached != nil {
-		newConf = (*cached).(*Configuration)
+		conf = (*cached).(*Configuration)
 	} else {
-		conf := &Configuration{}
-		err := util.Convert(spec.Spec, conf)
+		parsed, err := parseConfiguration(spec.Spec)
 		if err != nil {
 			return nil, err
 		}
-		conf.setInputTemplate(conf.InputTemplate)
-		conf.setOutputTemplate(conf.OutputTemplate)
-		newConf = NewConfiguration(conf.URL, conf.Method, conf.Params, conf.Headers, conf.NumInstances)
-		newConf.inTemplateObj = conf.inTemplateObj
-		newConf.outTemplateObj = conf.outTemplateObj
-		spec.SetConfigCache(newConf)
+		conf = parsed
+		spec.SetConfigCache(conf)
 	}
-	src := NewHttpClient(*newConf)
-
-	return src, nil
+	return NewHttpClient(*conf), nil
 }
 
 func (c *HTTPProcessor) Validate(spec *model.NodeConfig) error {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-
-	if err != nil {
-		return err
-	}
-	if conf.InputTemplate != "" {
-		_, err := util.BuildTemplate(conf.InputTemplate, "inputTemplate")
-		if err != nil {
-			return errors.New("httpclient node has invalid input_template: " + err.Error())
-		}
-	}
-	if conf.OutputTemplate != "" {
-		_, err := util.BuildTemplate(conf.OutputTemplate, "outputTemplate")
-		if err != nil {
-			return errors.New("httpclient node has invalid output_template: " + err.Error())
-		}
-	}
-	if conf.URL == "" {
-		return errors.New("httpclient node requires a valid url")
-	}
-
-	allowedMethods := []string{http.MethodConnect, http.MethodDelete, http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPatch, http.MethodPost, http.MethodPut, http.MethodTrace}
-	if conf.Method != "" && !slices.Contains(allowedMethods, strings.ToUpper(conf.Method)) {
-		return errors.New("httpclient node requires a valid method")
-	}
-
-	if conf.NumInstances < 0 {
-		return errors.New("httpclient node requires a valid number of instances")
-	}
-
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

@@ -25,9 +25,14 @@ Receives HTTP requests and converts them into stream events.
 **Configuration:**
 - `port` (int): Server port (default: 8080)
 - `read_timeout` (int): Read timeout in seconds (default: 10)
-- `write_timeout` (int): Write timeout in seconds (default: 10)
+- `write_timeout` (int): Time allowed in seconds to handle a request, from reading its headers to the end of the response (default: `process_timeout` + 5). Keep it above `process_timeout`: a request that outlives `write_timeout` has its connection closed without a reply.
 - `process_timeout` (int): Processing timeout in seconds (default: 30)
 - `max_input_size` (int64): Maximum input size in bytes (default: 10MB)
+- `response_headers` ([]string): Additional headers of the pipeline result to copy to the HTTP response in synchronous mode (case-insensitive). By default only `Content-Type`, `Content-Language`, `Content-Disposition` and `Retry-After` are forwarded; `Content-Length` is always computed from the returned body.
+
+Omitting `port` selects the default; `port: 0` asks the operating system for a free port.
+
+Without an `output`/`outputs` section the source works in **synchronous** (request/reply) mode: the caller receives the result of the flow, or the failure as described in [Error handling](#error-handling). With an output the source acknowledges each request with `ack` and the result goes to the configured sinks.
 
 **Usage:**
 ```yaml
@@ -43,7 +48,9 @@ Receives WebSocket messages and converts them into stream events.
 
 **Configuration:**
 - `port` (int): Server port (default: 8080)
-- `capacity` (int): Channel capacity for message buffering (default: 10)
+- `capacity` (int): Maximum number of concurrent client connections (default: 10). Further connection attempts are rejected with HTTP 503.
+
+Clients connect to the `/ws` path. In request/reply mode (no output configured) a failed message is answered with a text message `{"status": <code>, "error": <details>}` (see [Error handling](#error-handling)).
 
 **Usage:**
 ```yaml
@@ -59,7 +66,11 @@ Reads multipart MJPEG streams (commonly from IP cameras or video endpoints) and 
 **Configuration:**
 - `url` (string): MJPEG stream URL (required)
 - `frame_interval` (int): Process every Nth frame (default: 1 — all frames)
-- `read_timeout` (int): Read timeout in seconds (default: 10)
+- `read_timeout` (int): Maximum time in seconds to wait for the connection or for the next frame before the stream is considered stalled and reconnected (default: 10)
+- `max_retries` (int): Maximum reconnect attempts; 0 = unlimited (default: 0)
+- `retry_backoff_ms` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000)
+
+The MJPEG source is stream-only: the graph must declare an `output` or `outputs` section.
 
 **Usage:**
 ```yaml
@@ -86,6 +97,8 @@ Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 aud
 - `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0).
 - `max_retries` (int): Maximum reconnect attempts; 0 = unlimited (default: 0).
 - `retry_backoff` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000).
+
+The RTSP source is stream-only: the graph must declare an `output` or `outputs` section.
 
 **Usage — video:**
 ```yaml
@@ -144,7 +157,7 @@ outputs:
       file_name: "output.txt"
 ```
 
-When both `output` and `outputs` are present, `outputs` takes precedence for sink construction; `output` is kept for backward compatibility. All enabled outputs receive every event (fan-out). Disabled entries are ignored and can be switched on at runtime without editing the YAML file.
+When both `output` and `outputs` are present, `outputs` takes precedence for sink construction and `output` is ignored; `output` is kept for backward compatibility. All enabled outputs receive every event (fan-out). Disabled entries are ignored and can be switched on at runtime without editing the YAML file.
 
 #### Enabling / disabling outputs at runtime
 
@@ -152,12 +165,12 @@ Use run arguments with the `outputs.<kind>.<subpath>` syntax to override any fie
 
 ```bash
 # Enable the stdout sink at startup without editing the YAML
-servicegraph "outputs.stdout.enabled=true" pipeline.yaml
+servicegraph pipeline.yaml "outputs.stdout.enabled=true"
 
 # Override the webhook URL and enable it
-servicegraph "outputs.webhook.enabled=true" \
-             "outputs.webhook.url=https://staging.example.com/hook" \
-             pipeline.yaml
+servicegraph pipeline.yaml \
+             "outputs.webhook.enabled=true" \
+             "outputs.webhook.url=https://staging.example.com/hook"
 ```
 
 The `<kind>` token matches the `kind` field of the target entry. If the `outputs` section is absent or no entry with the given kind exists, the run will fail with a descriptive error.
@@ -168,9 +181,11 @@ Sends processed data via HTTP POST to a specified URL.
 
 **Configuration:**
 - `url` (string): Target URL
-- `params` (map[string]string): Query parameters
+- `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers
-- `parallelism` (int): Number of concurrent requests
+- `parallelism` (int): Number of concurrent requests (default: 1)
+
+Failed deliveries (connection errors or a response status ≥ 400) are logged; they are not retried.
 
 **Usage:**
 ```yaml
@@ -188,8 +203,8 @@ Sends processed data via WebSocket connection.
 
 **Configuration:**
 - `url` (string): WebSocket URL
-- `msg_type` (int): Message type (1 for text, 2 for binary)
-- `params` (map[string]string): Query parameters
+- `msg_type` (int): Message type (1 for text, 2 for binary; default: 1)
+- `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers for initial connection
 
 **Usage:**
@@ -207,7 +222,7 @@ output:
 Exposes an HTTP endpoint that serves a live [MJPEG](https://en.wikipedia.org/wiki/Motion_JPEG) stream. Each incoming event is expected to carry a raw JPEG image as its body (`[]byte` or `streams.Event`). Any number of clients can connect to the endpoint simultaneously and receive the stream in real time.
 
 **Configuration:**
-- `port` (int): TCP port the HTTP server listens on (default: `8090`)
+- `port` (int): TCP port the HTTP server listens on (default: `8091`; `8090` is the default of the [health endpoint](#health-endpoint))
 - `path` (string): HTTP path that serves the MJPEG stream (default: `"/stream"`)
 
 **Usage:**
@@ -215,7 +230,7 @@ Exposes an HTTP endpoint that serves a live [MJPEG](https://en.wikipedia.org/wik
 output:
   kind: "mjpeg"
   spec:
-    port: 8090
+    port: 8091
     path: "/stream"
 ```
 
@@ -319,7 +334,9 @@ Executes multiple child nodes in parallel and merges their outputs.
 - `config`:
   -  `spec` (map[string]interface{}): Configuration options with
      -  `merge_mode` (string): Merge mode ("concat" or "concat_template")
-     -  `template` (string): Go text template in case of `concat_template`. It accepts the slice of maps as input, where each map represents the JSON-structured ouputs of the corresponding branches.
+     -  `template` (string): Go text template in case of `concat_template`. It accepts the slice of maps as input, where each map represents the JSON-structured ouputs of the corresponding branches. The [custom template functions](#custom-template-functions) are available; output is not HTML-escaped.
+
+If any branch fails (produces an event with status ≥ 400) the ensemble fails with that branch's error instead of merging; see [Error handling](#error-handling). A merge that cannot be performed (for example a branch output that is not JSON in `concat_template` mode) is an error with status 500.
 
 ### Switch Node
 Routes data to different child nodes based on conditions.
@@ -346,11 +363,18 @@ Makes HTTP requests.
 **Spec Configuration:**
 - `url` (string): Target URL
 - `method` (string): HTTP method (default: "POST")
-- `params` (map[string]string): Query parameters
-- `headers` (map[string]string): HTTP headers
-- `num_instances` (int): Number of concurrent instances
+- `params` (map[string]string): Query parameters appended to the URL
+- `headers` (map[string]string): HTTP headers; they are added to (and override) the headers of the incoming event
+- `num_instances` (int): Number of concurrent instances (default: 1)
 - `input_template` (string): Optional Go text template for input data
-- `output_template` (string): Optional Go text template for output data
+- `output_template` (string): Optional Go text template for output data; applied to successful responses only
+- `max_retries` (int): Retries after a connection failure or a retryable status (default: 0)
+- `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`)
+- `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100)
+
+A response with status ≥ 400 (after retries) becomes an error event carrying the upstream status and body; a service that cannot be reached yields status 502, a timeout 504. See [Error handling](#error-handling).
+
+Hop-by-hop headers, `Content-Length` and `Accept-Encoding` of the incoming event are not forwarded to the service.
 
 #### OpenInference Node
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
@@ -362,7 +386,7 @@ Integrates with Open Inference Protocol v2 servers (for example Triton Inference
 - `num_instances` (int): number of parallel workers (default: 1)
 - `timeout` (int): request timeout in seconds (default: 30)
 - `protocol` (string): `grpc` (default) or `rest`
-- `input_tensor_spec` ([]): list of input tensor specs (name, datatype, shape)
+- `input_tensor_spec` ([]): list of input tensor specs (name, datatype, shape). A fully specified shape is sent as configured when the data holds exactly that many elements; `-1` dimensions are resolved from the data (all but the last become 1, so `[-1, -1]` yields `[1, N]`). If the data does not fit the configured shape a flat `[1, N]` shape is sent and a warning is logged.
 - `output_tensor_spec` ([]): list of output tensor specs
 - `input_templates` / `output_template`: optional templates for input/output transformation
 
@@ -388,11 +412,13 @@ Sends WebSocket messages.
 
 **Spec Configuration:**
 - `url` (string): WebSocket URL
-- `msg_type` (int): Message type
-- `params` (map[string]string): Query parameters
-- `headers` (map[string]string): HTTP headers
+- `msg_type` (int): Message type (1 for text, 2 for binary)
+- `params` (map[string]string): Query parameters appended to the URL
+- `headers` (map[string]string): HTTP headers for the opening handshake
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data
+- `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, -1 = unlimited (default: 0)
+- `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
 ## Template Processing
 
@@ -670,6 +696,17 @@ If a template function fails (e.g., invalid JSONPath, type mismatch), the pipeli
 - Data types match expected formats
 - Binary data lengths are correct multiples for tensor operations
 
+## Error handling
+
+An event whose status is ≥ 400 is an **error event**. Service nodes produce one when the service answers with an error status or cannot be reached, and pass error events they receive through untouched, so the rest of a sequence is skipped. Every error event is counted in `servicegraph_events_err_total` and sent to the `error` sink (the application log by default).
+
+What happens next depends on the execution mode:
+
+- **Asynchronous** (an `output`/`outputs` section is present): error events go to the error sink only and never reach the outputs.
+- **Synchronous** (request/reply, no output): the caller is told immediately.
+  - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
+  - WebSocket source: the client receives a text message `{"status": <code>, "error": <message or the service's JSON error>}`.
+
 ## Configuration YAML Structure
 
 The configuration is defined in YAML format with the following structure:
@@ -870,6 +907,7 @@ The following counters are exposed via `/debug/vars`:
 
 | Variable | Meaning |
 |----------|---------|
+| `servicegraph_events_in_total` | Number of events accepted from the source. |
 | `servicegraph_events_err_total` | Number of events routed to the error sink (status ≥ 400). |
 | `servicegraph_multisink_drops_total` | Number of events dropped by the multi-output fan-out because a downstream sink's per-sink buffer was full. A non-zero value indicates a slow or stuck sink. |
 

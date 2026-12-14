@@ -183,3 +183,20 @@ func (m *mockFlow) Via(flow streams.Flow) streams.Flow {
 
 func (m *mockFlow) To(sink streams.Sink) {
 }
+
+// The documented "msg_type" key used to be rejected as an unknown field; the
+// historical "msgType" spelling keeps working.
+func TestParseConfiguration_MsgTypeKeys(t *testing.T) {
+	for _, key := range []string{"msg_type", "msgType"} {
+		conf, err := parseConfiguration(map[string]interface{}{"url": "ws://example/ws", key: ws.BinaryMessage, "params": map[string]interface{}{"lang": "it"}})
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if conf.MsgType != ws.BinaryMessage {
+			t.Errorf("%s: message type not applied", key)
+		}
+		if url, _ := conf.dialURL(); url != "ws://example/ws?lang=it" {
+			t.Errorf("%s: params not applied to the dial URL: %s", key, url)
+		}
+	}
+}

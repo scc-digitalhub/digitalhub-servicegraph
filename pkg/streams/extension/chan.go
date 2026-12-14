@@ -55,3 +55,25 @@ func (ch *ChanSink) In() chan<- any {
 func (ch *ChanSink) AwaitCompletion() {
 	// no-op
 }
+
+// ReplySink is a ChanSink used by request/reply sources. Unlike a plain
+// ChanSink it also receives error events (see streams.ErrorReceiver), so the
+// caller waiting on the channel is told about a failure.
+type ReplySink struct {
+	ChanSink
+}
+
+var (
+	_ streams.Sink          = (*ReplySink)(nil)
+	_ streams.ErrorReceiver = (*ReplySink)(nil)
+)
+
+// NewReplySink returns a new ReplySink writing to the given channel.
+func NewReplySink(out chan any) *ReplySink {
+	return &ReplySink{ChanSink{out}}
+}
+
+// ReceivesErrors implements streams.ErrorReceiver.
+func (rs *ReplySink) ReceivesErrors() bool {
+	return true
+}

@@ -29,18 +29,53 @@ import (
 type App struct {
 	sources.FlowFactory
 	graph   *model.Graph
-	errorCh chan any // fan-in channel that receives error events from all ErrorFilters
+	errorCh chan any // fan-in channel that receives error events from all flows
 	source  sources.Source
+
+	// errMu guards errorCh against being closed (at shutdown) while a flow is
+	// still reporting an error event.
+	errMu       sync.RWMutex
+	errorClosed bool
+
+	// srcMu guards source, which is set by RunWithContext and read by
+	// SourcePort from other goroutines.
+	srcMu sync.RWMutex
+}
+
+// reportError counts an error event and hands a copy to the error sink. It is
+// safe to call from any flow goroutine, including after shutdown has closed
+// the error channel (the event is then only counted).
+func (a *App) reportError(e any) {
+	metricEventsErr.Add(1)
+	a.errMu.RLock()
+	defer a.errMu.RUnlock()
+	if a.errorCh == nil || a.errorClosed {
+		return
+	}
+	a.errorCh <- e
+}
+
+// closeErrors closes the error fan-in channel exactly once.
+func (a *App) closeErrors() {
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	if a.errorCh != nil && !a.errorClosed {
+		a.errorClosed = true
+		close(a.errorCh)
+	}
 }
 
 // SourcePort returns the TCP port the configured source is listening on, if
 // it exposes a Port() method. Returns 0 if the source is not yet started or
 // does not implement port reporting. Useful for tests using port 0.
 func (a *App) SourcePort() int {
-	if a.source == nil {
+	a.srcMu.RLock()
+	source := a.source
+	a.srcMu.RUnlock()
+	if source == nil {
 		return 0
 	}
-	if p, ok := a.source.(interface{ Port() int }); ok {
+	if p, ok := source.(interface{ Port() int }); ok {
 		return p.Port()
 	}
 	return 0
@@ -63,20 +98,41 @@ func NewApp(graph model.Graph) (*App, error) {
 }
 
 func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) {
-	f, err := generateFlow(source, a.graph.Flow)
+	// Count every event entering the flow.
+	counted := source.Via(flow.NewMap(func(e any) any {
+		metricEventsIn.Add(1)
+		return e
+	}, 1))
+
+	f, err := generateFlow(counted, a.graph.Flow)
 	if err != nil {
 		// generateFlow is called from inside a running source goroutine via the
 		// FlowFactory interface (which cannot return an error). Log and panic so
 		// the error is visible rather than producing a silent nil-pointer crash.
 		panic(fmt.Sprintf("failed to build processing flow: %v", err))
 	}
-	// Insert a graph-level ErrorFilter so that error events (status >= 400) are
-	// diverted to the dedicated error sink instead of reaching the output sink.
+
+	// Request/reply sinks (synchronous sources) receive error events in-band so
+	// the caller that issued the request is told about the failure; the error
+	// sink still gets a copy of every error event.
+	if receiver, ok := sink.(streams.ErrorReceiver); ok && receiver.ReceivesErrors() {
+		tap := flow.NewMap(func(e any) any {
+			if streams.IsError(e) {
+				a.reportError(e)
+			}
+			return e
+		}, 1)
+		f.Via(tap).To(sink)
+		return
+	}
+
+	// Otherwise insert a graph-level ErrorFilter so that error events (status
+	// >= 400) are diverted to the dedicated error sink instead of reaching the
+	// output sink.
 	ef := flow.NewErrorFilter(1)
 	go func() {
 		for e := range ef.ErrOut() {
-			metricEventsErr.Add(1)
-			a.errorCh <- e
+			a.reportError(e)
 		}
 	}()
 	f.Via(ef).To(sink)
@@ -99,16 +155,21 @@ func generateFlow(outlet streams.Source, node *model.Node) (streams.Flow, error)
 		}
 		return f, nil
 	case model.Ensemble:
+		// The slice returned by FanOut is read by its distributing goroutine,
+		// so the branch outputs are collected in a separate slice: storing
+		// them back into fanOut would race with that goroutine and make it
+		// deliver events straight to the end of each branch.
 		fanOut := flow.FanOut(outlet, len(node.Nodes))
+		branches := make([]streams.Flow, len(node.Nodes))
 		for i := range node.Nodes {
 			f, err := generateFlow(fanOut[i], &node.Nodes[i])
 			if err != nil {
 				return nil, err
 			}
-			fanOut[i] = f
+			branches[i] = f
 		}
 		spec := node.Config.Spec
-		return flow.ZipWith(flow.MergeFunctionFromSpec(spec), fanOut...), nil
+		return flow.ZipWith(flow.MergeFunctionFromSpec(spec), branches...), nil
 	case model.Switch:
 		var conditions []jp.Expr
 		for i := range node.Nodes {
@@ -133,14 +194,17 @@ func generateFlow(outlet streams.Source, node *model.Node) (streams.Flow, error)
 			// default to last flow if no condition matches
 			return len(conditions) - 1
 		})
+		// As for the ensemble: keep the branch outputs out of the slice the
+		// splitting goroutine reads from.
+		branches := make([]streams.Flow, len(node.Nodes))
 		for i := range node.Nodes {
 			f, err := generateFlow(splitFlows[i], &node.Nodes[i])
 			if err != nil {
 				return nil, err
 			}
-			splitFlows[i] = f
+			branches[i] = f
 		}
-		return flow.Merge(splitFlows...), nil
+		return flow.Merge(branches...), nil
 	case model.Service:
 		converter, err := nodes.RegistrySingleton.GetConverter(node.Config.Kind)
 		if err != nil {
@@ -231,7 +295,9 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.srcMu.Lock()
 	a.source = source
+	a.srcMu.Unlock()
 
 	// If the source supports graceful shutdown, hook it up to ctx cancellation.
 	stopDone := make(chan struct{})
@@ -250,17 +316,9 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		close(stopDone)
 	}
 
-	if a.graph.Output != nil {
-		outConverter, err := sinks.RegistrySingleton.GetConverter(a.graph.Output.Kind)
-		if err != nil {
-			return fmt.Errorf("failed to get output sink converter for kind %s: %w", a.graph.Output.Kind, err)
-		}
-		sink, err := outConverter.Convert(*a.graph.Output)
-		if err != nil {
-			return err
-		}
-		source.StartAsync(a, sink)
-	} else if len(a.graph.Outputs) > 0 {
+	// The outputs list takes precedence over the legacy single output.
+	var runErr error
+	if len(a.graph.Outputs) > 0 {
 		// Collect only enabled outputs.
 		var activeSinks []streams.Sink
 		for i := range a.graph.Outputs {
@@ -279,17 +337,32 @@ func (a *App) RunWithContext(ctx context.Context) error {
 			activeSinks = append(activeSinks, s)
 		}
 		sink := newMultiSink(activeSinks)
-		source.StartAsync(a, sink)
+		runErr = source.StartAsync(a, sink)
+	} else if a.graph.Output != nil {
+		outConverter, err := sinks.RegistrySingleton.GetConverter(a.graph.Output.Kind)
+		if err != nil {
+			return fmt.Errorf("failed to get output sink converter for kind %s: %w", a.graph.Output.Kind, err)
+		}
+		sink, err := outConverter.Convert(*a.graph.Output)
+		if err != nil {
+			return err
+		}
+		runErr = source.StartAsync(a, sink)
 	} else {
 		// Synchronous source: Start blocks until the source finishes.
-		source.Start(a)
+		runErr = source.Start(a)
 	}
 
 	// All start paths block until the source completes (either naturally or
 	// because Stop was called via ctx cancellation). Close the error fan-in
 	// channel so the forwarding goroutine exits and the error sink flushes.
-	close(a.errorCh)
+	a.closeErrors()
 	<-errDone
+	if runErr != nil {
+		// The source failed on its own (e.g. could not bind its port); there is
+		// no Stop goroutine to wait for unless ctx is also done.
+		return runErr
+	}
 	// Wait for the optional ctx-driven Stop goroutine to finish.
 	<-stopDone
 
@@ -312,6 +385,12 @@ func validateGraph(graph *model.Graph) error {
 	}
 	if err := inputValidator.Validate(*graph.Input); err != nil {
 		return err
+	}
+	// Sources that only produce a stream (no request/reply mode) need somewhere
+	// to send the results.
+	if req, ok := inputValidator.(sources.OutputRequirer); ok && req.RequiresOutput() &&
+		graph.Output == nil && len(graph.Outputs) == 0 {
+		return fmt.Errorf("source kind %q has no request/reply mode and requires an 'output' or 'outputs' section", graph.Input.Kind)
 	}
 	// validate output
 	if graph.Output != nil {
@@ -424,8 +503,12 @@ func validateNode(node *model.Node) error {
 			return fmt.Errorf("ensemble node must have a valid merge mode")
 		}
 		if model.MergeMode(mergeMode) == model.MergeModeConcatTemplate {
-			if _, ok := spec["template"].(string); !ok {
+			tmpl, ok := spec["template"].(string)
+			if !ok {
 				return fmt.Errorf("ensemble node with concat_template merge mode must have template in config spec")
+			}
+			if _, err := flow.BuildConcatTemplate(tmpl); err != nil {
+				return fmt.Errorf("ensemble node has an invalid template: %w", err)
 			}
 		}
 		for i := range node.Nodes {

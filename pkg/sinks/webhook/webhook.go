@@ -6,9 +6,10 @@ package webhook
 
 import (
 	"bytes"
+	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type WebHook struct {
 	in         chan any
 	done       chan struct{}
 	httpClient http.Client
+	logger     *slog.Logger
 }
 
 // Verify WebHook satisfies the Output
@@ -35,11 +37,18 @@ var _ streams.Sink = (*WebHook)(nil)
 
 // NewWebHook returns a new WebHook operator.
 func NewWebHook(conf Configuration) *WebHook {
+	if conf.Parallelism <= 0 {
+		conf.Parallelism = defaultParallelism
+	}
 	wh := &WebHook{
 		conf:       conf,
 		in:         make(chan any),
 		done:       make(chan struct{}),
 		httpClient: *createClient(),
+		logger: slog.Default().With(slog.Group("connector",
+			slog.String("name", "webhook"),
+			slog.String("type", "sink"),
+			slog.String("url", conf.URL))),
 	}
 
 	go wh.stream()
@@ -92,7 +101,15 @@ func (whc *WebHook) stream() {
 			defer wg.Done()
 			for element := range whc.in {
 				ctx := streams.ExtractContext(element)
-				whc.call(streams.NewEventFrom(ctx, element))
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				// A sink has no downstream to report to: log failed deliveries.
+				if result := whc.call(streams.NewEventFrom(ctx, element)); streams.IsError(result) {
+					whc.logger.Warn("Webhook delivery failed",
+						slog.Int("status", result.GetStatus()),
+						slog.String("body", string(result.GetBody())))
+				}
 			}
 		}()
 	}
@@ -126,13 +143,18 @@ func (whc *WebHook) call(msg streams.Event) streams.Event {
 
 	resp, err := whc.httpClient.Do(httpReq)
 	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, resp.StatusCode)
+		// No response was received (resp is nil here).
+		return streams.NewErrorEvent(msg.GetContext(), err, http.StatusBadGateway)
 	}
 	defer resp.Body.Close()
 
 	resBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+		return streams.NewErrorEvent(msg.GetContext(), err, http.StatusBadGateway)
+	}
+	if resp.StatusCode >= 400 {
+		result, _ := streams.NewGenericEvent(msg.GetContext(), resBody, "", "", nil, nil, resp.StatusCode)
+		return result
 	}
 	return streams.NewEventFrom(msg.GetContext(), resBody)
 }
@@ -147,25 +169,14 @@ type WebHookProcessor struct {
 }
 
 func (c *WebHookProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(output.Spec, conf)
+	conf, err := parseConfiguration(output.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.Parallelism)
-	src := NewWebHook(*conf)
-	return src, nil
+	return NewWebHook(*conf), nil
 }
 
 func (c *WebHookProcessor) Validate(spec model.OutputSpec) error {
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
-	}
-	if conf.URL == "" {
-		return fmt.Errorf("url is required for webhook sink")
-	}
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

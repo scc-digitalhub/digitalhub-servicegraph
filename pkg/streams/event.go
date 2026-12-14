@@ -5,9 +5,12 @@
 package streams
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"time"
 )
@@ -311,7 +314,64 @@ func ExtractContext(value any) context.Context {
 	}
 }
 
+// NewErrorEvent builds an error event with the given status. The body is a
+// JSON object of the form {"error": "<message>"}; the message is JSON-escaped
+// so the body is always valid JSON regardless of the error text.
 func NewErrorEvent(ctx context.Context, err error, status int) Event {
-	event, _ := NewGenericEvent(ctx, []byte(fmt.Sprintf("{\"error\": \"%s\"}", err)), "", "", nil, nil, status)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	return NewErrorEventWithMessage(ctx, msg, status)
+}
+
+// NewErrorEventWithMessage is like NewErrorEvent but takes the message directly.
+func NewErrorEventWithMessage(ctx context.Context, msg string, status int) Event {
+	body, _ := json.Marshal(map[string]string{"error": msg})
+	headers := map[string]string{"Content-Type": "application/json"}
+	event, _ := NewGenericEvent(ctx, body, "", "", headers, nil, status)
 	return event
+}
+
+// IsError reports whether the stream element is an Event carrying an error
+// status (>= 400). Non-event elements are never errors.
+func IsError(element any) bool {
+	ev, ok := element.(Event)
+	return ok && ev != nil && ev.GetStatus() >= 400
+}
+
+// ErrorStatus returns the HTTP status code to report for an error event. Event
+// statuses outside the 400-599 range are mapped to 502 (Bad Gateway).
+func ErrorStatus(ev Event) int {
+	status := ev.GetStatus()
+	if status < 400 || status > 599 {
+		return http.StatusBadGateway
+	}
+	return status
+}
+
+// ErrorBody returns the JSON body to report for an error event. A body that is
+// already a JSON object is passed through unchanged (this preserves the error
+// payload of an upstream service); any other body is wrapped as
+// {"error": "<text>"}. An empty body yields the standard status text.
+func ErrorBody(ev Event) []byte {
+	body := bytes.TrimSpace(ev.GetBody())
+	if len(body) > 0 && body[0] == '{' && json.Valid(body) {
+		return body
+	}
+	msg := string(body)
+	if msg == "" {
+		msg = http.StatusText(ErrorStatus(ev))
+	}
+	out, _ := json.Marshal(map[string]string{"error": msg})
+	return out
+}
+
+// ErrorReceiver is an optional capability of a Sink. A sink that returns true
+// from ReceivesErrors is delivered error events (status >= 400) in-band, in
+// addition to the copy sent to the graph's error sink. Request/reply sources
+// use it so the caller that issued a request receives the failure instead of
+// waiting for a timeout.
+type ErrorReceiver interface {
+	ReceivesErrors() bool
 }

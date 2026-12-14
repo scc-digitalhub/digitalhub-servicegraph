@@ -231,25 +231,38 @@ type MJPEGProcessor struct {
 }
 
 func (p *MJPEGProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	conf := &Configuration{}
-	if err := util.Convert(output.Spec, conf); err != nil {
+	conf, err := parseConfiguration(output.Spec)
+	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.Port, conf.Path)
 	return NewMJPEGSink(*conf)
 }
 
 func (p *MJPEGProcessor) Validate(output model.OutputSpec) error {
+	_, err := parseConfiguration(output.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a sink spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree.
+//
+// An omitted port means the documented default; an explicit "port: 0" asks
+// the OS for a free port.
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	if err := util.Convert(output.Spec, conf); err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.Port < 0 || conf.Port > 65535 {
-		return fmt.Errorf("mjpeg sink: invalid port %d", conf.Port)
+		return nil, fmt.Errorf("mjpeg sink: invalid port %d", conf.Port)
 	}
-	// validate that path begins with /
 	if conf.Path != "" && conf.Path[0] != '/' {
-		return fmt.Errorf("mjpeg sink: path must begin with '/': %q", conf.Path)
+		return nil, fmt.Errorf("mjpeg sink: path must begin with '/': %q", conf.Path)
 	}
-	return nil
+	port := conf.Port
+	if _, set := spec["port"]; !set {
+		port = defaultPort
+	}
+	return NewConfiguration(port, conf.Path), nil
 }
