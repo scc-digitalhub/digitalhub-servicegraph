@@ -14,12 +14,14 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
 const (
-	defaultMethod = "POST"
+	defaultMethod  = "POST"
+	defaultTimeout = 30 // seconds
 )
 
 type Configuration struct {
@@ -39,6 +41,13 @@ type Configuration struct {
 	// is forwarded when it is not specified. Configured Params win over a
 	// forwarded parameter of the same name.
 	ForwardParams []string `json:"forward_params,omitempty"`
+	// Timeout is the time allowed, in seconds, for one attempt: sending the
+	// request and reading the whole response (default 30).
+	Timeout int `json:"timeout,omitempty"`
+	// CircuitBreaker, when set, stops calling a service that keeps failing
+	// (see resilience.Breaker). A call counts as failed when the service
+	// could not be reached, timed out, or answered with a status >= 500.
+	CircuitBreaker *resilience.BreakerConfig `json:"circuit_breaker,omitempty"`
 	// RetryOn is a list of HTTP status codes that trigger a retry.
 	// Defaults to [500, 502, 503, 504] when nil.
 	RetryOn []int `json:"retry_on,omitempty"`
@@ -90,7 +99,7 @@ func (c *Configuration) targetFor(originFields map[string]string) string {
 }
 
 // defaultRetryOn lists the response status codes retried when RetryOn is unset.
-var defaultRetryOn = []int{500, 502, 503, 504}
+var defaultRetryOn = resilience.DefaultRetryOn
 
 // NewConfiguration returns a Configuration with defaults applied.
 func NewConfiguration(url, method string, params, headers map[string]string, numInstances int) *Configuration {
@@ -134,6 +143,12 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.RetryBackoffMs < 0 {
 		return nil, errors.New("httpclient node requires a non-negative retry_backoff_ms")
 	}
+	if conf.Timeout < 0 {
+		return nil, errors.New("httpclient node requires a non-negative timeout")
+	}
+	if err := conf.CircuitBreaker.Validate(); err != nil {
+		return nil, fmt.Errorf("httpclient node: %w", err)
+	}
 	if conf.InputTemplate != "" {
 		tmpl, err := util.BuildTemplate(conf.InputTemplate, "inputTemplate")
 		if err != nil {
@@ -165,6 +180,9 @@ func (conf *Configuration) applyDefaults() error {
 	}
 	if conf.RetryBackoffMs == 0 {
 		conf.RetryBackoffMs = 100
+	}
+	if conf.Timeout <= 0 {
+		conf.Timeout = defaultTimeout
 	}
 	params := make(map[string]string, len(conf.Params))
 	maps.Copy(params, conf.Params)

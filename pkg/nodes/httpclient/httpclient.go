@@ -13,13 +13,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -38,7 +39,13 @@ type HttpClient struct {
 	in         chan any
 	out        chan any
 	httpClient *http.Client
-	logger     *slog.Logger
+	// name identifies the node in errors and logs; breaker and metrics are
+	// shared by all the flows of the node (nil when the flow was created
+	// outside a graph).
+	name    string
+	breaker *resilience.Breaker
+	metrics *metrics.Node
+	logger  *slog.Logger
 }
 
 // Verify HttpClient satisfies the Flow interface.
@@ -48,21 +55,28 @@ var _ streams.Flow = (*HttpClient)(nil)
 // own. Inside a graph, flows are created through the node's Factory instead,
 // so that all flows of a node share one connection pool.
 func NewHttpClient(conf Configuration) *HttpClient {
-	client, _ := createClient()
-	return newHttpClient(conf, client)
+	client, _ := createClient(conf.Timeout)
+	return newHttpClient(conf, client, nil, nil, "")
 }
 
 // newHttpClient returns a running HttpClient flow that sends its requests
 // through the given client.
-func newHttpClient(conf Configuration, client *http.Client) *HttpClient {
+func newHttpClient(conf Configuration, client *http.Client, breaker *resilience.Breaker, m *metrics.Node, name string) *HttpClient {
+	if name == "" {
+		name = conf.URL
+	}
 	hcFlow := &HttpClient{
 		conf:       conf,
 		in:         make(chan any),
 		out:        make(chan any),
 		httpClient: client,
+		name:       name,
+		breaker:    breaker,
+		metrics:    m,
 		logger: slog.Default().With(
 			slog.Group("node",
 				slog.String("type", "http"),
+				slog.String("name", name),
 				slog.String("url", conf.URL),
 			)),
 	}
@@ -80,10 +94,13 @@ type factory struct {
 	conf      *Configuration
 	client    *http.Client
 	transport *http.Transport
+	name      string
+	breaker   *resilience.Breaker
+	metrics   *metrics.Node
 }
 
 func (f *factory) NewFlow() (streams.Flow, error) {
-	return newHttpClient(*f.conf, f.client), nil
+	return newHttpClient(*f.conf, f.client, f.breaker, f.metrics, f.name), nil
 }
 
 func (f *factory) Close() error {
@@ -131,11 +148,6 @@ func (hc *HttpClient) stream() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					hc.logger.Error("Worker panic recovered", slog.Any("panic", r))
-				}
-			}()
 			for element := range hc.in {
 				// Pass error events through without making an HTTP call.
 				if ev, ok := element.(streams.Event); ok && ev.GetStatus() >= 400 {
@@ -144,7 +156,7 @@ func (hc *HttpClient) stream() {
 					continue
 				}
 				ctx := streams.ExtractContext(element)
-				hc.out <- hc.call(streams.NewEventFrom(ctx, element))
+				hc.out <- hc.process(streams.NewEventFrom(ctx, element))
 			}
 		}()
 	}
@@ -155,99 +167,118 @@ func (hc *HttpClient) stream() {
 	close(hc.out)
 }
 
-func (hc *HttpClient) call(msg streams.Event) streams.Event {
+// process handles one event: it consults the circuit breaker, calls the
+// service, and records the outcome in the breaker and the metrics. It always
+// returns an event - an unexpected panic becomes an error event for this
+// event, and the worker carries on with the next one.
+func (hc *HttpClient) process(msg streams.Event) (result streams.Event) {
+	if !hc.breaker.Allow() {
+		hc.metrics.BreakerRejected()
+		return streams.NewErrorEventFrom(msg,
+			fmt.Errorf("node %q: %w", hc.name, resilience.ErrOpen), http.StatusServiceUnavailable)
+	}
+	end := hc.metrics.Begin()
+	serviceFailed := false
+	defer func() {
+		if r := recover(); r != nil {
+			hc.logger.Error("Panic while processing an event", slog.Any("panic", r))
+			result = streams.NewErrorEventFrom(msg, fmt.Errorf("node %q failed unexpectedly: %v", hc.name, r),
+				http.StatusInternalServerError)
+			hc.breaker.Abandon()
+			end(false)
+			return
+		}
+		switch {
+		case msg.GetContext() != nil && msg.GetContext().Err() != nil:
+			// The caller went away: says nothing about the service.
+			hc.breaker.Abandon()
+		default:
+			hc.breaker.Record(!serviceFailed)
+		}
+		end(!streams.IsError(result))
+	}()
+	result, serviceFailed = hc.call(msg)
+	return result
+}
+
+// call sends the event to the service. serviceFailed reports whether the
+// failure, if any, is the service's (unreachable, timed out, status >= 500)
+// rather than the request's.
+func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFailed bool) {
 	rootContext := msg.GetContext()
 	if rootContext == nil {
 		rootContext = context.Background()
 	}
 
 	// create span for http client call
-	tr := otel.Tracer("example/client")
+	tr := otel.Tracer("servicegraph/node/http")
 	childCtx, span := tr.Start(rootContext, "HTTP Client Node")
 	defer span.End()
 
 	// enrich message via grounding function
 	req, err := hc.conf.Ground(msg)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, err, 500)
+		return streams.NewErrorEventFrom(msg, err, 500), false
 	}
 
 	// process request body template if specified
-	var bodyReader *bytes.Reader = nil
+	var requestBody []byte
 	if req.GetBody() != nil {
-		body, err := util.ConvertBody(req.GetBody(), hc.conf.inTemplateObj)
+		requestBody, err = util.ConvertBody(req.GetBody(), hc.conf.inTemplateObj)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, err, 500)
+			return streams.NewErrorEventFrom(msg, err, 500), false
 		}
-		bodyReader = bytes.NewReader(body)
 		// add request body to span
-		util.AddRequestToSpan(childCtx, body, req.GetContentType())
+		util.AddRequestToSpan(childCtx, requestBody, req.GetContentType())
 	}
 
-	// Determine which status codes should be retried.
 	retryOn := hc.conf.RetryOn
 	if retryOn == nil {
 		retryOn = defaultRetryOn
 	}
-	backoff := time.Duration(hc.conf.RetryBackoffMs) * time.Millisecond
-	if backoff <= 0 {
-		backoff = 100 * time.Millisecond
+	policy := resilience.RetryPolicy{
+		MaxRetries: hc.conf.MaxRetries,
+		Backoff:    time.Duration(hc.conf.RetryBackoffMs) * time.Millisecond,
+		MaxBackoff: 10 * time.Second,
+		RetryOn:    retryOn,
 	}
-
-	var resp *http.Response
-	var resBody []byte
-	var lastErr error
-	for attempt := 1; attempt <= hc.conf.MaxRetries+1; attempt++ {
-		if bodyReader != nil {
-			// Reset body position so each attempt reads the full body.
-			_, _ = bodyReader.Seek(0, io.SeekStart)
+	// A fresh request for each attempt (bodies cannot be replayed).
+	newRequest := func() (*http.Request, error) {
+		var body io.Reader
+		if requestBody != nil {
+			body = bytes.NewReader(requestBody)
 		}
-		// Create a fresh request for each attempt (bodies cannot be replayed).
-		var reqBody io.Reader
-		if bodyReader != nil {
-			reqBody = bodyReader
-		}
-		httpReq2, err2 := http.NewRequestWithContext(rootContext, strings.ToUpper(req.GetMethod()), req.GetURL(), reqBody)
-		if err2 != nil {
-			return streams.NewErrorEventFrom(msg, err2, http.StatusInternalServerError)
+		httpReq, err := http.NewRequestWithContext(rootContext, strings.ToUpper(req.GetMethod()), req.GetURL(), body)
+		if err != nil {
+			return nil, err
 		}
 		for header, value := range req.GetHeaders() {
-			httpReq2.Header.Set(header, value)
+			httpReq.Header.Set(header, value)
 		}
-		resp, resBody, lastErr = hc.do(httpReq2)
-		retryable := lastErr != nil || slices.Contains(retryOn, resp.StatusCode)
-		if !retryable || attempt > hc.conf.MaxRetries || rootContext.Err() != nil {
-			break
-		}
-		cause := lastErr
-		if cause == nil {
-			cause = fmt.Errorf("retryable status code: %d", resp.StatusCode)
-		}
-		hc.logger.Warn("HTTP call failed, retrying",
-			slog.String("url", req.GetURL()),
-			slog.Int("attempt", attempt),
-			slog.Duration("backoff", backoff),
-			slog.Any("error", cause))
-		select {
-		case <-time.After(backoff):
-		case <-rootContext.Done():
-		}
-		backoff = min(backoff*2, 10*time.Second)
+		return httpReq, nil
 	}
+	resp, lastErr := resilience.Do(rootContext, hc.httpClient, newRequest, policy,
+		func(attempt int, backoff time.Duration, cause error) {
+			hc.logger.Warn("HTTP call failed, retrying",
+				slog.String("url", req.GetURL()),
+				slog.Int("attempt", attempt),
+				slog.Duration("backoff", backoff),
+				slog.Any("error", cause))
+		})
 	if lastErr != nil {
 		// No response from the upstream service: report it the way a gateway
 		// does (504 on timeout, 502 otherwise).
-		return streams.NewErrorEventFrom(msg, lastErr, transportErrorStatus(lastErr))
+		return streams.NewErrorEventFrom(msg, lastErr, transportErrorStatus(lastErr)), true
 	}
 
-	body := resBody
+	body := resp.Body
 	if resp.StatusCode < 400 {
 		// The output template describes the shape of a successful response;
 		// error responses are passed on untouched so the upstream status and
 		// error payload reach the caller / error sink.
-		body, err = util.ConvertBody(resBody, hc.conf.outTemplateObj)
+		body, err = util.ConvertBody(resp.Body, hc.conf.outTemplateObj)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError)
+			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
 		}
 	}
 
@@ -261,7 +292,7 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 	delete(headers, "Transfer-Encoding")
 
 	// The result continues the processing of msg: same ID and origin.
-	result, err := streams.Derive(msg).
+	built, err := streams.Derive(msg).
 		WithBody(body).
 		WithURL(req.GetURL()).
 		WithMethod(req.GetMethod()).
@@ -269,29 +300,12 @@ func (hc *HttpClient) call(msg streams.Event) streams.Event {
 		WithStatus(resp.StatusCode).
 		Build()
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError)
+		return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
 	}
 
-	util.AddResponseToSpan(childCtx, result.GetBody(), result.GetContentType())
+	util.AddResponseToSpan(childCtx, built.GetBody(), built.GetContentType())
 
-	return result
-}
-
-// do performs a single request attempt and reads the whole response body.
-func (hc *HttpClient) do(req *http.Request) (*http.Response, []byte, error) {
-	resp, err := hc.httpClient.Do(req)
-	if err != nil {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, nil, err
-	}
-	return resp, body, nil
+	return built, resp.StatusCode >= 500
 }
 
 // transportErrorStatus maps a failed round trip (no response received) to the
@@ -307,7 +321,13 @@ func transportErrorStatus(err error) int {
 // createClient returns the HTTP client of a node together with its transport
 // (which is wrapped for tracing inside the client, so it is returned
 // separately to let the owner close idle connections).
-func createClient() (*http.Client, *http.Transport) {
+//
+// timeoutSeconds bounds one attempt: sending the request and reading the
+// whole response.
+func createClient(timeoutSeconds int) (*http.Client, *http.Transport) {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = defaultTimeout
+	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          256,              // Maximum idle connections
@@ -321,7 +341,7 @@ func createClient() (*http.Client, *http.Transport) {
 
 	return &http.Client{
 		Transport: otelhttp.NewTransport(transport),
-		Timeout:   30 * time.Second,
+		Timeout:   time.Duration(timeoutSeconds) * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			// Custom redirect handling
 			if len(via) >= 10 {
@@ -363,8 +383,18 @@ func (c *HTTPProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error
 	if err != nil {
 		return nil, err
 	}
-	client, transport := createClient()
-	return &factory{conf: conf, client: client, transport: transport}, nil
+	client, transport := createClient(conf.Timeout)
+	name := spec.NodeName
+	if name == "" {
+		name = conf.URL
+	}
+	m := metrics.ForNode(name, "http")
+	logger := slog.Default().With(slog.Group("node", slog.String("type", "http"), slog.String("name", name)))
+	breaker := resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
+		m.BreakerState(int(state))
+		logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
+	})
+	return &factory{conf: conf, client: client, transport: transport, name: name, breaker: breaker, metrics: m}, nil
 }
 
 func (c *HTTPProcessor) Validate(spec *model.NodeConfig) error {

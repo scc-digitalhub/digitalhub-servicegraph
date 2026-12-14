@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
@@ -44,7 +45,7 @@ func NewWebHook(conf Configuration) *WebHook {
 		conf:       conf,
 		in:         make(chan any),
 		done:       make(chan struct{}),
-		httpClient: *createClient(),
+		httpClient: *createClient(conf.Timeout),
 		logger: slog.Default().With(slog.Group("connector",
 			slog.String("name", "webhook"),
 			slog.String("type", "sink"),
@@ -66,7 +67,10 @@ func (wh *WebHook) AwaitCompletion() {
 	<-wh.done
 }
 
-func createClient() *http.Client {
+func createClient(timeoutSeconds int) *http.Client {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = defaultTimeout
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        100,              // Maximum idle connections
 		MaxIdleConnsPerHost: 10,               // Maximum idle connections per host
@@ -77,7 +81,7 @@ func createClient() *http.Client {
 
 	return &http.Client{
 		Transport: otelhttp.NewTransport(transport),
-		Timeout:   30 * time.Second,
+		Timeout:   time.Duration(timeoutSeconds) * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			// Custom redirect handling
 			if len(via) >= 10 {
@@ -121,42 +125,56 @@ func (whc *WebHook) stream() {
 func (whc *WebHook) call(msg streams.Event) streams.Event {
 	defer util.FinalizeOTelSpans(msg.GetContext())
 
+	ctx := msg.GetContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := whc.conf.Ground(msg)
 	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+		return streams.NewErrorEvent(ctx, err, 500)
 	}
 
-	var bodyReader *bytes.Reader = nil
-	if req.GetBody() != nil {
-		bodyReader = bytes.NewReader(req.GetBody())
+	retryOn := whc.conf.RetryOn
+	if retryOn == nil {
+		retryOn = resilience.DefaultRetryOn
 	}
-
-	httpReq, err := http.NewRequestWithContext(msg.GetContext(), strings.ToUpper(req.GetMethod()), req.GetURL(), bodyReader)
-	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+	policy := resilience.RetryPolicy{
+		MaxRetries: whc.conf.MaxRetries,
+		Backoff:    time.Duration(whc.conf.RetryBackoffMs) * time.Millisecond,
+		MaxBackoff: 10 * time.Second,
+		RetryOn:    retryOn,
 	}
-	if req.GetHeaders() != nil {
+	// A fresh request for each attempt (bodies cannot be replayed).
+	newRequest := func() (*http.Request, error) {
+		var body io.Reader
+		if req.GetBody() != nil {
+			body = bytes.NewReader(req.GetBody())
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, strings.ToUpper(req.GetMethod()), req.GetURL(), body)
+		if err != nil {
+			return nil, err
+		}
 		for header, value := range req.GetHeaders() {
 			httpReq.Header.Set(header, value)
 		}
+		return httpReq, nil
 	}
-
-	resp, err := whc.httpClient.Do(httpReq)
+	resp, err := resilience.Do(ctx, &whc.httpClient, newRequest, policy,
+		func(attempt int, backoff time.Duration, cause error) {
+			whc.logger.Warn("Webhook delivery failed, retrying",
+				slog.Int("attempt", attempt),
+				slog.Duration("backoff", backoff),
+				slog.Any("error", cause))
+		})
 	if err != nil {
-		// No response was received (resp is nil here).
-		return streams.NewErrorEvent(msg.GetContext(), err, http.StatusBadGateway)
-	}
-	defer resp.Body.Close()
-
-	resBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, http.StatusBadGateway)
+		// No response was received.
+		return streams.NewErrorEvent(ctx, err, http.StatusBadGateway)
 	}
 	if resp.StatusCode >= 400 {
-		result, _ := streams.NewGenericEvent(msg.GetContext(), resBody, "", "", nil, nil, resp.StatusCode)
+		result, _ := streams.NewGenericEvent(ctx, resp.Body, "", "", nil, nil, resp.StatusCode)
 		return result
 	}
-	return streams.NewEventFrom(msg.GetContext(), resBody)
+	return streams.NewEventFrom(ctx, resp.Body)
 }
 
 func init() {

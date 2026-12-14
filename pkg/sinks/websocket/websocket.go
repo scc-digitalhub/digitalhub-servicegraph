@@ -7,6 +7,7 @@ package websocket
 import (
 	"fmt"
 	"log/slog"
+	"time"
 
 	ws "github.com/gorilla/websocket"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -18,6 +19,7 @@ import (
 // Sink represents a WebSocket sink connector.
 type WebSocketSink struct {
 	conf       Configuration
+	dialer     *ws.Dialer
 	connection *ws.Conn
 	in         chan any
 
@@ -34,33 +36,86 @@ func NewWebSocketSink(conf Configuration) (*WebSocketSink, error) {
 
 // NewWebSocketSinkWithDialer returns a new [WebSocketSink] using the provided dialer.
 func NewWebSocketSinkWithDialer(conf Configuration, dialer *ws.Dialer) (*WebSocketSink, error) {
-	// create a new client connection
-	target, err := conf.dialURL()
-	if err != nil {
-		return nil, fmt.Errorf("invalid url: %w", err)
-	}
-	conn, _, err := dialer.Dial(target, conf.dialHeader())
-	if err != nil {
-		return nil, fmt.Errorf("failed to dial: %w", err)
-	}
-
 	logger := slog.Default()
 	logger = logger.With(slog.Group("connector",
 		slog.String("name", "websocket"),
 		slog.String("type", "sink")))
 
 	sink := &WebSocketSink{
-		conf:       conf,
-		connection: conn,
-		in:         make(chan any),
-		done:       make(chan struct{}),
-		logger:     logger,
+		conf:   conf,
+		dialer: dialer,
+		in:     make(chan any),
+		done:   make(chan struct{}),
+		logger: logger,
+	}
+	// create a new client connection
+	if err := sink.connect(); err != nil {
+		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
 
 	// begin processing upstream data
 	go sink.process()
 
 	return sink, nil
+}
+
+// connect dials the endpoint and starts reading from the new connection.
+// Nothing the endpoint sends is used, but reading is what processes its
+// control frames (ping, close) and notices that the connection has gone.
+func (s *WebSocketSink) connect() error {
+	target, err := s.conf.dialURL()
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
+	}
+	conn, _, err := s.dialer.Dial(target, s.conf.dialHeader())
+	if err != nil {
+		return err
+	}
+	s.connection = conn
+	go func() {
+		for {
+			if _, _, err := conn.NextReader(); err != nil {
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+// reconnect replaces a lost connection, retrying with exponential backoff as
+// configured by MaxRetries and RetryBackoffMs.
+func (s *WebSocketSink) reconnect() error {
+	_ = s.connection.Close()
+	backoff := time.Duration(s.conf.RetryBackoffMs) * time.Millisecond
+	if backoff <= 0 {
+		backoff = time.Second
+	}
+	var err error
+	for attempt := 1; s.conf.MaxRetries < 0 || attempt <= s.conf.MaxRetries; attempt++ {
+		if err = s.connect(); err == nil {
+			s.logger.Info("WebSocket sink reconnected", slog.Int("attempt", attempt))
+			return nil
+		}
+		s.logger.Warn("WebSocket sink reconnection failed",
+			slog.Int("attempt", attempt), slog.Duration("backoff", backoff), slog.Any("error", err))
+		time.Sleep(backoff)
+		backoff = min(backoff*2, 30*time.Second)
+	}
+	return fmt.Errorf("gave up reconnecting: %w", err)
+}
+
+// write sends one message. When the connection is lost and reconnection is
+// configured, it reconnects and sends the message again, once.
+func (s *WebSocketSink) write(payload []byte) error {
+	err := s.connection.WriteMessage(s.conf.MsgType, payload)
+	if err == nil || s.conf.MaxRetries == 0 {
+		return err
+	}
+	s.logger.Warn("WebSocket sink write failed, reconnecting", slog.Any("error", err))
+	if reconnectErr := s.reconnect(); reconnectErr != nil {
+		return reconnectErr
+	}
+	return s.connection.WriteMessage(s.conf.MsgType, payload)
 }
 
 func (s *WebSocketSink) process() {
@@ -70,22 +125,24 @@ func (s *WebSocketSink) process() {
 		var err error
 		switch message := msg.(type) {
 		case streams.Event:
-			err = s.connection.WriteMessage(s.conf.MsgType, message.GetBody())
+			err = s.write(message.GetBody())
 		case string:
-			err = s.connection.WriteMessage(s.conf.MsgType, []byte(message))
+			err = s.write([]byte(message))
 		case []byte:
-			err = s.connection.WriteMessage(s.conf.MsgType, message)
+			err = s.write(message)
 		default:
 			s.logger.Error("Unsupported message type",
 				slog.String("type", fmt.Sprintf("%T", message)))
 		}
 
 		if err != nil {
-			s.logger.Error("Error processing message", slog.Any("error", err))
+			s.logger.Error("Message not delivered", slog.Any("error", err))
 		}
 	}
 
 	s.logger.Info("Closing connector")
+	_ = s.connection.WriteControl(ws.CloseMessage,
+		ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	if err := s.connection.Close(); err != nil {
 		s.logger.Warn("Error in connection.Close", slog.Any("error", err))
 	}
@@ -141,7 +198,16 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.MsgType != ws.TextMessage && conf.MsgType != ws.BinaryMessage {
 		return nil, fmt.Errorf("msg_type must be 1 (text) or 2 (binary) for websocket sink")
 	}
-	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.MsgType)
+	if conf.MaxRetries < -1 {
+		return nil, fmt.Errorf("max_retries must be -1 (unlimited), 0 or positive for websocket sink")
+	}
+	if conf.RetryBackoffMs < 0 {
+		return nil, fmt.Errorf("retry_backoff_ms must be non-negative for websocket sink")
+	}
+	parsed := conf
+	conf = NewConfiguration(parsed.URL, parsed.Params, parsed.Headers, parsed.MsgType)
+	conf.MaxRetries = parsed.MaxRetries
+	conf.RetryBackoffMs = parsed.RetryBackoffMs
 	if _, err := conf.dialURL(); err != nil {
 		return nil, fmt.Errorf("invalid url for websocket sink: %w", err)
 	}

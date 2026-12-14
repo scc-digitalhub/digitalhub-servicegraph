@@ -6,6 +6,9 @@ package util
 
 import (
 	"context"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"os"
 	"testing"
 )
@@ -264,5 +267,31 @@ func TestConstants(t *testing.T) {
 
 	if RequestBodyValueAttributeKey != "http.request.body.value" {
 		t.Errorf("RequestBodyValueAttributeKey = %q, want %q", RequestBodyValueAttributeKey, "http.request.body.value")
+	}
+}
+
+// Request and response bodies are kept out of spans unless TRACE_BODIES is
+// set: they can be large and may hold personal data.
+func TestAddRequestToSpan_BodiesAreOffByDefault(t *testing.T) {
+	t.Setenv(OtelTracesExporterKey, "console")
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+
+	record := func() []attribute.KeyValue {
+		ctx, span := provider.Tracer("test").Start(context.Background(), "call")
+		AddRequestToSpan(ctx, []byte(`{"secret":"value"}`), "application/json")
+		span.End()
+		ended := recorder.Ended()
+		return ended[len(ended)-1].Attributes()
+	}
+
+	t.Setenv(TraceBodiesKey, "")
+	if attrs := record(); len(attrs) != 0 {
+		t.Errorf("no body may be recorded by default, got %v", attrs)
+	}
+	t.Setenv(TraceBodiesKey, "true")
+	attrs := record()
+	if len(attrs) != 1 || string(attrs[0].Key) != RequestBodyValueAttributeKey || attrs[0].Value.AsString() != `{"secret":"value"}` {
+		t.Errorf("the body must be recorded when TRACE_BODIES=true, got %v", attrs)
 	}
 }

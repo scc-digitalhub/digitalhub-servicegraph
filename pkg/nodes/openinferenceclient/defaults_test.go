@@ -13,6 +13,8 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	pb "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/proto/inference/v2"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 func minimalSpec() map[string]any {
@@ -135,5 +137,29 @@ func TestProcessResponse_RawBytesOutput(t *testing.T) {
 	}
 	if len(body.Outputs) != 1 || !reflect.DeepEqual(body.Outputs[0].Data, []string{caption}) {
 		t.Errorf("unexpected output data: %s", ev.GetBody())
+	}
+}
+
+// Failures are reported with a status that says whose fault they are, and
+// only the server's count towards the circuit breaker.
+func TestGRPCErrorStatus(t *testing.T) {
+	cases := []struct {
+		code          codes.Code
+		status        int
+		serviceFailed bool
+	}{
+		{codes.DeadlineExceeded, 504, true},
+		{codes.Unavailable, 502, true},
+		{codes.ResourceExhausted, 429, true},
+		{codes.Internal, 500, true},
+		{codes.InvalidArgument, 400, false},
+		{codes.NotFound, 404, false},
+		{codes.PermissionDenied, 403, false},
+	}
+	for _, tc := range cases {
+		status, serviceFailed := grpcErrorStatus(grpcstatus.Error(tc.code, "x"))
+		if status != tc.status || serviceFailed != tc.serviceFailed {
+			t.Errorf("%s: got (%d, %v), want (%d, %v)", tc.code, status, serviceFailed, tc.status, tc.serviceFailed)
+		}
 	}
 }

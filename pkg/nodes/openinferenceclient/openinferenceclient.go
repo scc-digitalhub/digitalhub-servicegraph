@@ -14,13 +14,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/otel"
@@ -40,6 +43,12 @@ type OpenInferenceClient struct {
 	client pb.GRPCInferenceServiceClient
 	conn   *grpc.ClientConn
 	logger *slog.Logger
+	// name identifies the node in errors and logs; breaker and metrics are
+	// shared by all the flows of the node (nil when the flow was created
+	// outside a graph).
+	name    string
+	breaker *resilience.Breaker
+	metrics *metrics.Node
 	// ownsConn is set when the flow opened conn itself and must close it when
 	// it ends; flows created by a Factory share the node's connection.
 	ownsConn bool
@@ -62,6 +71,9 @@ func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
 	}
 	oic := newFlow(conf, shared)
 	oic.ownsConn = true
+	oic.name = conf.ModelName
+	// Start processing stream elements
+	go oic.stream()
 	return oic, nil
 }
 
@@ -117,7 +129,8 @@ func (c *connection) Close() error {
 	return nil
 }
 
-// newFlow returns a running flow that uses the given connection.
+// newFlow returns a flow that uses the given connection. The caller starts it
+// (go oic.stream()) once it has finished setting it up.
 func newFlow(conf Configuration, shared *connection) *OpenInferenceClient {
 	oic := &OpenInferenceClient{
 		conf:   conf,
@@ -127,20 +140,25 @@ func newFlow(conf Configuration, shared *connection) *OpenInferenceClient {
 		conn:   shared.conn,
 		logger: shared.logger,
 	}
-	// Start processing stream elements
-	go oic.stream()
 	return oic
 }
 
 // factory creates the flows of one OpenInference node; they all share the
 // node's connection.
 type factory struct {
-	conf   *Configuration
-	shared *connection
+	conf    *Configuration
+	shared  *connection
+	name    string
+	breaker *resilience.Breaker
+	metrics *metrics.Node
 }
 
 func (f *factory) NewFlow() (streams.Flow, error) {
-	return newFlow(*f.conf, f.shared), nil
+	oic := newFlow(*f.conf, f.shared)
+	oic.name, oic.breaker, oic.metrics = f.name, f.breaker, f.metrics
+	// Start processing stream elements
+	go oic.stream()
+	return oic, nil
 }
 
 func (f *factory) Close() error {
@@ -203,11 +221,6 @@ func (oic *OpenInferenceClient) stream() {
 		workerID := i
 		go func() {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					oic.getLogger().Error("Worker panic recovered", slog.Any("panic", r))
-				}
-			}()
 			oic.getLogger().Debug("Worker started", slog.Int("worker_id", workerID))
 			for element := range oic.in {
 				// Pass error events through without calling the model.
@@ -217,7 +230,7 @@ func (oic *OpenInferenceClient) stream() {
 				}
 				oic.getLogger().Debug("Received element for inference", slog.String("model_name", oic.conf.ModelName), slog.Int("worker_id", workerID))
 				ctx := streams.ExtractContext(element)
-				oic.out <- oic.infer(streams.NewEventFrom(ctx, element))
+				oic.out <- oic.process(streams.NewEventFrom(ctx, element))
 			}
 			oic.getLogger().Debug("Worker stopped", slog.Int("worker_id", workerID))
 		}()
@@ -234,9 +247,100 @@ func (oic *OpenInferenceClient) stream() {
 	}
 }
 
-// infer performs inference using the gRPC client
+// process handles one event: it consults the circuit breaker, calls the
+// inference server, and records the outcome in the breaker and the metrics.
+// It always returns an event - an unexpected panic becomes an error event for
+// this event, and the worker carries on with the next one.
+func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event) {
+	if !oic.breaker.Allow() {
+		oic.metrics.BreakerRejected()
+		return streams.NewErrorEventFrom(msg,
+			fmt.Errorf("node %q: %w", oic.name, resilience.ErrOpen), http.StatusServiceUnavailable)
+	}
+	end := oic.metrics.Begin()
+	serviceFailed := false
+	defer func() {
+		if r := recover(); r != nil {
+			oic.getLogger().Error("Panic while processing an event", slog.Any("panic", r))
+			result = streams.NewErrorEventFrom(msg, fmt.Errorf("node %q failed unexpectedly: %v", oic.name, r),
+				http.StatusInternalServerError)
+			oic.breaker.Abandon()
+			end(false)
+			return
+		}
+		if msg.GetContext() != nil && msg.GetContext().Err() != nil {
+			// The caller went away: says nothing about the server.
+			oic.breaker.Abandon()
+		} else {
+			oic.breaker.Record(!serviceFailed)
+		}
+		end(!streams.IsError(result))
+	}()
+	result, serviceFailed = oic.inferCall(msg)
+	return result
+}
+
+// postREST sends one REST inference request bound to the event's context.
+func (oic *OpenInferenceClient) postREST(ctx context.Context, client *http.Client, url string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return client.Do(req)
+}
+
+// transportErrorStatus maps a failed round trip (no response received) to the
+// status a gateway reports: 504 for timeouts, 502 for everything else.
+func transportErrorStatus(err error) int {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
+}
+
+// grpcErrorStatus maps a failed gRPC inference call to the HTTP status
+// reported for it, and says whether the failure is the server's.
+func grpcErrorStatus(err error) (httpStatus int, serviceFailed bool) {
+	switch status.Code(err) {
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout, true
+	case codes.Unavailable:
+		return http.StatusBadGateway, true
+	case codes.ResourceExhausted:
+		return http.StatusTooManyRequests, true
+	case codes.InvalidArgument, codes.OutOfRange, codes.FailedPrecondition:
+		return http.StatusBadRequest, false
+	case codes.NotFound:
+		return http.StatusNotFound, false
+	case codes.Unauthenticated:
+		return http.StatusUnauthorized, false
+	case codes.PermissionDenied:
+		return http.StatusForbidden, false
+	case codes.Unimplemented:
+		return http.StatusNotImplemented, false
+	case codes.Canceled:
+		return 499, false // the caller went away
+	default:
+		return http.StatusInternalServerError, true
+	}
+}
+
+// infer performs inference for one event and returns the resulting event.
 func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
+	result, _ := oic.inferCall(msg)
+	return result
+}
+
+// inferCall performs inference for one event. serviceFailed reports whether
+// the failure, if any, is the inference server's (unreachable, timed out,
+// overloaded, internal error) rather than the request's.
+func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Event, serviceFailed bool) {
 	rootContext := msg.GetContext()
+	if rootContext == nil {
+		rootContext = context.Background()
+	}
 
 	tr := otel.Tracer("openinference/client")
 	proto := strings.ToLower(oic.conf.Protocol)
@@ -248,14 +352,14 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Build inference request from input
 		request, err := oic.buildInferRequest(msg)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500), false
 		}
 
 		// Build REST JSON request according to Open Inference REST spec
 		restReq := buildRESTRequestFromProto(request)
 		reqJSON, err := json.Marshal(restReq)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to marshal rest request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to marshal rest request: %w", err), 500), false
 		}
 
 		// Prepare URL
@@ -279,10 +383,12 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		var body []byte
 		var restErr error
 		restStatusCode := 0
+		lastServerStatus := 0 // status of the last 5xx answer, if any
 		for attempt := 1; attempt <= oic.conf.MaxRetries+1; attempt++ {
 			var resp *http.Response
-			resp, restErr = httpClient.Post(url, "application/json", bytes.NewReader(reqJSON))
+			resp, restErr = oic.postREST(rootContext, httpClient, url, reqJSON)
 			if restErr != nil {
+				lastServerStatus = 0
 				if attempt <= oic.conf.MaxRetries {
 					oic.getLogger().Warn("REST inference request failed, retrying",
 						slog.Int("attempt", attempt),
@@ -298,6 +404,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
 				restErr = fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b))
+				lastServerStatus = resp.StatusCode
 				if attempt <= oic.conf.MaxRetries {
 					oic.getLogger().Warn("REST inference server error, retrying",
 						slog.Int("attempt", attempt),
@@ -311,19 +418,30 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
-				return streams.NewErrorEventFrom(msg, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), 500)
+				// The server refused the request: report its status.
+				status := resp.StatusCode
+				if status < 400 {
+					status = http.StatusBadGateway
+				}
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), status), false
 			}
 			body, restErr = io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if restErr != nil {
-				return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to read rest response: %w", restErr), 500)
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to read rest response: %w", restErr), http.StatusBadGateway), true
 			}
 			restStatusCode = resp.StatusCode
 			restErr = nil
 			break
 		}
 		if restErr != nil {
-			return streams.NewErrorEventFrom(msg, restErr, 500)
+			// The server could not be reached, timed out, or kept answering
+			// with a server error: report its status, or 502/504.
+			status := lastServerStatus
+			if status == 0 {
+				status = transportErrorStatus(restErr)
+			}
+			return streams.NewErrorEventFrom(msg, restErr, status), true
 		}
 
 		oic.getLogger().Debug("Read REST response body", slog.Int("body_bytes", len(body)))
@@ -331,7 +449,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Unmarshal into REST response model
 		var restResp RESTInferResponse
 		if err := json.Unmarshal(body, &restResp); err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to unmarshal rest response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to unmarshal rest response: %w", err), 500), false
 		}
 
 		oic.getLogger().Debug("Unmarshalled REST response",
@@ -345,10 +463,10 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Process response, forwarding the actual HTTP status code.
 		result, err := oic.processResponse(rootContext, response, restStatusCode)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500), false
 		}
 		// The result continues the processing of msg: same ID and origin.
-		return streams.Inherit(result, msg)
+		return streams.Inherit(result, msg), false
 	}
 
 	// Default: gRPC
@@ -358,7 +476,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	// Build inference request from input
 	request, err := oic.buildInferRequest(msg)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500), false
 	}
 
 	oic.getLogger().Debug("Sending gRPC inference request",
@@ -376,7 +494,9 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	var response *pb.ModelInferResponse
 	var lastErr error
 	for attempt := 1; attempt <= oic.conf.MaxRetries+1; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// Derived from the event's context: a caller that went away stops
+		// the call.
+		ctx, cancel := context.WithTimeout(rootContext, timeout)
 		response, lastErr = oic.client.ModelInfer(ctx, request)
 		cancel()
 		if lastErr == nil {
@@ -395,7 +515,8 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		}
 	}
 	if lastErr != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("inference failed: %w", lastErr), 500)
+		status, serviceFailed := grpcErrorStatus(lastErr)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("inference failed: %w", lastErr), status), serviceFailed
 	}
 
 	oic.getLogger().Debug("Received gRPC inference response",
@@ -404,13 +525,13 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	)
 
 	// Process response
-	result, err := oic.processResponse(rootContext, response, 200)
+	result, err = oic.processResponse(rootContext, response, 200)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500), false
 	}
 
 	// The result continues the processing of msg: same ID and origin.
-	return streams.Inherit(result, msg)
+	return streams.Inherit(result, msg), false
 }
 
 // buildInferRequest builds a ModelInferRequest from the input event
@@ -1016,7 +1137,16 @@ func (p *OpenInferenceProcessor) NewFactory(spec *model.NodeConfig) (nodes.Facto
 	if err != nil {
 		return nil, err
 	}
-	return &factory{conf: conf, shared: shared}, nil
+	name := spec.NodeName
+	if name == "" {
+		name = conf.ModelName
+	}
+	m := metrics.ForNode(name, "openinference")
+	breaker := resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
+		m.BreakerState(int(state))
+		shared.logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
+	})
+	return &factory{conf: conf, shared: shared, name: name, breaker: breaker, metrics: m}, nil
 }
 
 // Validate validates the node configuration

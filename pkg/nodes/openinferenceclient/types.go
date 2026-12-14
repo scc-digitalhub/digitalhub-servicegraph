@@ -9,6 +9,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
@@ -40,6 +41,12 @@ type Configuration struct {
 	// RetryBackoffMs is the initial backoff in milliseconds between retries.
 	// Doubles each attempt, capped at 5 s. Defaults to 100 ms.
 	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
+
+	// CircuitBreaker, when set, stops calling an inference server that keeps
+	// failing (see resilience.Breaker). A call counts as failed when the
+	// server could not be reached, timed out, was overloaded or reported an
+	// internal error.
+	CircuitBreaker *resilience.BreakerConfig `json:"circuit_breaker,omitempty"`
 
 	InputTemplates []InputTemplateSpec `json:"input_templates,omitempty"`
 	OutputTemplate string              `json:"output_template,omitempty"`
@@ -122,6 +129,9 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	}
 	if conf.MaxRetries < 0 {
 		return nil, errors.New("openinference node requires a non-negative max_retries")
+	}
+	if err := conf.CircuitBreaker.Validate(); err != nil {
+		return nil, errors.New("openinference node: " + err.Error())
 	}
 	conf.applyDefaults()
 	if conf.Protocol != "grpc" && conf.Protocol != "rest" {

@@ -24,6 +24,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type HTTPSource struct {
@@ -51,21 +52,14 @@ func (s *HTTPSource) serve(ctx context.Context, factory sources.FlowFactory, han
 	serverPort := net.JoinHostPort(s.Conf.Host, strconv.Itoa(s.Conf.Port))
 
 	mux := http.NewServeMux()
-	withOtel := util.IsOTelTracingEnabled()
-	if withOtel {
-		// Set up OpenTelemetry.
-		otelShutdown, err := util.SetupOTelSDK(ctx)
-		if err != nil {
-			return true, err
-		}
-		defer func() {
-			err = errors.Join(err, otelShutdown(context.Background()))
-		}()
+	// The tracing SDK is set up by the application; the source only
+	// instruments its handler when tracing is on.
+	if util.IsOTelTracingEnabled() {
 		mux.Handle("/", otelhttp.NewHandler(http.HandlerFunc(handleHttp), "HTTPSource"))
 		s.logger.Info("OpenTelemetry instrumentation enabled for HTTP source")
 	} else {
 		mux.HandleFunc("/", handleHttp)
-		s.logger.Info("OpenTelemetry instrumentation disabled for HTTP source")
+		s.logger.Debug("OpenTelemetry instrumentation disabled for HTTP source")
 	}
 
 	server := &http.Server{
@@ -333,9 +327,12 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
 	defer cancel()
 
-	newCtx := context.Background()
-	tracer := otel.GetTracerProvider().Tracer("")
-	spanCtx, _ := tracer.Start(newCtx, "HTTPSourceAsync")
+	// The event outlives the request, so its span is not a child of the
+	// request's context; it continues the caller's trace (if the request
+	// carries one) and is ended when the event leaves the flow.
+	parent := otel.GetTextMapPropagator().Extract(context.Background(), propagation.HeaderCarrier(r.Header))
+	tracer := otel.GetTracerProvider().Tracer("servicegraph/source/http")
+	spanCtx, _ := tracer.Start(parent, "HTTPSourceAsync")
 
 	// Read request event
 	event, err := NewHTTPEventAsync(spanCtx, r, s.Conf.MaxInputSize)

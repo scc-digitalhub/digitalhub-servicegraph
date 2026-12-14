@@ -58,7 +58,7 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
   }
 
   const handleTypeChange = (type) => {
-    const next = { type, name: data.name, condition: data.condition }
+    const next = { type, name: data.name, condition: data.condition, queue: data.queue }
     if (DEFAULT_CONFIGS[type]) next.config = JSON.parse(JSON.stringify(DEFAULT_CONFIGS[type]))
     if (type !== 'service') next.nodes = data.nodes || []
     onChange(next)
@@ -94,6 +94,32 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
         helperText="Number of parallel goroutines. Default: 1"
         onChange={(e) => setSpec('num_instances', e.target.value === '' ? undefined : parseInt(e.target.value))}
         sx={{ mb: 2 }} />
+      <TextField label="Timeout (s)" type="number" size="small" fullWidth
+        value={spec.timeout ?? ''} placeholder="30"
+        helperText="Time allowed for one call. Default: 30 s"
+        onChange={(e) => setSpec('timeout', e.target.value === '' ? undefined : parseInt(e.target.value))}
+        sx={{ mb: 2 }} />
+      <TextField label="Circuit Breaker: Failure Threshold" type="number" size="small" fullWidth
+        value={spec.circuit_breaker?.failure_threshold ?? ''} placeholder="no circuit breaker"
+        helperText="Consecutive failed calls after which the service is no longer called. Blank: no circuit breaker."
+        onChange={(e) => {
+          const threshold = parseInt(e.target.value)
+          setSpec('circuit_breaker', Number.isNaN(threshold) ? undefined
+            : { ...(spec.circuit_breaker || {}), failure_threshold: threshold })
+        }}
+        sx={{ mb: 2 }} />
+      {spec.circuit_breaker && (
+        <TextField label="Circuit Breaker: Reset Timeout (s)" type="number" size="small" fullWidth
+          value={spec.circuit_breaker.reset_timeout ?? ''} placeholder="30"
+          helperText="Seconds before one trial call is let through. Default: 30 s"
+          onChange={(e) => {
+            const seconds = parseInt(e.target.value)
+            const next = { failure_threshold: spec.circuit_breaker.failure_threshold }
+            if (!Number.isNaN(seconds)) next.reset_timeout = seconds
+            setSpec('circuit_breaker', next)
+          }}
+          sx={{ mb: 2 }} />
+      )}
       <KVEditor label="Headers"      value={spec.headers || {}} keyPlaceholder="Header-Name"
         onChange={(v) => setSpec('headers', Object.keys(v).length ? v : undefined)} />
       <KVEditor label="Query Params" value={spec.params  || {}} keyPlaceholder="param"
@@ -364,6 +390,27 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [] }) {
         value={data.condition || ''} placeholder='$.field == "value"'
         helperText='For child nodes inside a switch. Leave blank to make this the default branch (at most one per switch).'
         onChange={(e) => set('condition', e.target.value)} sx={{ mb: 2 }} />
+
+      <TextField label="Queue Size" type="number" size="small" fullWidth
+        value={data.queue?.size ?? ''} placeholder="no queue"
+        helperText="Events that may wait in front of this node. Blank: no queue (the upstream waits for the node)."
+        onChange={(e) => {
+          const size = parseInt(e.target.value)
+          set('queue', Number.isNaN(size) ? undefined : { ...(data.queue || {}), size })
+        }}
+        sx={{ mb: 2 }} />
+      {data.queue && (
+        <FormControl fullWidth size="small" sx={{ mb: 2 }}>
+          <InputLabel>When The Queue Is Full</InputLabel>
+          <Select value={data.queue.overflow || 'block'} label="When The Queue Is Full"
+            onChange={(e) => set('queue', { size: data.queue.size,
+              ...(e.target.value === 'block' ? {} : { overflow: e.target.value }) })}>
+            <MenuItem value="block">block — the upstream waits, nothing is lost</MenuItem>
+            <MenuItem value="drop_oldest">drop_oldest — keep the latest events (live streams)</MenuItem>
+            <MenuItem value="drop_newest">drop_newest — discard arriving events</MenuItem>
+          </Select>
+        </FormControl>
+      )}
 
       {nodeType === 'service' && (<>
         <Divider sx={{ mb: 2 }}>

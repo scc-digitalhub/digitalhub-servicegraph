@@ -546,107 +546,97 @@ func decodeRawBytesMarkers(s string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// convert string representation of
+// ConvertTensorData converts the JSON representation of a tensor - a flat
+// array of values, or a single value - into the raw little-endian bytes of
+// the given Inference Protocol v2 data type. It returns the bytes and the
+// number of elements.
+//
+// Every element must have the JSON type the data type calls for (a number, a
+// boolean for BOOL, a string for BYTES); anything else is an error, so a
+// malformed template result is reported instead of producing a tensor with
+// missing elements.
 func ConvertTensorData(data []byte, dataType string) ([]byte, int64, error) {
-	// string representation
 	var value any
-	err := json.Unmarshal(data, &value)
-	if err != nil {
+	if err := json.Unmarshal(data, &value); err != nil {
 		return data, 0, err
 	}
-	switch vType := value.(type) {
-	case []any:
-		res := make([]byte, 0)
-		for _, elem := range vType {
-			value := ConvertElement(elem, dataType)
-			res = append(res, value...)
+	elements, isArray := value.([]any)
+	if !isArray {
+		converted, err := ConvertElement(value, dataType)
+		if err != nil {
+			return nil, 0, err
 		}
-		return res, int64(len(vType)), nil
-	case any:
-		value := ConvertElement(vType, dataType)
-		return value, 1, nil
+		return converted, 1, nil
 	}
-	return data, 0, nil
+	res := make([]byte, 0, len(elements))
+	for i, elem := range elements {
+		converted, err := ConvertElement(elem, dataType)
+		if err != nil {
+			return nil, 0, fmt.Errorf("element %d: %w", i, err)
+		}
+		res = append(res, converted...)
+	}
+	return res, int64(len(elements)), nil
 }
 
-func ConvertElement(elem any, dataType string) []byte {
-	switch dataType {
-	case "BOOL":
-		if b, ok := elem.(bool); ok {
-			if b {
-				return []byte{1}
-			}
-			return []byte{0}
+// ConvertElement converts one JSON value to the raw little-endian bytes of
+// the given Inference Protocol v2 data type.
+func ConvertElement(elem any, dataType string) ([]byte, error) {
+	mismatch := func(expected string) error {
+		if _, nested := elem.([]any); nested {
+			return fmt.Errorf("tensor: nested arrays are not supported, the data must be a flat array of %s values", dataType)
 		}
-	case "BYTES":
-		if b, ok := elem.([]byte); ok {
-			return b
-		}
-		return []byte(elem.(string))
-	case "UINT8":
-		if f, ok := elem.(float64); ok {
-			return []byte{byte(f)}
-		}
-	case "INT8":
-		if f, ok := elem.(float64); ok {
-			return []byte{byte(int8(f))}
-		}
-	case "UINT16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, uint16(f))
-			return res
-		}
-	case "INT16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, uint16(int16(f)))
-			return res
-		}
-	case "UINT32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, uint32(f))
-			return res
-		}
-	case "INT32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, uint32(int32(f)))
-			return res
-		}
-	case "UINT64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, uint64(f))
-			return res
-		}
-	case "INT64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, uint64(int64(f)))
-			return res
-		}
-	case "FP16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, float32ToFloat16(float32(f)))
-			return res
-		}
-	case "FP32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, math.Float32bits(float32(f)))
-			return res
-		}
-	case "FP64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, math.Float64bits(f))
-			return res
-		}
+		return fmt.Errorf("tensor: expected %s for data type %s, got %T", expected, dataType, elem)
 	}
-	return nil
+	switch strings.ToUpper(dataType) {
+	case "BOOL":
+		b, ok := elem.(bool)
+		if !ok {
+			return nil, mismatch("a boolean")
+		}
+		if b {
+			return []byte{1}, nil
+		}
+		return []byte{0}, nil
+	case "BYTES":
+		switch v := elem.(type) {
+		case string:
+			return []byte(v), nil
+		case []byte:
+			return v, nil
+		}
+		return nil, mismatch("a string")
+	}
+
+	f, ok := elem.(float64)
+	if !ok {
+		return nil, mismatch("a number")
+	}
+	switch strings.ToUpper(dataType) {
+	case "UINT8":
+		return []byte{byte(f)}, nil
+	case "INT8":
+		return []byte{byte(int8(f))}, nil
+	case "UINT16":
+		return binary.LittleEndian.AppendUint16(nil, uint16(f)), nil
+	case "INT16":
+		return binary.LittleEndian.AppendUint16(nil, uint16(int16(f))), nil
+	case "UINT32":
+		return binary.LittleEndian.AppendUint32(nil, uint32(f)), nil
+	case "INT32":
+		return binary.LittleEndian.AppendUint32(nil, uint32(int32(f))), nil
+	case "UINT64":
+		return binary.LittleEndian.AppendUint64(nil, uint64(f)), nil
+	case "INT64":
+		return binary.LittleEndian.AppendUint64(nil, uint64(int64(f))), nil
+	case "FP16":
+		return binary.LittleEndian.AppendUint16(nil, float32ToFloat16(float32(f))), nil
+	case "FP32":
+		return binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(f))), nil
+	case "FP64":
+		return binary.LittleEndian.AppendUint64(nil, math.Float64bits(f)), nil
+	}
+	return nil, fmt.Errorf("tensor: unsupported data type %q", dataType)
 }
 
 // float32ToFloat16 converts a float32 to IEEE 754 half precision (binary16),

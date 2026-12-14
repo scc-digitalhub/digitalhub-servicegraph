@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
@@ -40,6 +41,12 @@ type App struct {
 	prepareErr  error
 	factories   map[*model.Node]nodes.Factory
 	ensembles   map[*model.Node]*flow.EnsembleSpec
+	// labels names every node in logs and metrics: its own name, or a
+	// generated one ("http-2") for an unnamed node.
+	labels map[*model.Node]string
+	// drops rate-limits the log lines about events dropped by node queues.
+	dropMu sync.Mutex
+	drops  map[string]*dropLog
 
 	// state is the lifecycle state reported by the readiness endpoint.
 	state atomic.Int32
@@ -50,6 +57,7 @@ type App struct {
 // the error channel (the event is then only counted).
 func (a *App) reportError(e any) {
 	metricEventsErr.Add(1)
+	metrics.EventsError.Inc()
 	a.errMu.RLock()
 	defer a.errMu.RUnlock()
 	if a.errorCh == nil || a.errorClosed {
@@ -203,8 +211,17 @@ func validateNodeNamesUnique(flow *model.Node) error {
 }
 
 func validateNode(node *model.Node) error {
+	return validateNodeIn(node, false)
+}
+
+// validateNodeIn validates node and its children. insideEnsemble says whether
+// node is (part of) a branch of an ensemble.
+func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 	if !validNodeTypes[node.Type] {
 		return fmt.Errorf("invalid node type: %s", node.Type)
+	}
+	if err := validateQueue(node, insideEnsemble); err != nil {
+		return err
 	}
 
 	switch node.Type {
@@ -213,7 +230,7 @@ func validateNode(node *model.Node) error {
 			return fmt.Errorf("%s node must have child nodes", node.Type)
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
@@ -225,7 +242,7 @@ func validateNode(node *model.Node) error {
 			return err
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
 				return err
 			}
 		}
@@ -251,7 +268,7 @@ func validateNode(node *model.Node) error {
 			}
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
@@ -266,12 +283,34 @@ func validateNode(node *model.Node) error {
 		}
 
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
 	}
 
+	return nil
+}
+
+// validateQueue checks the queue configured in front of a node.
+func validateQueue(node *model.Node, insideEnsemble bool) error {
+	queue := node.Queue
+	if queue == nil {
+		return nil
+	}
+	if queue.Size < 1 {
+		return fmt.Errorf("node %q: queue size must be at least 1", node.Name)
+	}
+	policy, err := flow.ParseOverflowPolicy(queue.Overflow)
+	if err != nil {
+		return fmt.Errorf("node %q: queue: %w", node.Name, err)
+	}
+	// An ensemble needs one result per branch for every event: a branch that
+	// drops events would leave the ensemble waiting for results that never
+	// come. Dropping belongs in front of the ensemble.
+	if insideEnsemble && policy != flow.OverflowBlock {
+		return fmt.Errorf("node %q: a queue inside an ensemble branch cannot drop events (overflow %q); put the queue on the ensemble node", node.Name, policy)
+	}
 	return nil
 }
 
@@ -340,6 +379,7 @@ func (ms *multiSink) process(ss []streams.Sink) {
 				// Buffer full → drop and count.
 				p.dropped++
 				metricMultiSinkDrops.Add(1)
+				metrics.SinkDrops.Inc()
 			}
 		}
 	}

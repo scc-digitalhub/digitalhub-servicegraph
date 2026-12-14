@@ -764,3 +764,26 @@ func TestConvertBody_NoTemplateAcceptsEventsAndStrings(t *testing.T) {
 		}
 	}
 }
+
+// A value of the wrong type is an error; it used to be skipped silently,
+// producing a tensor with missing elements.
+func TestConvertTensorData_ChecksElementTypes(t *testing.T) {
+	data, count, err := util.ConvertTensorData([]byte(`[1, 2, 255]`), "UINT8")
+	if err != nil || count != 3 || string(data) != "\x01\x02\xff" {
+		t.Fatalf("valid data: got %v, %d, %v", data, count, err)
+	}
+	if data, count, err = util.ConvertTensorData([]byte(`1.5`), "FP32"); err != nil || count != 1 || len(data) != 4 {
+		t.Fatalf("single value: got %v, %d, %v", data, count, err)
+	}
+	for name, tc := range map[string][2]string{
+		"string among numbers": {`[1, "two", 3]`, "INT32"},
+		"nested array":         {`[[1, 2], [3, 4]]`, "FP32"},
+		"number for BOOL":      {`[1, 0]`, "BOOL"},
+		"number for BYTES":     {`[1]`, "BYTES"},
+		"unknown data type":    {`[1]`, "COMPLEX64"},
+	} {
+		if _, _, err := util.ConvertTensorData([]byte(tc[0]), tc[1]); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

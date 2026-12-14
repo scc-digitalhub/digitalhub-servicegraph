@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ohler55/ojg/jp"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
@@ -44,6 +45,8 @@ func (a *App) prepare() error {
 	a.prepareOnce.Do(func() {
 		a.factories = map[*model.Node]nodes.Factory{}
 		a.ensembles = map[*model.Node]*flow.EnsembleSpec{}
+		a.labels = map[*model.Node]string{}
+		a.drops = map[string]*dropLog{}
 		a.prepareErr = a.prepareNode(a.graph.Flow)
 		if a.prepareErr != nil {
 			a.releaseShared()
@@ -53,8 +56,20 @@ func (a *App) prepare() error {
 }
 
 func (a *App) prepareNode(node *model.Node) error {
+	// Every node gets a label for logs and metrics.
+	label := node.Name
+	if label == "" {
+		kind := string(node.Type)
+		if node.Type == model.Service {
+			kind = node.Config.Kind
+		}
+		label = fmt.Sprintf("%s-%d", kind, len(a.labels)+1)
+	}
+	a.labels[node] = label
+
 	switch node.Type {
 	case model.Service:
+		node.Config.NodeName = label
 		factory, err := nodes.RegistrySingleton.FactoryFor(node.Config.Kind, &node.Config)
 		if err != nil {
 			return fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
@@ -142,6 +157,9 @@ func release(flows []streams.Flow) {
 // of the graph and returns the end of the resulting flow. It cannot fail.
 func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 	node := inst.node
+	if node.Queue != nil {
+		outlet = outlet.Via(a.newQueue(node))
+	}
 	switch node.Type {
 	case model.Service:
 		return outlet.Via(inst.flow)
@@ -216,6 +234,52 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 	}
 }
 
+// dropLog accumulates the events a node's queue dropped since the last log
+// line about it.
+type dropLog struct {
+	count uint64
+	last  time.Time
+}
+
+// dropLogInterval is the minimum time between two log lines about the events
+// dropped by one queue.
+const dropLogInterval = 10 * time.Second
+
+// newQueue creates the bounded queue configured in front of node.
+func (a *App) newQueue(node *model.Node) *flow.Buffer {
+	label := a.labels[node]
+	policy, _ := flow.ParseOverflowPolicy(node.Queue.Overflow) // validated at start-up
+	m := metrics.ForQueue(label)
+	return flow.NewBuffer(node.Queue.Size, policy, m.SetDepth, func(any) {
+		m.Dropped()
+		a.noteDrop(label, policy)
+	})
+}
+
+// noteDrop logs dropped events without flooding the log: dropping is the
+// normal behaviour of a queue that protects a slow node, so it is summarised
+// at most every dropLogInterval per queue. The exact count is in the
+// servicegraph_queue_dropped_total metric.
+func (a *App) noteDrop(label string, policy flow.OverflowPolicy) {
+	a.dropMu.Lock()
+	defer a.dropMu.Unlock()
+	entry := a.drops[label]
+	if entry == nil {
+		entry = &dropLog{}
+		a.drops[label] = entry
+	}
+	entry.count++
+	if time.Since(entry.last) < dropLogInterval {
+		return
+	}
+	slog.Warn("Queue is full: events dropped",
+		slog.String("node", label),
+		slog.String("overflow", string(policy)),
+		slog.Uint64("dropped_since_last_report", entry.count))
+	entry.count = 0
+	entry.last = time.Now()
+}
+
 // GenerateFlow implements sources.FlowFactory. It builds a flow that runs the
 // events of source through the graph into sink and starts it. Flows are cheap:
 // the connections of the nodes belong to the node factories and are shared by
@@ -239,6 +303,7 @@ func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan str
 	// node sees it.
 	counted := source.Via(flow.NewMap(func(e any) any {
 		metricEventsIn.Add(1)
+		metrics.EventsIn.Inc()
 		return streams.Admit(e)
 	}, 1))
 	f := a.wire(counted, inst)
@@ -265,20 +330,36 @@ func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan str
 	// Otherwise insert a graph-level ErrorFilter so that error events (status
 	// >= 400) are diverted to the dedicated error sink instead of reaching the
 	// output sink.
+	//
+	// This is also where an event leaves the flow: the span that the source
+	// opened for it, if any, ends here (sources that reply to their caller
+	// manage their spans themselves).
 	ef := flow.NewErrorFilter(1)
 	errorsReported := make(chan struct{})
 	go func() {
 		defer close(errorsReported)
 		for e := range ef.ErrOut() {
+			endSpan(e)
 			a.reportError(e)
 		}
 	}()
+	leaving := flow.NewMap(func(e any) any {
+		endSpan(e)
+		return e
+	}, 1)
 	go func() {
 		defer close(done)
-		f.Via(ef).To(sink)
+		f.Via(ef).Via(leaving).To(sink)
 		<-errorsReported
 	}()
 	return done, nil
+}
+
+// endSpan ends the span carried by an event's context, if there is one.
+func endSpan(element any) {
+	if ev, ok := element.(streams.Event); ok && ev != nil {
+		util.EndSpan(ev.GetContext())
+	}
 }
 
 // healthPort returns the port of the health server from the HEALTH_PORT
@@ -330,6 +411,7 @@ func (a *App) Ready() bool {
 //	GET /ready       readiness: 200 while the application can process input,
 //	                 503 while it is starting, stopping, or its source is not
 //	                 ready (listener not bound, stream not connected)
+//	GET /metrics     Prometheus metrics
 //	GET /debug/vars  expvar counters
 func (a *App) HealthHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -355,6 +437,7 @@ func (a *App) HealthHandler() http.Handler {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprintf(w, `{"status":%q}`, status)
 	})
+	mux.Handle("/metrics", metrics.Handler())
 	// Expose process and servicegraph counters at /debug/vars.
 	mux.Handle("/debug/vars", expvar.Handler())
 	return mux
@@ -404,6 +487,23 @@ func (a *App) RunWithContext(ctx context.Context) error {
 
 	stopHealth := a.startHealthServer()
 	defer stopHealth()
+
+	// Tracing is set up once, for every source, node and sink, and flushed
+	// when the application stops.
+	if util.IsOTelTracingEnabled() {
+		shutdownTracing, err := util.SetupOTelSDK(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to set up OpenTelemetry: %w", err)
+		}
+		slog.Info("OpenTelemetry tracing enabled")
+		defer func() {
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracing(flushCtx); err != nil {
+				slog.Warn("Error shutting down OpenTelemetry", slog.Any("error", err))
+			}
+		}()
+	}
 
 	// Build what the flows share. A node that cannot be configured is
 	// reported here, before anything is started.

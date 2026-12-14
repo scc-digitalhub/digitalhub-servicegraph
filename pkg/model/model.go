@@ -41,12 +41,25 @@ const (
 	MergeModeConcatTemplate MergeMode = "concat_template"
 )
 
+// QueueSpec configures the queue on the edge entering a node.
+type QueueSpec struct {
+	// Size is the maximum number of events waiting for the node.
+	Size int `json:"size"`
+	// Overflow says what happens to an event that arrives when the queue is
+	// full: "block" (default; the upstream waits), "drop_newest" (the
+	// arriving event is discarded) or "drop_oldest" (the event that waited
+	// longest is discarded).
+	Overflow string `json:"overflow,omitempty"`
+}
+
 type Node struct {
-	Type                NodeType   `json:"type"`
-	Name                string     `json:"name,omitempty"`
-	Nodes               []Node     `json:"nodes,omitempty"`
-	Config              NodeConfig `json:"config,omitempty"`
-	Condition           string     `json:"condition,omitempty"`
+	Type      NodeType   `json:"type"`
+	Name      string     `json:"name,omitempty"`
+	Nodes     []Node     `json:"nodes,omitempty"`
+	Config    NodeConfig `json:"config,omitempty"`
+	Condition string     `json:"condition,omitempty"`
+	// Queue, when set, puts a bounded queue in front of the node.
+	Queue               *QueueSpec `json:"queue,omitempty"`
 	conditionExpression *jp.Expr
 }
 
@@ -63,9 +76,13 @@ func (n *Node) ConditionExpression() jp.Expr {
 }
 
 type NodeConfig struct {
-	Kind        string                 `json:"kind"`
-	Spec        map[string]interface{} `json:"spec,omitempty"`
-	mu          sync.Mutex             //nolint:govet // mutex must not be copied; always use *NodeConfig
+	Kind string                 `json:"kind"`
+	Spec map[string]interface{} `json:"spec,omitempty"`
+	// NodeName is the name of the node this configuration belongs to (or a
+	// generated one for an unnamed node). It is set by the application, not
+	// read from the graph, and identifies the node in logs and metrics.
+	NodeName    string     `json:"-"`
+	mu          sync.Mutex //nolint:govet // mutex must not be copied; always use *NodeConfig
 	configCache *any
 }
 

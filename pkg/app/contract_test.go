@@ -37,6 +37,7 @@ type captureSink struct {
 	done  chan struct{}
 	mu    sync.Mutex
 	items []string
+	at    []time.Time // arrival time of each item
 }
 
 func (c *captureSink) In() chan<- any   { return c.in }
@@ -45,6 +46,7 @@ func (c *captureSink) run() {
 	defer close(c.done)
 	for e := range c.in {
 		c.mu.Lock()
+		c.at = append(c.at, time.Now())
 		if ev, ok := e.(streams.Event); ok {
 			c.items = append(c.items, string(ev.GetBody()))
 		} else {

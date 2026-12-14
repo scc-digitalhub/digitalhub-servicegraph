@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 This list tracks the work that came out of the December 2026 implementation review. It is ordered by phase; each phase states when it is done. Tick an item when its change and its regression test are merged.
 
-- Status: Phases 0 to 3 are implemented, apart from the few items marked open below. Phases 4 and 5 are not started.
+- Status: Phases 0 to 4 are implemented, apart from the few items marked open below. Phase 5 is not started.
 - Checks: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...` must pass; CI runs both on every pull request.
 
 ## Phase 0 — Safety net
@@ -84,7 +84,7 @@ The repaired `vqa-blip` compose setup was run end to end without overrides. The 
 ### Test reliability
 
 - [x] Integration tests failed intermittently when the whole suite ran in parallel. Cause: a source listening on all interfaces can have its OS-assigned port bound again on `127.0.0.1` by a test server of another test binary (allowed on macOS), which then receives the requests. The HTTP and WebSocket sources and the MJPEG sink gained a `host` setting (bind address, default all interfaces) and the tests listen on loopback only.
-- [ ] `TestSlidingWindow/earlyStreamClosure` in `pkg/streams/flow` is timing-based and fails occasionally under load. It tests an operator inherited with the stream library that is not reachable from YAML; fix or relax it when the windowing operators are exposed (Phase 5).
+- [x] The window tests in `pkg/streams/flow` (`TestSlidingWindow/earlyStreamClosure`, `TestTumblingWindow`, `TestTumblingWindow_Ptr`) were timing-based with margins of 5 to 10 ms (none at all, in the worst case, for the sliding window one) and failed occasionally under load. Their timings are widened to margins of 60 ms and more; under CPU load the old versions failed 4 of 480 runs and the new ones 0 of 480. They still depend on wall-clock time, so a machine suspended mid-run can fail them. The other sliding window tests (`_SystemTime`, `_WithExtractor`, `_WithExtractorPtr`) keep their original timings: they have not been seen failing.
 
 ## Phase 1 — Synchronous error contract
 
@@ -158,19 +158,30 @@ Open:
 - [ ] Readiness does not reflect the services the nodes call (no dependency probing).
 - [ ] A WebSocket node's session is opened per flow; the WebSocket source's per-connection flows and the HTTP source's per-request flows therefore open one session each. A node-level setting for a shared session would need the correlation rule that was left out in Phase 2.
 - [ ] Creating a flow per request still costs a few dozen goroutines per request. It is cheap compared with a service call, but a pooled or shared flow could remove it if profiling shows it matters.
-- [ ] OpenTelemetry is still set up inside the HTTP source (Phase 4).
+- [x] OpenTelemetry was still set up inside the HTTP source; moved to the application in Phase 4.
 
 ## Phase 4 — Flow control, resilience and observability
 
-Done when a slow node on a video pipeline keeps latency bounded.
+Done when a slow node on a video pipeline keeps latency bounded. It does: with a `drop_oldest` queue of two in front of a 50 ms node fed every 5 ms, the oldest event delivered is under half a second old (test `TestFlowControl_QueueKeepsLatencyBounded`). On a live MJPEG stream into a 300 ms service, the source read 333 frames in 12 s with a queue (36 processed, 294 dropped and counted) and only 41 without one, i.e. it had fallen about ten seconds behind.
 
-- [ ] Per-edge buffer with an overflow policy: `block`, `drop_oldest` or `drop_newest`.
-- [ ] Per-node timeout (the HTTP node timeout is fixed at 30 s) and circuit breaker.
-- [ ] A panic in a node worker fails the event and keeps the worker; today the worker exits for good (HTTP and OpenInference nodes; the WebSocket node already recovers per element).
-- [ ] Typed stream elements, or checked conversions, in place of unchecked type assertions.
-- [ ] Webhook sink retries; WebSocket sink reconnection.
-- [ ] Per-node Prometheus metrics (events, errors, latency, queue depth).
-- [ ] Set up OpenTelemetry once in the app (today only the HTTP source does it); end asynchronous spans; keep request bodies out of span attributes by default.
+- [x] Queue in front of any node (`queue: {size, overflow}`) with the policies `block`, `drop_oldest` and `drop_newest`. Dropped events are counted and summarised in the log, not reported as errors; error events are never dropped. A dropping queue is rejected inside an ensemble branch, where it would leave the ensemble waiting.
+- [x] Per-node `timeout` on the HTTP node (it was fixed at 30 s) and on the webhook sink.
+- [x] Circuit breaker (`circuit_breaker: {failure_threshold, reset_timeout}`) on the HTTP and OpenInference nodes, shared by all the flows of a node. Only failures of the service count (unreachable, timeout, status ≥ 500); a call abandoned by its caller counts neither way.
+- [x] A panic while processing an event fails that event with a 500 and leaves the worker running (HTTP and OpenInference nodes).
+- [x] Checked conversions on the application's path: tensor elements of the wrong type, nested arrays and unknown data types are errors instead of being skipped silently.
+- [x] Webhook sink retries (`max_retries`, `retry_on`, `retry_backoff_ms`); WebSocket sink reconnection (`max_retries`, `retry_backoff_ms`). The retry logic is shared with the HTTP node (`pkg/resilience`).
+- [x] Prometheus metrics at `/metrics` on the health port: events in and failed, per-node events, duration and in-flight count, queue depth and drops, circuit breaker state and rejections, plus Go runtime metrics.
+- [x] OpenTelemetry is set up once by the application and flushed when it stops. The span of an asynchronous HTTP event continues the caller's trace and ends when the event leaves the flow. Bodies are recorded in spans only with `TRACE_BODIES=true`.
+- [x] OpenInference failures carry a status that says whose they are (502 unreachable, 504 timeout, 429 overloaded, 4xx refused) instead of always 500, and calls are cancelled when the event's caller goes away.
+- [x] Designer: queue, timeout and circuit breaker fields.
+
+Open:
+
+- [ ] The generic operators inherited with the stream library (`Map`, `Filter`, `FlatMap`, windows) still use unchecked type assertions. They are safe as the application uses them; they need checking before they are exposed as node types (Phase 5).
+- [ ] Stream sources (MJPEG, RTSP, WebSocket) create no spans; only the HTTP source and the service nodes do.
+- [ ] The WebSocket service node has no metrics, timeout or circuit breaker: it has no request/response pair to measure.
+- [ ] Sinks have no metrics of their own (deliveries, failures, retries).
+- [ ] The queue depth metric is shared by all flows of a node, so it is not meaningful in HTTP request/reply mode (one flow per request).
 
 ## Phase 5 — Security and expressiveness
 

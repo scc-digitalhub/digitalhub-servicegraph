@@ -23,10 +23,26 @@ type Configuration struct {
 	// with the webhook call (see util.HeaderForwarding). Omitted: all. An
 	// empty list: none. A list: exactly those names ("*" for all).
 	ForwardHeaders *[]string `json:"forward_headers,omitempty"`
+	// Timeout is the time allowed, in seconds, for one delivery attempt
+	// (default 30).
+	Timeout int `json:"timeout,omitempty"`
+	// MaxRetries is the number of times a failed delivery is repeated
+	// (default 0). A delivery fails when the target cannot be reached, times
+	// out, or answers with one of the RetryOn statuses.
+	MaxRetries int `json:"max_retries,omitempty"`
+	// RetryOn lists the response statuses that are retried (default 500,
+	// 502, 503, 504).
+	RetryOn []int `json:"retry_on,omitempty"`
+	// RetryBackoffMs is the wait before the first retry, in milliseconds; it
+	// doubles on each retry, up to 10 s (default 100).
+	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
 	forwarding     util.HeaderForwarding
 }
 
-const defaultParallelism = 1
+const (
+	defaultParallelism = 1
+	defaultTimeout     = 30 // seconds
+)
 
 // parseConfiguration is the single entry point turning a sink spec into a
 // Configuration: decode (strict), validate, apply defaults. Both Validate and
@@ -42,10 +58,17 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.Parallelism < 0 {
 		return nil, fmt.Errorf("parallelism must be non-negative for webhook sink")
 	}
-	forwardHeaders := conf.ForwardHeaders
-	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.Parallelism)
-	conf.ForwardHeaders = forwardHeaders
-	conf.forwarding = util.NewHeaderForwarding(forwardHeaders)
+	if conf.Timeout < 0 || conf.MaxRetries < 0 || conf.RetryBackoffMs < 0 {
+		return nil, fmt.Errorf("timeout, max_retries and retry_backoff_ms must be non-negative for webhook sink")
+	}
+	parsed := conf
+	conf = NewConfiguration(parsed.URL, parsed.Params, parsed.Headers, parsed.Parallelism)
+	conf.ForwardHeaders = parsed.ForwardHeaders
+	conf.forwarding = util.NewHeaderForwarding(parsed.ForwardHeaders)
+	conf.Timeout = parsed.Timeout
+	conf.MaxRetries = parsed.MaxRetries
+	conf.RetryOn = parsed.RetryOn
+	conf.RetryBackoffMs = parsed.RetryBackoffMs
 	if _, err := conf.targetURL(); err != nil {
 		return nil, fmt.Errorf("invalid url for webhook sink: %w", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
@@ -109,14 +110,39 @@ func FinalizeOTelSpans(ctx context.Context) {
 	}
 }
 
+// EndSpan ends the span carried by ctx. It is safe to call when ctx carries
+// no span (or tracing is off) and when the span has already ended.
+func EndSpan(ctx context.Context) {
+	if ctx != nil {
+		oteltrace.SpanFromContext(ctx).End()
+	}
+}
+
 func AddResponseToSpan(ctx context.Context, body []byte, contentType string) {
 	addAttrToSpan(ctx, body, contentType, ResponceBodyValueAttributeKey)
 }
 func AddRequestToSpan(ctx context.Context, body []byte, contentType string) {
 	addAttrToSpan(ctx, body, contentType, RequestBodyValueAttributeKey)
 }
+
+// TraceBodiesKey is the environment variable that enables recording request
+// and response bodies as span attributes.
+const TraceBodiesKey = "TRACE_BODIES"
+
+// maxTracedBody caps the body recorded in a span attribute.
+const maxTracedBody = 8 * 1024
+
+// TraceBodiesEnabled reports whether request and response bodies are recorded
+// in spans. They are not by default: bodies can be large and often contain
+// personal or confidential data that should not end up in a tracing backend.
+// Set TRACE_BODIES=true to record them (text bodies only, truncated).
+func TraceBodiesEnabled() bool {
+	enabled, _ := strconv.ParseBool(os.Getenv(TraceBodiesKey))
+	return enabled
+}
+
 func addAttrToSpan(ctx context.Context, body []byte, contentType string, attributeKey string) {
-	if !IsOTelTracingEnabled() {
+	if !IsOTelTracingEnabled() || !TraceBodiesEnabled() {
 		return
 	}
 	if len(body) == 0 {
@@ -124,6 +150,9 @@ func addAttrToSpan(ctx context.Context, body []byte, contentType string, attribu
 	}
 	span := oteltrace.SpanFromContext(ctx)
 	if span != nil && isTextContentType(contentType) {
+		if len(body) > maxTracedBody {
+			body = body[:maxTracedBody]
+		}
 		span.SetAttributes(attribute.String(attributeKey, string(body)))
 	}
 }

@@ -215,6 +215,13 @@ func TestSlidingWindow(t *testing.T) {
 			outputLength: 0,
 		},
 		{
+			// The stream closes before the first window is due, so nothing
+			// is emitted. The first window is due between (size - 2*slide)
+			// and (size - slide) after the first element, depending on where
+			// the element's time falls within a slide: 100 to 300 ms with the
+			// values below, which leaves at least 90 ms after the close. With
+			// the original 50 ms / 20 ms it was 10 to 30 ms, against a close
+			// at 10 ms.
 			name: "earlyStreamClosure",
 			input: []element{
 				{"a", time.Now().Add(2 * time.Millisecond).UnixMilli()},
@@ -223,11 +230,14 @@ func TestSlidingWindow(t *testing.T) {
 			outputLength: 0,
 		},
 		{
+			// A zero event time makes the first window due exactly
+			// (size - slide) = 300 ms after the element; the stream closes
+			// well after that, so the element is emitted once.
 			name: "zeroTime",
 			input: []element{
 				{"a", time.Time{}.UnixMilli()},
 			},
-			closeAfter:   100 * time.Millisecond,
+			closeAfter:   1000 * time.Millisecond,
 			outputLength: 1,
 		},
 	}
@@ -238,8 +248,8 @@ func TestSlidingWindow(t *testing.T) {
 
 			source := ext.NewChanSource(in)
 			slidingWindow := flow.NewSlidingWindowWithOpts[element](
-				50*time.Millisecond,
-				20*time.Millisecond,
+				500*time.Millisecond, // window size
+				200*time.Millisecond, // sliding interval
 				flow.SlidingWindowOpts[element]{
 					EventTimeExtractor: func(e element) time.Time {
 						return time.UnixMilli(e.ts)

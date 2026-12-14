@@ -188,7 +188,12 @@ Sends processed data via HTTP POST to a specified URL.
 - `parallelism` (int): Number of concurrent requests (default: 1)
 - `forward_headers` ([]string): Which headers of the original request are sent with the call; same rules as for the [HTTP service](#header-forwarding) (omitted: all; empty list: none)
 
-Failed deliveries (connection errors or a response status ≥ 400) are logged; they are not retried.
+- `timeout` (int): Time allowed for one delivery attempt, in seconds (default: 30)
+- `max_retries` (int): Times a failed delivery is repeated (default: 0)
+- `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`); connection failures and timeouts always are
+- `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100)
+
+A delivery that still fails after its retries is logged.
 
 **Usage:**
 ```yaml
@@ -209,6 +214,10 @@ Sends processed data via WebSocket connection.
 - `msg_type` (int): Message type (1 for text, 2 for binary; default: 1)
 - `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers for initial connection
+- `max_retries` (int): Reconnection attempts after the connection is lost: 0 = do not reconnect (default), -1 = keep trying
+- `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
+
+With reconnection enabled, a message whose write fails is sent again on the new connection; without it, every message after the connection is lost is logged and discarded.
 
 **Usage:**
 ```yaml
@@ -380,6 +389,31 @@ If no condition matches and there is no default branch, the event becomes an err
 
 Branches run independently, so the switch does not guarantee that events leave it in the order they arrived.
 
+### Node queue
+
+Any node can have a bounded **queue** in front of it:
+
+```yaml
+- type: "service"
+  name: "detector"
+  queue:
+    size: 2
+    overflow: "drop_oldest"
+  config: { kind: "http", spec: { url: "http://detector:5000/detect" } }
+```
+
+- `size` (int): Maximum number of events waiting for the node (at least 1).
+- `overflow` (string): What happens to an event that arrives when the queue is full:
+  - `block` (default): the upstream waits. Nothing is lost; the queue only absorbs bursts.
+  - `drop_oldest`: the event that has waited longest is discarded. What the node receives is always recent.
+  - `drop_newest`: the arriving event is discarded.
+
+Without a queue, each node hands its event directly to the next one, so the slowest node sets the pace of everything before it, including the source. For a live stream that means falling behind: a camera producing 25 frames per second into a model that handles 3 per second is soon working on frames that are many seconds old. A small `drop_oldest` queue in front of the slow node keeps the source reading in real time and the node working on the latest frame; the frames it cannot handle are dropped and counted.
+
+Dropped events are not errors: they are counted in the `servicegraph_queue_dropped_total` metric and summarised in the log at most every 10 seconds per queue. Error events are never dropped by a queue.
+
+A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own.
+
 ### Service Node
 Applies a specific service transformation (e.g., HTTP call, WebSocket message).
 
@@ -406,6 +440,8 @@ Makes HTTP requests.
 - `max_retries` (int): Retries after a connection failure or a retryable status (default: 0)
 - `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`)
 - `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100)
+- `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole response (default: 30)
+- `circuit_breaker`: Optional; stops calling a service that keeps failing. See [Circuit breaker](#circuit-breaker).
 
 A response with status ≥ 400 (after retries) becomes an error event carrying the upstream status and body; a service that cannot be reached yields status 502, a timeout 504. See [Error handling](#error-handling).
 
@@ -438,6 +474,21 @@ spec:
 
 The response headers of one service are never sent as request headers to the next (apart from `Content-Type` as described above). Connection and framing headers (`Host`, `Content-Length`, `Accept-Encoding`, `Expect`, hop-by-hop headers) are never forwarded.
 
+##### Circuit breaker
+
+A node with a `circuit_breaker` stops calling its service after a run of failures, so that events fail immediately instead of each waiting for a timeout, and the service is left alone to recover:
+
+```yaml
+spec:
+  url: "http://model:5000/predict"
+  timeout: 5
+  circuit_breaker:
+    failure_threshold: 5     # consecutive failed calls that open the circuit
+    reset_timeout: 30        # seconds before one trial call is let through (default: 30)
+```
+
+A call fails, for this purpose, when the service cannot be reached, times out, or answers with a status ≥ 500 (after the node's retries); a 4xx answer means the service is working. While the circuit is open, events get an error with status 503 without the service being called. After `reset_timeout` one trial call is made: success closes the circuit, failure keeps it open for another period. The breaker belongs to the node and is shared by all its flows. Its state and the number of rejected events are available as [metrics](#metrics). The OpenInference node supports the same setting.
+
 #### OpenInference Node
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
 
@@ -450,7 +501,11 @@ Integrates with Open Inference Protocol v2 servers (for example Triton Inference
 - `protocol` (string): `grpc` (default) or `rest`
 - `input_tensor_spec` ([]): list of input tensor specs (name, datatype, shape). A fully specified shape is sent as configured when the data holds exactly that many elements; `-1` dimensions are resolved from the data (all but the last become 1, so `[-1, -1]` yields `[1, N]`). If the data does not fit the configured shape a flat `[1, N]` shape is sent and a warning is logged.
 - `output_tensor_spec` ([]): list of output tensor specs
-- `input_templates` / `output_template`: optional templates for input/output transformation
+- `input_templates` / `output_template`: optional templates for input/output transformation. A template for a tensor must produce a flat JSON array (or a single value) whose elements match the tensor's data type; anything else is an error.
+- `max_retries` (int), `retry_backoff_ms` (int): retries on transient failures (default: 0 retries, 100 ms)
+- `circuit_breaker`: optional, see [Circuit breaker](#circuit-breaker)
+
+Failures are reported with a status that tells whose they are: 502 when the server cannot be reached, 504 on a timeout, 429 when it is overloaded, 500 for an internal error, and the corresponding 4xx when the server refused the request (invalid argument, model not found, ...).
 
 **Usage:**
 ```yaml
@@ -786,6 +841,7 @@ What happens next depends on the execution mode:
 - **Asynchronous** (an `output`/`outputs` section is present): error events go to the error sink only and never reach the outputs.
 - **Synchronous** (request/reply, no output): the caller is told immediately.
   - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
+  - A node whose [circuit breaker](#circuit-breaker) is open reports status 503 without calling its service.
   - WebSocket source: the client receives a text message `{"status": <code>, "error": <message or the service's JSON error>}`.
 
 ## Configuration YAML Structure
@@ -993,6 +1049,7 @@ A lightweight HTTP server is started alongside the flow:
 |------|-------------|
 | `GET /health` | Liveness. Returns `{"status":"ok"}` while the process is up. |
 | `GET /ready` | Readiness. Returns 200 `{"status":"ready"}` while the application can take input: it is running and its source is ready (listener bound for the HTTP and WebSocket sources, stream connected for the MJPEG and RTSP sources). Returns 503 with `starting`, `stopping` or `not ready` otherwise. |
+| `GET /metrics` | [Prometheus](https://prometheus.io/) metrics, see [Metrics](#metrics). |
 | `GET /debug/vars` | Standard Go [`expvar`](https://pkg.go.dev/expvar) handler exposing process and Service Graph counters as JSON. |
 
 The readiness check reflects Service Graph itself, not the services its nodes call: an unreachable service shows up as error events, not as "not ready".
@@ -1001,15 +1058,32 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 
 ### Metrics
 
-The following counters are exposed via `/debug/vars`:
+`GET /metrics` on the health port serves the following metrics in the Prometheus text format, together with the standard Go runtime and process metrics. `node` is the node's `name` (or a generated one such as `http-2` for an unnamed node); `kind` is `http` or `openinference`.
 
-| Variable | Meaning |
-|----------|---------|
-| `servicegraph_events_in_total` | Number of events accepted from the source. |
-| `servicegraph_events_err_total` | Number of events routed to the error sink (status ≥ 400). |
-| `servicegraph_multisink_drops_total` | Number of events dropped by the multi-output fan-out because a downstream sink's per-sink buffer was full. A non-zero value indicates a slow or stuck sink. |
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `servicegraph_events_in_total` | counter | Events accepted from the source. |
+| `servicegraph_events_error_total` | counter | Error events (status ≥ 400) produced by the flows. |
+| `servicegraph_node_events_total{node,kind,result}` | counter | Events processed by a service node, by `result` (`ok`, `error`). |
+| `servicegraph_node_duration_seconds{node,kind}` | histogram | Time a service node took to process an event, retries included. |
+| `servicegraph_node_in_flight{node,kind}` | gauge | Events a service node is processing right now. |
+| `servicegraph_queue_depth{node}` | gauge | Events waiting in the [queue](#node-queue) in front of a node. |
+| `servicegraph_queue_dropped_total{node}` | counter | Events dropped by that queue because it was full. |
+| `servicegraph_circuit_breaker_state{node,kind}` | gauge | State of the node's [circuit breaker](#circuit-breaker): 0 closed, 1 open, 2 half-open. |
+| `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
+| `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
 
-Standard Go runtime variables (`memstats`, `cmdline`, …) are also available on the same endpoint.
+In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.
+
+A subset is also available as JSON at `/debug/vars` (`servicegraph_events_in_total`, `servicegraph_events_err_total`, `servicegraph_multisink_drops_total`), along with the standard Go runtime variables.
+
+### Tracing
+
+Tracing uses [OpenTelemetry](https://opentelemetry.io/) and is configured with the standard environment variables; it is enabled when `OTEL_TRACES_EXPORTER` is set to something other than `none` (for `otlp`, `OTEL_EXPORTER_OTLP_ENDPOINT` must be set too). `OTEL_SERVICE_NAME` sets the service name (default `servicegraph`).
+
+- The HTTP source creates a span per request. In asynchronous mode the span continues the caller's trace (`traceparent` header) and ends when the event leaves the flow, delivered or failed.
+- HTTP and OpenInference nodes create a span per call; outgoing HTTP requests carry the trace context.
+- Request and response bodies are **not** recorded in spans. Set `TRACE_BODIES=true` to record text bodies (truncated to 8 KiB); be aware that they may contain personal or confidential data.
 
 ### Multi-output back-pressure
 

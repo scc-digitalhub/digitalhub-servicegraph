@@ -15,6 +15,12 @@ type Configuration struct {
 	MsgType int               `json:"msg_type"`
 	Params  map[string]string `json:"params,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	// MaxRetries is the number of reconnection attempts after the connection
+	// is lost: 0 = do not reconnect (default), -1 = keep trying.
+	MaxRetries int `json:"max_retries,omitempty"`
+	// RetryBackoffMs is the wait before the first reconnection attempt, in
+	// milliseconds; it doubles on each attempt, up to 30 s (default 1000).
+	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
 }
 
 func NewConfiguration(url string, params, headers map[string]string, msgType int) *Configuration {
