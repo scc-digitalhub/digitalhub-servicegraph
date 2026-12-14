@@ -12,11 +12,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"strconv"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -38,14 +36,17 @@ type HTTPSource struct {
 	// Tests that use port 0 read this to discover the OS-assigned port.
 	mu         sync.RWMutex
 	listenAddr string
-	server     *http.Server
+	ready      atomic.Bool
 }
 
-func (s *HTTPSource) init(factory sources.FlowFactory, handleHttp func(w http.ResponseWriter, r *http.Request)) error {
+// serve runs the HTTP server until ctx is cancelled or the server fails.
+//
+// On cancellation the server stops accepting connections and waits, for at
+// most the drain timeout, for the requests in progress. drained reports
+// whether every request handler had returned when serve returned.
+func (s *HTTPSource) serve(ctx context.Context, factory sources.FlowFactory, handleHttp func(w http.ResponseWriter, r *http.Request)) (drained bool, err error) {
 	s.factory = factory
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	// Create server with timeouts
 	serverPort := net.JoinHostPort(s.Conf.Host, strconv.Itoa(s.Conf.Port))
 
@@ -55,7 +56,7 @@ func (s *HTTPSource) init(factory sources.FlowFactory, handleHttp func(w http.Re
 		// Set up OpenTelemetry.
 		otelShutdown, err := util.SetupOTelSDK(ctx)
 		if err != nil {
-			return err
+			return true, err
 		}
 		defer func() {
 			err = errors.Join(err, otelShutdown(context.Background()))
@@ -78,13 +79,14 @@ func (s *HTTPSource) init(factory sources.FlowFactory, handleHttp func(w http.Re
 	// (avoids log.Fatalf from a goroutine and lets tests use port 0).
 	ln, err := net.Listen("tcp", serverPort)
 	if err != nil {
-		return fmt.Errorf("http source: failed to listen on %s: %w", serverPort, err)
+		return true, fmt.Errorf("http source: failed to listen on %s: %w", serverPort, err)
 	}
 	s.mu.Lock()
 	s.listenAddr = ln.Addr().String()
-	s.server = server
 	s.mu.Unlock()
-	s.logger.Info("Server is starting", slog.String("addr", s.listenAddr))
+	s.ready.Store(true)
+	defer s.ready.Store(false)
+	s.logger.Info("Server is starting", slog.String("addr", s.ListenAddr()))
 
 	// Channel to listen for errors coming from the server
 	serverErrors := make(chan error, 1)
@@ -94,31 +96,35 @@ func (s *HTTPSource) init(factory sources.FlowFactory, handleHttp func(w http.Re
 		serverErrors <- server.Serve(ln)
 	}()
 
-	// Channel to listen for interrupt signals
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
-
-	// Block until we receive a signal or server error
+	// Block until the context is cancelled or the server fails
 	select {
 	case err := <-serverErrors:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("http source: server error: %w", err)
+			return true, fmt.Errorf("http source: server error: %w", err)
 		}
+		return true, nil
 
-	case sig := <-shutdown:
-		s.logger.Info("Received signal, starting shutdown", slog.Any("signal", sig))
+	case <-ctx.Done():
+		s.ready.Store(false)
+		s.logger.Info("Stopping: no new requests are accepted, waiting for the requests in progress")
 
-		// Create context with timeout for shutdown
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), sources.DrainTimeout(ctx))
 		defer cancel()
 
 		// Gracefully shutdown the server
 		if err := server.Shutdown(shutCtx); err != nil {
-			s.logger.Warn("Error during server shutdown", slog.Any("error", err))
+			s.logger.Warn("Requests still in progress were interrupted", slog.Any("error", err))
 			server.Close()
+			return false, nil
 		}
+		return true, nil
 	}
-	return nil
+}
+
+// Ready implements sources.ReadinessReporter: the source is ready while its
+// listener is bound and it has not been asked to stop.
+func (s *HTTPSource) Ready() bool {
+	return s.ready.Load()
 }
 
 // ListenAddr returns the address the underlying listener is bound to.
@@ -144,19 +150,6 @@ func (s *HTTPSource) Port() int {
 	return n
 }
 
-// Stop gracefully shuts down the underlying HTTP server. Safe to call before
-// the server has started (it is a no-op in that case). Implements the
-// sources.Stoppable interface.
-func (s *HTTPSource) Stop(ctx context.Context) error {
-	s.mu.RLock()
-	srv := s.server
-	s.mu.RUnlock()
-	if srv == nil {
-		return nil
-	}
-	return srv.Shutdown(ctx)
-}
-
 func NewHTTPSource(conf *Configuration) *HTTPSource {
 	source := &HTTPSource{}
 	source.Conf = conf
@@ -168,8 +161,12 @@ func NewHTTPSource(conf *Configuration) *HTTPSource {
 	return source
 }
 
-func (s *HTTPSource) Start(factory sources.FlowFactory) error {
-	return s.init(factory, s.handleHttp)
+// Start serves requests in request/reply mode: every request gets a flow of
+// its own (flows are cheap; the nodes' connections are shared), so requests
+// are processed concurrently. Stopping waits for the requests in progress.
+func (s *HTTPSource) Start(ctx context.Context, factory sources.FlowFactory) error {
+	_, err := s.serve(ctx, factory, s.handleHttp)
+	return err
 }
 
 func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
@@ -189,18 +186,25 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	inputChan := make(chan any)
 	outputChan := make(chan any, 1)
 
-	// Ensure the per-request flow terminates
-	defer close(inputChan)
-
-	// Start the processor
-	go chainProcessor(inputChan, outputChan, s.factory)
-
 	// Read request event
 	event, err := NewHTTPEvent(r, s.Conf.MaxInputSize)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
+
+	// Build the flow for this request. A ReplySink also receives error
+	// events, so a failure is reported to the caller.
+	if _, err := s.factory.GenerateFlow(
+		extension.NewChanSource(inputChan),
+		extension.NewReplySink(outputChan),
+	); err != nil {
+		s.logger.Error("Could not build the processing flow", slog.Any("error", err))
+		writeError(w, http.StatusBadGateway, "The pipeline could not be started: "+err.Error())
+		return
+	}
+	// Ensure the per-request flow terminates
+	defer close(inputChan)
 	// Give the event its ID now (rather than when it enters the flow) so every
 	// reply, including a timeout, can tell the caller which event it was.
 	streams.Admit(event)
@@ -292,18 +296,30 @@ func (s *HTTPSource) writeMessage(ctx context.Context, w http.ResponseWriter, ms
 	_, _ = w.Write(body)
 }
 
-func (s *HTTPSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) error {
-	// Publish the input channel before the flow goroutine and the HTTP server
-	// start, so neither can observe it unset.
+// StartAsync serves requests in asynchronous mode: every request is
+// acknowledged as soon as its event has entered the single flow that feeds
+// sink. Stopping waits for the requests in progress, then closes the flow's
+// input and waits for the acknowledged events to reach the sink.
+func (s *HTTPSource) StartAsync(ctx context.Context, factory sources.FlowFactory, sink streams.Sink) error {
+	// The flow is built before the server starts: a failure is returned
+	// instead of surfacing at the first request.
 	input := make(chan any)
 	s.input = input
-	go func() {
-		factory.GenerateFlow(
-			extension.NewChanSource(input),
-			sink,
-		)
-	}()
-	return s.init(factory, s.handleHttpAsync)
+	flowDone, err := factory.GenerateFlow(extension.NewChanSource(input), sink)
+	if err != nil {
+		return fmt.Errorf("http source: %w", err)
+	}
+
+	drained, err := s.serve(ctx, factory, s.handleHttpAsync)
+	if !drained {
+		// A handler may still be handing its event to the flow: the input
+		// cannot be closed safely, so the flow is abandoned.
+		s.logger.Warn("Not draining the flow: requests were still in progress")
+		return err
+	}
+	close(input)
+	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	return err
 }
 
 func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
@@ -346,16 +362,6 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ack"))
-}
-
-func chainProcessor(input chan any, output chan any, factory sources.FlowFactory) {
-
-	// A ReplySink also receives error events, so the waiting caller is told
-	// about a failure.
-	factory.GenerateFlow(
-		extension.NewChanSource(input),
-		extension.NewReplySink(output),
-	)
 }
 
 func init() {

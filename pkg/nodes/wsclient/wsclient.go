@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ws "github.com/gorilla/websocket"
@@ -36,6 +37,7 @@ type WebSocketClient struct {
 	out        chan any
 	connection *ws.Conn
 	mu         sync.RWMutex // protects connection during reconnect
+	closing    atomic.Bool  // set when the input has ended and the session is being closed
 	logger     *slog.Logger
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -159,39 +161,68 @@ func (wsc *WebSocketClient) transmit(inlet streams.Inlet) {
 	close(inlet.In())
 }
 
+// closeGrace is how long the remote endpoint has, after the node's input
+// closed, to deliver what it still owes and acknowledge the close.
+const closeGrace = 5 * time.Second
+
 // stream reads from the input channel and forwards each element over the
 // WebSocket connection. Error events are passed through without sending.
+//
+// When the input closes the session is over: the node tells the remote
+// endpoint (normal closure) and closes the connection once the endpoint has
+// answered or closeGrace has passed. That ends sink, which closes the output,
+// so the flow the node belongs to can complete.
 func (wsc *WebSocketClient) stream() {
-	var wg sync.WaitGroup
-	wg.Add(1)
+	for element := range wsc.in {
+		wsc.forward(element)
+	}
 
-	go func() {
-		defer wg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				wsc.logger.Error("Worker panic recovered", slog.Any("panic", r))
-			}
-		}()
-		for element := range wsc.in {
-			// Pass error events downstream without forwarding over the wire.
-			if ev, ok := element.(streams.Event); ok && ev.GetStatus() >= 400 {
-				wsc.logger.Debug("Passing through error event",
-					slog.Int("status", ev.GetStatus()))
-				wsc.out <- element
-				continue
-			}
-			body, err := util.ConvertBody(element, wsc.conf.inTemplateObj)
-			if err != nil {
-				wsc.logger.Error("error processing input template", slog.Any("error", err))
-				continue
-			}
-			if err := wsc.forwardMessage(streams.NewEventFrom(wsc.ctx, body)); err != nil {
-				wsc.logger.Error("Failed to forward message, message dropped", slog.Any("error", err))
-			}
+	wsc.closing.Store(true)
+	wsc.mu.RLock()
+	conn := wsc.connection
+	wsc.mu.RUnlock()
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(ws.CloseMessage,
+		ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	// A well-behaved endpoint answers the close and sink returns at once; this
+	// bounds the wait for one that does not.
+	timer := time.AfterFunc(closeGrace, func() { _ = conn.Close() })
+	<-wsc.ctx.Done() // sink has finished
+	timer.Stop()
+}
+
+// forward handles one input element. A panic (for instance a pass-through
+// racing with the output closing because the remote endpoint went away) costs
+// that element, not the worker.
+func (wsc *WebSocketClient) forward(element any) {
+	defer func() {
+		if r := recover(); r != nil {
+			wsc.logger.Error("Element dropped after a panic", slog.Any("panic", r))
 		}
 	}()
-
-	wg.Wait()
+	if wsc.ctx.Err() != nil {
+		// The remote endpoint is gone and the output is closed: nothing can
+		// be done with the element, but the input must keep being consumed.
+		wsc.logger.Warn("WebSocket session is closed; dropping element")
+		return
+	}
+	// Pass error events downstream without forwarding over the wire.
+	if ev, ok := element.(streams.Event); ok && ev.GetStatus() >= 400 {
+		wsc.logger.Debug("Passing through error event",
+			slog.Int("status", ev.GetStatus()))
+		wsc.out <- element
+		return
+	}
+	body, err := util.ConvertBody(element, wsc.conf.inTemplateObj)
+	if err != nil {
+		wsc.logger.Error("error processing input template", slog.Any("error", err))
+		return
+	}
+	if err := wsc.forwardMessage(streams.NewEventFrom(wsc.ctx, body)); err != nil {
+		wsc.logger.Error("Failed to forward message, message dropped", slog.Any("error", err))
+	}
 }
 
 // sink reads messages arriving from the remote WebSocket endpoint and pushes
@@ -220,6 +251,11 @@ func (wsc *WebSocketClient) sink() {
 			// Normal / expected close — exit cleanly.
 			if ws.IsCloseError(err, ws.CloseNormalClosure, ws.CloseGoingAway) {
 				wsc.logger.Info("WebSocket connection closed normally")
+				return
+			}
+			// The node itself is closing the session (its input ended).
+			if wsc.closing.Load() {
+				wsc.logger.Debug("WebSocket session closed after the input ended")
 				return
 			}
 			wsc.logger.Warn("WebSocket read error", slog.Any("error", err))

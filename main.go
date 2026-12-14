@@ -137,6 +137,13 @@ func simpleYaml(path string, params map[string]string) {
 	// configured source can shut down gracefully (see sources.Stoppable).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal starts a graceful stop (in-flight events are drained,
+	// see SHUTDOWN_TIMEOUT). Signal handling is then restored to the default,
+	// so a second signal terminates the process at once.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	if err := a.RunWithContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "app exited with error: %v\n", err)
 		os.Exit(1)

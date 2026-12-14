@@ -8,10 +8,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -20,40 +20,52 @@ import (
 	ext "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/extension"
 )
 
-type fakeFactory struct{}
-
-func (f *fakeFactory) GenerateFlow(source streams.Source, sink streams.Sink) {
+// passThrough is a minimal flow for the test factories: it copies the source
+// to the sink (optionally slowly), closes the sink when the source ends and
+// signals completion, as a real flow does.
+func passThrough(source streams.Source, sink streams.Sink, delay time.Duration) (<-chan struct{}, error) {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for v := range source.Out() {
-			sink.In() <- v
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			if sink != nil {
+				sink.In() <- v
+			}
 		}
-		if ch, ok := any(sink).(interface{ In() chan any }); ok {
-			close(ch.In())
+		if sink != nil {
+			close(sink.In())
+			sink.AwaitCompletion()
 		}
 	}()
+	return done, nil
+}
+
+type fakeFactory struct{}
+
+func (f *fakeFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	return passThrough(source, sink, 0)
 }
 
 type echoFactory struct{}
 
-func (e *echoFactory) GenerateFlow(source streams.Source, sink streams.Sink) {
-	for v := range source.Out() {
-		sink.In() <- v
-	}
-	if ch, ok := sink.(*ext.ChanSink); ok {
-		close(ch.Out)
-	}
+func (e *echoFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	return passThrough(source, sink, 0)
 }
 
 type slowFactory struct{}
 
-func (s *slowFactory) GenerateFlow(source streams.Source, sink streams.Sink) {
-	for v := range source.Out() {
-		time.Sleep(200 * time.Millisecond)
-		sink.In() <- v
-	}
-	if ch, ok := any(sink).(interface{ In() chan any }); ok {
-		close(ch.In())
-	}
+func (s *slowFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	return passThrough(source, sink, 200*time.Millisecond)
+}
+
+// failingFactory cannot build a flow.
+type failingFactory struct{}
+
+func (failingFactory) GenerateFlow(streams.Source, streams.Sink) (<-chan struct{}, error) {
+	return nil, errors.New("node \"asr\" could not connect")
 }
 
 func TestNewConfigurationDefaults(t *testing.T) {
@@ -258,9 +270,9 @@ func TestHandleHttpAsync_Ack(t *testing.T) {
 	// Avoid StartAsync (it starts a real HTTP server). Instead set up input and run flow.
 	src.factory = &echoFactory{}
 	src.input = make(chan any)
-	go func() {
-		src.factory.GenerateFlow(ext.NewChanSource(src.input), sink)
-	}()
+	if _, err := src.factory.GenerateFlow(ext.NewChanSource(src.input), sink); err != nil {
+		t.Fatal(err)
+	}
 
 	body := `{"v":"a"}`
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(body)))
@@ -281,60 +293,110 @@ func TestHandleHttpAsync_Ack(t *testing.T) {
 	}
 }
 
-// TestInitAndStartShutdown calls the HTTPSource.init (via Start) and sends a
-// SIGTERM to trigger the shutdown branch so init returns quickly.
-func TestInitAndStartShutdown(t *testing.T) {
-	conf := NewConfiguration(0, 0, 0, 1, 1024)
-	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
-	src := NewHTTPSource(conf)
-
-	done := make(chan struct{})
-	go func() {
-		// call init directly using a no-op handler
-		http.DefaultServeMux = http.NewServeMux()
-		src.init(&fakeFactory{}, func(w http.ResponseWriter, r *http.Request) {})
-		close(done)
-	}()
-
-	// give server a moment to start
-	time.Sleep(50 * time.Millisecond)
-
-	// send SIGTERM to trigger shutdown
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("failed to send SIGTERM: %v", err)
+// startSource runs start in the background and waits for the listener.
+func startSource(t *testing.T, src *HTTPSource, start func(ctx context.Context) error) (cancel context.CancelFunc, done chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done = make(chan error, 1)
+	go func() { done <- start(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for src.Port() == 0 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("source did not start listening")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	return cancel, done
+}
 
+func waitStopped(t *testing.T, done chan error) {
+	t.Helper()
 	select {
-	case <-done:
-		// success
-	case <-time.After(2 * time.Second):
-		t.Fatalf("init did not return after SIGTERM")
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("source returned an error: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("source did not return after its context was cancelled")
 	}
 }
 
-// TestStartAsync_Shutdown ensures StartAsync can be invoked and init will
-// return when a shutdown signal is sent.
-func TestStartAsync_Shutdown(t *testing.T) {
+// The source stops when its context is cancelled; it installs no signal
+// handlers of its own.
+func TestStart_StopsWhenContextIsCancelled(t *testing.T) {
 	conf := NewConfiguration(0, 0, 0, 1, 1024)
 	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
 	src := NewHTTPSource(conf)
 
-	done := make(chan struct{})
-	go func() {
-		// StartAsync will call init which blocks until shutdown
-		http.DefaultServeMux = http.NewServeMux()
-		src.StartAsync(&fakeFactory{}, nil)
-		close(done)
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("failed to send SIGTERM: %v", err)
+	cancel, done := startSource(t, src, func(ctx context.Context) error { return src.Start(ctx, &fakeFactory{}) })
+	if !src.Ready() {
+		t.Error("a listening source must report ready")
 	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("StartAsync did not return after SIGTERM")
+	cancel()
+	waitStopped(t, done)
+	if src.Ready() {
+		t.Error("a stopped source must not report ready")
+	}
+}
+
+// Stopping an asynchronous source drains it: every acknowledged event reaches
+// the sink, and the sink is closed, before StartAsync returns.
+func TestStartAsync_DrainsAcknowledgedEventsOnStop(t *testing.T) {
+	conf := NewConfiguration(0, 0, 0, 5, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
+	src := NewHTTPSource(conf)
+
+	out := make(chan any, 16)
+	cancel, done := startSource(t, src, func(ctx context.Context) error {
+		return src.StartAsync(ctx, &slowFactory{}, ext.NewChanSink(out))
+	})
+
+	// No keep-alive: a connection the client opened but has not used yet
+	// would make the server wait (net/http treats such a connection as busy
+	// for up to 5 s when shutting down), which is not what this test measures.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	const n = 3
+	for i := 0; i < n; i++ {
+		resp, err := client.Post("http://"+src.ListenAddr()+"/", "text/plain", strings.NewReader("event"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected an acknowledgement, got %d", resp.StatusCode)
+		}
+	}
+	cancel() // events are still inside the slow flow
+	waitStopped(t, done)
+
+	delivered := 0
+	for range out { // closed by the flow: the loop ends
+		delivered++
+	}
+	if delivered != n {
+		t.Fatalf("%d of %d acknowledged events reached the sink", delivered, n)
+	}
+}
+
+// A flow that cannot be built is an error returned by StartAsync, and a 502
+// for the request in request/reply mode; in neither case a panic.
+func TestFlowBuildFailureIsReported(t *testing.T) {
+	conf := NewConfiguration(0, 0, 0, 1, 1024)
+	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
+
+	err := NewHTTPSource(conf).StartAsync(context.Background(), failingFactory{}, ext.NewChanSink(make(chan any, 1)))
+	if err == nil || !strings.Contains(err.Error(), "could not connect") {
+		t.Fatalf("expected the build error from StartAsync, got %v", err)
+	}
+
+	src := NewHTTPSource(conf)
+	src.factory = failingFactory{}
+	w := httptest.NewRecorder()
+	src.handleHttp(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x")))
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "could not connect") {
+		t.Fatalf("expected a 502 naming the cause, got %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -371,29 +433,6 @@ func TestValidate_NegativeTimeouts(t *testing.T) {
 	spec4 := model.InputSpec{Kind: "http", Spec: map[string]interface{}{"max_input_size": -1}}
 	if err := proc.Validate(spec4); err == nil {
 		t.Fatalf("expected validate to fail for negative max_input_size")
-	}
-}
-
-func TestStartShutdown(t *testing.T) {
-	conf := NewConfiguration(0, 0, 0, 1, 1024)
-	conf.Host = "127.0.0.1" // loopback only, so no other process can take over the port
-	src := NewHTTPSource(conf)
-
-	done := make(chan struct{})
-	go func() {
-		http.DefaultServeMux = http.NewServeMux()
-		src.Start(&fakeFactory{})
-		close(done)
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("failed to send SIGTERM: %v", err)
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Start did not return after SIGTERM")
 	}
 }
 

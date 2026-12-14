@@ -28,6 +28,62 @@ type Converter interface {
 	Convert(spec *model.NodeConfig) (streams.Flow, error)
 }
 
+// Factory creates the flows of one service node of the graph.
+//
+// A factory is built once, when the application starts, and owns what all the
+// flows of that node share: the parsed configuration and long-lived clients
+// such as an HTTP connection pool or a gRPC connection. A flow, by contrast,
+// is cheap: sources that work in request/reply mode create one per request or
+// per connection, and all of them reuse the factory's resources.
+type Factory interface {
+	// NewFlow creates a running flow for the node. It fails only when the
+	// flow needs a resource of its own that cannot be obtained, such as a
+	// WebSocket session.
+	NewFlow() (streams.Flow, error)
+	// Close releases the shared resources. It is called once, after every
+	// flow of the node has finished.
+	Close() error
+}
+
+// FactoryProvider is implemented by node plugins that share resources between
+// the flows of a node. Plugins that only implement Converter still work: each
+// of their flows is then built independently (see FactoryFor).
+type FactoryProvider interface {
+	NewFactory(spec *model.NodeConfig) (Factory, error)
+}
+
+// FactoryFor returns the Factory for a node of the given kind.
+func (r *Registry) FactoryFor(kind string, spec *model.NodeConfig) (Factory, error) {
+	v, err := r.Registry.Get(kind)
+	if err != nil {
+		return nil, err
+	}
+	if provider, ok := v.(FactoryProvider); ok {
+		return provider.NewFactory(spec)
+	}
+	converter, ok := v.(Converter)
+	if !ok {
+		return nil, fmt.Errorf("node %q does not implement Converter", kind)
+	}
+	// Fail at start-up, not at the first request, if the node cannot be
+	// configured at all.
+	if validator, ok := v.(Validator); ok {
+		if err := validator.Validate(spec); err != nil {
+			return nil, err
+		}
+	}
+	return &converterFactory{converter: converter, spec: spec}, nil
+}
+
+// converterFactory adapts a plain Converter: every flow is built from scratch.
+type converterFactory struct {
+	converter Converter
+	spec      *model.NodeConfig
+}
+
+func (f *converterFactory) NewFlow() (streams.Flow, error) { return f.converter.Convert(f.spec) }
+func (f *converterFactory) Close() error                   { return nil }
+
 type Validator interface {
 	// Validate checks the node configuration for correctness without building
 	// the full Flow.

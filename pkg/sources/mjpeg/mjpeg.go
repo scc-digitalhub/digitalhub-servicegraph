@@ -12,11 +12,8 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
-	"os"
-	"os/signal"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -28,10 +25,11 @@ import (
 
 // MJPEGSource represents an MJPEG stream source
 type MJPEGSource struct {
-	Conf    *Configuration
-	factory sources.FlowFactory
-	logger  *slog.Logger
-	input   chan any
+	Conf      *Configuration
+	factory   sources.FlowFactory
+	logger    *slog.Logger
+	input     chan any
+	connected atomic.Bool
 }
 
 // NewMJPEGSource creates a new MJPEG source with the given configuration
@@ -49,82 +47,96 @@ func NewMJPEGSource(conf *Configuration) *MJPEGSource {
 // Start is not supported: an MJPEG stream has no caller to reply to, so the
 // source needs an output sink (see StartAsync). Graph validation rejects such
 // configurations before this is reached.
-func (s *MJPEGSource) Start(factory sources.FlowFactory) error {
+func (s *MJPEGSource) Start(ctx context.Context, factory sources.FlowFactory) error {
 	return errors.New("mjpeg source has no request/reply mode: configure an 'output' or 'outputs' section")
 }
 
-// StartAsync begins processing the MJPEG stream asynchronously.
+// StartAsync reads the MJPEG stream and feeds its frames to the flow until
+// ctx is cancelled, the stream ends, or reconnecting is given up.
+//
 // On connection failure the source reconnects with exponential backoff.
-// Set MaxRetries in Configuration to control the number of reconnect attempts
-// (0 = unlimited, positive N = at most N reconnects).
-func (s *MJPEGSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) error {
+// MaxRetries bounds the number of consecutive reconnect attempts (0 =
+// unlimited); when it is exceeded StartAsync returns an error, so the
+// application stops instead of idling without a stream.
+//
+// In every case the flow's input is then closed and the frames already
+// accepted are given the drain timeout to reach the sink.
+func (s *MJPEGSource) StartAsync(ctx context.Context, factory sources.FlowFactory, sink streams.Sink) error {
 	s.factory = factory
-	s.input = make(chan any)
+	input := make(chan any)
+	s.input = input
 
-	// Start the downstream flow in a separate goroutine.
-	go func() {
-		factory.GenerateFlow(
-			extension.NewChanSource(s.input),
-			sink,
+	// The flow is built first: a failure is returned instead of surfacing
+	// when the first frame arrives.
+	flowDone, err := factory.GenerateFlow(extension.NewChanSource(input), sink)
+	if err != nil {
+		return fmt.Errorf("mjpeg source: %w", err)
+	}
+
+	runErr := s.run(ctx, input)
+
+	// run is the only producer and has returned: the input can be closed.
+	close(input)
+	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	return runErr
+}
+
+// run keeps the MJPEG stream alive across transient failures. It returns nil
+// when ctx is cancelled or the stream ends cleanly, and an error when the
+// reconnect attempts are exhausted.
+func (s *MJPEGSource) run(ctx context.Context, output chan any) error {
+	initialBackoff := time.Duration(s.Conf.RetryBackoffMs) * time.Millisecond
+	if initialBackoff <= 0 {
+		initialBackoff = time.Second
+	}
+	backoff := initialBackoff
+	maxRetries := s.Conf.MaxRetries // 0 = unlimited
+	attempt := 0
+
+	for {
+		start := time.Now()
+		err := s.streamFrames(ctx, output)
+		if ctx.Err() != nil {
+			s.logger.Info("Stopping: stream closed")
+			return nil
+		}
+		if err == nil {
+			// Clean EOF — stream ended normally.
+			s.logger.Info("MJPEG stream ended cleanly")
+			return nil
+		}
+		// A session that lasted clearly connected successfully: a later
+		// failure starts a new series of attempts.
+		if time.Since(start) > initialBackoff {
+			attempt = 0
+			backoff = initialBackoff
+		}
+		// maxRetries > 0: limited; == 0: unlimited
+		if maxRetries > 0 && attempt >= maxRetries {
+			s.logger.Error("Max reconnect attempts exceeded, giving up",
+				slog.Int("attempts", attempt),
+				slog.Any("error", err))
+			return fmt.Errorf("mjpeg source: giving up after %d reconnect attempts: %w", attempt, err)
+		}
+		attempt++
+		s.logger.Warn("MJPEG stream error, reconnecting",
+			slog.Any("error", err),
+			slog.Int("attempt", attempt),
+			slog.Duration("backoff", backoff),
 		)
-	}()
-
-	// ctx is cancelled on SIGTERM/SIGINT to stop the reconnect loop cleanly.
-	ctx, cancel := context.WithCancel(context.Background())
-
-	// Reconnect loop: keeps the MJPEG stream alive across transient failures.
-	go func() {
-		defer close(s.input)
-		defer cancel()
-
-		initialBackoff := time.Duration(s.Conf.RetryBackoffMs) * time.Millisecond
-		if initialBackoff <= 0 {
-			initialBackoff = time.Second
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil
 		}
-		backoff := initialBackoff
-		maxRetries := s.Conf.MaxRetries // 0 = unlimited
-		attempt := 0
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
 
-		for {
-			if err := s.streamFrames(ctx, s.input); err != nil {
-				if errors.Is(err, context.Canceled) {
-					s.logger.Info("Stream cancelled, shutting down")
-					return
-				}
-				// maxRetries > 0: limited; == 0: unlimited
-				if maxRetries > 0 && attempt >= maxRetries {
-					s.logger.Error("Max reconnect attempts exceeded, giving up",
-						slog.Int("attempts", attempt),
-						slog.Any("error", err))
-					return
-				}
-				attempt++
-				s.logger.Warn("MJPEG stream error, reconnecting",
-					slog.Any("error", err),
-					slog.Int("attempt", attempt),
-					slog.Duration("backoff", backoff),
-				)
-				select {
-				case <-time.After(backoff):
-				case <-ctx.Done():
-					return
-				}
-				backoff = min(backoff*2, 30*time.Second)
-			} else {
-				// Clean EOF — stream ended normally.
-				s.logger.Info("MJPEG stream ended cleanly")
-				return
-			}
-		}
-	}()
-
-	// Block until the process receives an interrupt or termination signal.
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
-	<-shutdown
-	cancel()
-
-	return nil
+// Ready implements sources.ReadinessReporter: the source is ready while it is
+// connected to its stream.
+func (s *MJPEGSource) Ready() bool {
+	return s.connected.Load()
 }
 
 // streamFrames connects to the MJPEG stream and processes frames
@@ -171,6 +183,8 @@ func (s *MJPEGSource) streamFrames(ctx context.Context, output chan any) error {
 		boundary = "--" + boundary
 	}
 
+	s.connected.Store(true)
+	defer s.connected.Store(false)
 	s.logger.Info("Connected to MJPEG stream",
 		slog.String("content-type", contentType),
 		slog.String("boundary", boundary))
@@ -275,7 +289,9 @@ func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader
 
 		// Apply processing factor: process frames where (frameNum-1) % FrameInterval == 0
 		if (frameNum-1)%int64(s.Conf.FrameInterval) == 0 {
-			event := NewMJPEGEvent(ctx, frameData, frameNum, s.Conf.URL)
+			// The event outlives the stream context: a frame that entered the
+			// flow is processed to the end even when the source is stopping.
+			event := NewMJPEGEvent(context.WithoutCancel(ctx), frameData, frameNum, s.Conf.URL)
 			select {
 			case output <- event:
 			case <-ctx.Done():

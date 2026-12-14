@@ -40,6 +40,9 @@ type OpenInferenceClient struct {
 	client pb.GRPCInferenceServiceClient
 	conn   *grpc.ClientConn
 	logger *slog.Logger
+	// ownsConn is set when the flow opened conn itself and must close it when
+	// it ends; flows created by a Factory share the node's connection.
+	ownsConn bool
 	// shapeWarn makes the "data does not fit the configured shape" warning
 	// fire once per client instead of once per event.
 	shapeWarn sync.Once
@@ -48,8 +51,33 @@ type OpenInferenceClient struct {
 // Verify OpenInferenceClient satisfies the Flow interface
 var _ streams.Flow = (*OpenInferenceClient)(nil)
 
-// NewOpenInferenceClient creates a new OpenInferenceClient operator
+// NewOpenInferenceClient creates a new OpenInferenceClient operator with a
+// connection of its own, closed when the flow ends. Inside a graph, flows are
+// created through the node's Factory instead, so that all flows of a node
+// share one gRPC connection.
 func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
+	shared, err := newConnection(&conf)
+	if err != nil {
+		return nil, err
+	}
+	oic := newFlow(conf, shared)
+	oic.ownsConn = true
+	return oic, nil
+}
+
+// connection is what the flows of one node share: the gRPC connection and
+// its client stub (nil for the REST protocol, which uses the process-wide
+// HTTP connection pool).
+type connection struct {
+	conn   *grpc.ClientConn
+	client pb.GRPCInferenceServiceClient
+	logger *slog.Logger
+}
+
+// newConnection applies the configuration defaults and opens the node's
+// connection. gRPC connections are established lazily, so this does not fail
+// when the inference server is not reachable yet.
+func newConnection(conf *Configuration) (*connection, error) {
 	// Ensure defaults (num_instances, timeout, protocol) also for
 	// configurations built without parseConfiguration.
 	conf.applyDefaults()
@@ -67,47 +95,56 @@ func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
 		slog.Int("timeout", conf.Timeout),
 	)
 
-	proto := strings.ToLower(conf.Protocol)
-	if proto == "grpc" {
-		// Create gRPC connection
-		conn, err := createGRPCConnection(conf, logger)
+	switch strings.ToLower(conf.Protocol) {
+	case "grpc":
+		conn, err := createGRPCConnection(*conf, logger)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create gRPC connection: %w", err)
 		}
-
-		// Create gRPC client
-		client := pb.NewGRPCInferenceServiceClient(conn)
-
 		logger.Debug("gRPC connection established")
-
-		oic := &OpenInferenceClient{
-			conf:   conf,
-			in:     make(chan any),
-			out:    make(chan any),
-			client: client,
-			conn:   conn,
-			logger: logger,
-		}
-
-		// Start processing stream elements
-		go oic.stream()
-
-		return oic, nil
-	}
-
-	if proto == "rest" {
+		return &connection{conn: conn, client: pb.NewGRPCInferenceServiceClient(conn), logger: logger}, nil
+	case "rest":
 		logger.Debug("REST client initialized")
-		oic := &OpenInferenceClient{
-			conf:   conf,
-			in:     make(chan any),
-			out:    make(chan any),
-			logger: logger,
-		}
-		go oic.stream()
-		return oic, nil
+		return &connection{logger: logger}, nil
 	}
-
 	return nil, fmt.Errorf("unsupported protocol: %s", conf.Protocol)
+}
+
+func (c *connection) Close() error {
+	if c.conn != nil {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+// newFlow returns a running flow that uses the given connection.
+func newFlow(conf Configuration, shared *connection) *OpenInferenceClient {
+	oic := &OpenInferenceClient{
+		conf:   conf,
+		in:     make(chan any),
+		out:    make(chan any),
+		client: shared.client,
+		conn:   shared.conn,
+		logger: shared.logger,
+	}
+	// Start processing stream elements
+	go oic.stream()
+	return oic
+}
+
+// factory creates the flows of one OpenInference node; they all share the
+// node's connection.
+type factory struct {
+	conf   *Configuration
+	shared *connection
+}
+
+func (f *factory) NewFlow() (streams.Flow, error) {
+	return newFlow(*f.conf, f.shared), nil
+}
+
+func (f *factory) Close() error {
+	return f.shared.Close()
 }
 
 // Via asynchronously streams data to the given Flow and returns it
@@ -191,8 +228,10 @@ func (oic *OpenInferenceClient) stream() {
 	oic.getLogger().Debug("All workers finished, closing output channel")
 	// Close the output channel
 	close(oic.out)
-	// Close gRPC connection
-	_ = oic.Close()
+	// Close the gRPC connection, unless it is shared with other flows.
+	if oic.ownsConn {
+		_ = oic.Close()
+	}
 }
 
 // infer performs inference using the gRPC client
@@ -964,6 +1003,20 @@ func (p *OpenInferenceProcessor) Convert(spec *model.NodeConfig) (streams.Flow, 
 		spec.SetConfigCache(conf)
 	}
 	return NewOpenInferenceClient(*conf)
+}
+
+// NewFactory implements nodes.FactoryProvider: the node's configuration is
+// parsed and its connection opened once, at start-up.
+func (p *OpenInferenceProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) {
+	conf, err := parseConfiguration(spec.Spec)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := newConnection(conf)
+	if err != nil {
+		return nil, err
+	}
+	return &factory{conf: conf, shared: shared}, nil
 }
 
 // Validate validates the node configuration

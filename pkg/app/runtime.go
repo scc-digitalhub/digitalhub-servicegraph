@@ -1,0 +1,528 @@
+// SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package app
+
+import (
+	"context"
+	"errors"
+	"expvar"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/ohler55/ojg/jp"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/errorlog"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/flow"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
+)
+
+// Lifecycle states reported by the readiness endpoint.
+const (
+	stateStarting int32 = iota
+	stateRunning
+	stateStopping
+	stateStopped
+)
+
+// prepare builds, once, everything the flows of the graph share: a Factory
+// for each service node (parsed configuration, HTTP connection pool, gRPC
+// connection) and the parsed spec of each ensemble. A node that cannot be
+// configured makes prepare fail, which is reported at start-up.
+func (a *App) prepare() error {
+	a.prepareOnce.Do(func() {
+		a.factories = map[*model.Node]nodes.Factory{}
+		a.ensembles = map[*model.Node]*flow.EnsembleSpec{}
+		a.prepareErr = a.prepareNode(a.graph.Flow)
+		if a.prepareErr != nil {
+			a.releaseShared()
+		}
+	})
+	return a.prepareErr
+}
+
+func (a *App) prepareNode(node *model.Node) error {
+	switch node.Type {
+	case model.Service:
+		factory, err := nodes.RegistrySingleton.FactoryFor(node.Config.Kind, &node.Config)
+		if err != nil {
+			return fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
+		}
+		a.factories[node] = factory
+		return nil
+	case model.Ensemble:
+		spec, err := flow.ParseEnsembleSpec(node.Config.Spec)
+		if err != nil {
+			return err
+		}
+		a.ensembles[node] = spec
+	}
+	for i := range node.Nodes {
+		if err := a.prepareNode(&node.Nodes[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// releaseShared closes the node factories. It is called when the application
+// stops, after every flow has finished.
+func (a *App) releaseShared() {
+	for node, factory := range a.factories {
+		if err := factory.Close(); err != nil {
+			slog.Warn("Error releasing node resources", slog.String("node", node.Name), slog.Any("error", err))
+		}
+	}
+	a.factories = map[*model.Node]nodes.Factory{}
+}
+
+// instance is one node of a flow being built: the flow of a service node, or
+// the instances of the children of a composite node.
+type instance struct {
+	node     *model.Node
+	flow     streams.Flow
+	children []*instance
+}
+
+// instantiate creates the flows of all the service nodes under node. This is
+// the only step of building a flow that can fail (a node may need a resource
+// of its own, such as a WebSocket session); the flows created so far are
+// recorded in created so the caller can release them.
+func (a *App) instantiate(node *model.Node, created *[]streams.Flow) (*instance, error) {
+	inst := &instance{node: node}
+	if node.Type == model.Service {
+		factory, ok := a.factories[node]
+		if !ok {
+			return nil, fmt.Errorf("node %q (%s) was not prepared", node.Name, node.Config.Kind)
+		}
+		f, err := factory.NewFlow()
+		if err != nil {
+			return nil, fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
+		}
+		inst.flow = f
+		*created = append(*created, f)
+		return inst, nil
+	}
+	if !validNodeTypes[node.Type] {
+		return nil, fmt.Errorf("unsupported node type: %s", node.Type)
+	}
+	for i := range node.Nodes {
+		child, err := a.instantiate(&node.Nodes[i], created)
+		if err != nil {
+			return nil, err
+		}
+		inst.children = append(inst.children, child)
+	}
+	return inst, nil
+}
+
+// release stops flows that were created but will not be wired into a flow.
+func release(flows []streams.Flow) {
+	for _, f := range flows {
+		close(f.In())
+		go func(out <-chan any) {
+			for range out {
+			}
+		}(f.Out())
+	}
+}
+
+// wire connects the instantiated nodes to outlet according to the structure
+// of the graph and returns the end of the resulting flow. It cannot fail.
+func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
+	node := inst.node
+	switch node.Type {
+	case model.Service:
+		return outlet.Via(inst.flow)
+
+	case model.Sequence:
+		var f streams.Flow
+		for _, child := range inst.children {
+			if f == nil {
+				f = a.wire(outlet, child)
+			} else {
+				f = a.wire(f, child)
+			}
+		}
+		return f
+
+	case model.Ensemble:
+		spec := a.ensembles[node]
+		names := make([]string, len(inst.children))
+		for i, child := range inst.children {
+			names[i] = child.node.Name
+		}
+		// The ensemble joins branch results by event ID, so branches may
+		// reorder or delay their outputs without mixing up events.
+		ensemble := flow.NewEnsemble(outlet, len(inst.children), spec.MergeFunction(), spec, names)
+		branches := make([]streams.Flow, len(inst.children))
+		for i, child := range inst.children {
+			branches[i] = a.wire(ensemble.Branch(i), child)
+		}
+		return ensemble.Join(branches...)
+
+	default: // model.Switch
+		// A branch without a condition is the default branch: it receives the
+		// events that match no condition.
+		n := len(inst.children)
+		conditions := make([]jp.Expr, n)
+		defaultBranch := -1
+		for i := range node.Nodes {
+			if node.Nodes[i].Condition == "" {
+				defaultBranch = i
+				continue
+			}
+			conditions[i] = node.Nodes[i].ConditionExpression()
+		}
+		switchName := node.Name
+		// Flow n is a bypass around the branches, for events no branch should
+		// process: error events from upstream and events that match nothing.
+		routed := flow.Route(outlet, n+1, func(in any) (int, any) {
+			if streams.IsError(in) {
+				return n, in
+			}
+			for i, condition := range conditions {
+				if condition == nil {
+					continue
+				}
+				if res, err := util.EvaluateJSONPathOnExpr(in, condition); err == nil && len(res) > 0 {
+					return i, in
+				}
+			}
+			if defaultBranch >= 0 {
+				return defaultBranch, in
+			}
+			parent, _ := in.(streams.Event)
+			err := fmt.Errorf("switch %q: the event matches no branch condition and there is no default branch", switchName)
+			return n, streams.NewErrorEventFrom(parent, err, http.StatusUnprocessableEntity)
+		})
+		outputs := make([]streams.Flow, n+1)
+		for i, child := range inst.children {
+			outputs[i] = a.wire(routed[i], child)
+		}
+		outputs[n] = routed[n]
+		return flow.Merge(outputs...)
+	}
+}
+
+// GenerateFlow implements sources.FlowFactory. It builds a flow that runs the
+// events of source through the graph into sink and starts it. Flows are cheap:
+// the connections of the nodes belong to the node factories and are shared by
+// all the flows of the application.
+func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	if err := a.prepare(); err != nil {
+		return nil, err
+	}
+
+	// Create every node's flow before wiring anything, so a failure leaves
+	// nothing half-connected.
+	var created []streams.Flow
+	inst, err := a.instantiate(a.graph.Flow, &created)
+	if err != nil {
+		release(created)
+		return nil, fmt.Errorf("failed to build processing flow: %w", err)
+	}
+
+	// Every event entering the flow is counted and admitted: it gets its ID
+	// and a snapshot of the original request (see streams.Admit) before any
+	// node sees it.
+	counted := source.Via(flow.NewMap(func(e any) any {
+		metricEventsIn.Add(1)
+		return streams.Admit(e)
+	}, 1))
+	f := a.wire(counted, inst)
+
+	done := make(chan struct{})
+
+	// Request/reply sinks (synchronous sources) receive error events in-band so
+	// the caller that issued the request is told about the failure; the error
+	// sink still gets a copy of every error event.
+	if receiver, ok := sink.(streams.ErrorReceiver); ok && receiver.ReceivesErrors() {
+		tap := flow.NewMap(func(e any) any {
+			if streams.IsError(e) {
+				a.reportError(e)
+			}
+			return e
+		}, 1)
+		go func() {
+			defer close(done)
+			f.Via(tap).To(sink)
+		}()
+		return done, nil
+	}
+
+	// Otherwise insert a graph-level ErrorFilter so that error events (status
+	// >= 400) are diverted to the dedicated error sink instead of reaching the
+	// output sink.
+	ef := flow.NewErrorFilter(1)
+	errorsReported := make(chan struct{})
+	go func() {
+		defer close(errorsReported)
+		for e := range ef.ErrOut() {
+			a.reportError(e)
+		}
+	}()
+	go func() {
+		defer close(done)
+		f.Via(ef).To(sink)
+		<-errorsReported
+	}()
+	return done, nil
+}
+
+// healthPort returns the port of the health server from the HEALTH_PORT
+// environment variable (default 8090), or "" when it is disabled (HEALTH_PORT
+// set to 0 or "disabled", which is needed when several App instances run in
+// one process, as in tests).
+func healthPort() string {
+	port := os.Getenv("HEALTH_PORT")
+	if port == "" {
+		port = "8090"
+	}
+	if port == "0" || port == "disabled" {
+		return ""
+	}
+	return port
+}
+
+// shutdownTimeout returns how long a stopping application waits for the
+// events in flight, from the SHUTDOWN_TIMEOUT environment variable (seconds;
+// default sources.DefaultDrainTimeout).
+func shutdownTimeout() time.Duration {
+	if value := os.Getenv("SHUTDOWN_TIMEOUT"); value != "" {
+		if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+			return time.Duration(seconds) * time.Second
+		}
+		slog.Warn("Ignoring invalid SHUTDOWN_TIMEOUT; it must be a positive number of seconds", slog.String("value", value))
+	}
+	return sources.DefaultDrainTimeout
+}
+
+// Ready reports whether the application can currently process input: it is
+// running (not starting, stopping or stopped) and its source is ready.
+func (a *App) Ready() bool {
+	if a.state.Load() != stateRunning {
+		return false
+	}
+	a.srcMu.RLock()
+	source := a.source
+	a.srcMu.RUnlock()
+	if reporter, ok := source.(sources.ReadinessReporter); ok {
+		return reporter.Ready()
+	}
+	return source != nil
+}
+
+// HealthHandler returns the handler of the health server:
+//
+//	GET /health      liveness: 200 while the process is up
+//	GET /ready       readiness: 200 while the application can process input,
+//	                 503 while it is starting, stopping, or its source is not
+//	                 ready (listener not bound, stream not connected)
+//	GET /debug/vars  expvar counters
+func (a *App) HealthHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if a.Ready() {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"status":"ready"}`)
+			return
+		}
+		status := "not ready"
+		switch a.state.Load() {
+		case stateStarting:
+			status = "starting"
+		case stateStopping, stateStopped:
+			status = "stopping"
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprintf(w, `{"status":%q}`, status)
+	})
+	// Expose process and servicegraph counters at /debug/vars.
+	mux.Handle("/debug/vars", expvar.Handler())
+	return mux
+}
+
+// startHealthServer starts the health server and returns a function that
+// shuts it down. A port that cannot be bound is logged, not fatal.
+func (a *App) startHealthServer() (stop func()) {
+	port := healthPort()
+	if port == "" {
+		return func() {}
+	}
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		slog.Error("Health server could not start", slog.String("port", port), slog.Any("error", err))
+		return func() {}
+	}
+	srv := &http.Server{Handler: a.HealthHandler()}
+	slog.Info("health server listening on :" + port)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("Health server error", slog.Any("error", err))
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}
+}
+
+func (a *App) Run() error {
+	return a.RunWithContext(context.Background())
+}
+
+// RunWithContext runs the application until its source stops.
+//
+// Cancelling ctx (the caller typically ties it to SIGINT/SIGTERM) stops the
+// application gracefully: the source stops accepting input, the events it
+// already accepted are processed and delivered to the sinks (for at most the
+// shutdown timeout), the error sink is flushed and the node connections are
+// closed. The source may also stop on its own - its stream ended, or it gave
+// up reconnecting - in which case its error, if any, is returned.
+func (a *App) RunWithContext(ctx context.Context) error {
+	a.state.Store(stateStarting)
+	defer a.state.Store(stateStopped)
+
+	stopHealth := a.startHealthServer()
+	defer stopHealth()
+
+	// Build what the flows share. A node that cannot be configured is
+	// reported here, before anything is started.
+	if err := a.prepare(); err != nil {
+		return err
+	}
+	defer a.releaseShared()
+
+	// Resolve (or create) the error sink.
+	var errSink streams.Sink
+	if a.graph.Error != nil {
+		c, err := sinks.RegistrySingleton.GetConverter(a.graph.Error.Kind)
+		if err != nil {
+			return fmt.Errorf("failed to get error sink converter for kind %s: %w", a.graph.Error.Kind, err)
+		}
+		errSink, err = c.Convert(*a.graph.Error)
+		if err != nil {
+			return fmt.Errorf("failed to create error sink %s: %w", a.graph.Error.Kind, err)
+		}
+	} else {
+		errSink = errorlog.NewLogSink()
+	}
+
+	converter, err := sources.RegistrySingleton.GetConverter(a.graph.Input.Kind)
+	if err != nil {
+		return fmt.Errorf("failed to get source converter for kind %s: %w", a.graph.Input.Kind, err)
+	}
+	source, err := converter.Convert(*a.graph.Input)
+	if err != nil {
+		return err
+	}
+
+	sink, async, err := a.outputSink()
+	if err != nil {
+		return err
+	}
+
+	// Forward error events from the fan-in channel to the error sink. It is
+	// closed, and the error sink flushed, once the source has stopped and its
+	// flows have drained.
+	a.errMu.Lock()
+	a.errorCh = make(chan any, 64)
+	a.errorClosed = false
+	errorCh := a.errorCh
+	a.errMu.Unlock()
+	var errFlushed sync.WaitGroup
+	errFlushed.Add(1)
+	go func() {
+		defer errFlushed.Done()
+		for e := range errorCh {
+			errSink.In() <- e
+		}
+		close(errSink.In())
+		errSink.AwaitCompletion()
+	}()
+	defer func() {
+		a.closeErrors()
+		errFlushed.Wait()
+	}()
+
+	a.srcMu.Lock()
+	a.source = source
+	a.srcMu.Unlock()
+
+	// Readiness follows the context: once it is cancelled the application is
+	// stopping and must not be sent more work.
+	running := make(chan struct{})
+	defer close(running)
+	go func() {
+		select {
+		case <-ctx.Done():
+			a.state.CompareAndSwap(stateRunning, stateStopping)
+		case <-running:
+		}
+	}()
+
+	runCtx := sources.WithDrainTimeout(ctx, shutdownTimeout())
+	a.state.Store(stateRunning)
+	if async {
+		return source.StartAsync(runCtx, a, sink)
+	}
+	// Request/reply mode: results go back to whoever sent the request.
+	return source.Start(runCtx, a)
+}
+
+// outputSink creates the sink the flow writes to. async is false when the
+// graph declares no output, i.e. the source works in request/reply mode. The
+// outputs list takes precedence over the legacy single output.
+func (a *App) outputSink() (sink streams.Sink, async bool, err error) {
+	if len(a.graph.Outputs) > 0 {
+		// Collect only enabled outputs.
+		var activeSinks []streams.Sink
+		for i := range a.graph.Outputs {
+			entry := &a.graph.Outputs[i]
+			if !entry.Enabled {
+				continue
+			}
+			outConverter, err := sinks.RegistrySingleton.GetConverter(entry.Kind)
+			if err != nil {
+				return nil, false, fmt.Errorf("failed to get outputs sink converter for kind %s: %w", entry.Kind, err)
+			}
+			s, err := outConverter.Convert(entry.OutputSpec)
+			if err != nil {
+				return nil, false, fmt.Errorf("failed to create outputs sink %s: %w", entry.Kind, err)
+			}
+			activeSinks = append(activeSinks, s)
+		}
+		return newMultiSink(activeSinks), true, nil
+	}
+	if a.graph.Output != nil {
+		outConverter, err := sinks.RegistrySingleton.GetConverter(a.graph.Output.Kind)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to get output sink converter for kind %s: %w", a.graph.Output.Kind, err)
+		}
+		sink, err := outConverter.Convert(*a.graph.Output)
+		if err != nil {
+			return nil, false, err
+		}
+		return sink, true, nil
+	}
+	return nil, false, nil
+}

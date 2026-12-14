@@ -249,10 +249,15 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 //
 // af carries the PCM encoding parameters (sample rate, bit depth, channels) that
 // are embedded in every emitted event header.
-func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffer, af audioFormat, output chan<- any) {
+//
+// The returned channel is closed when the goroutine has exited; after that it
+// no longer writes to output.
+func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffer, af audioFormat, output chan<- any) <-chan struct{} {
 	flushInterval := time.Duration(conf.AudioProcessingInterval) * time.Millisecond
 	chunkSize := conf.AudioChunkSize
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(flushInterval)
 		defer ticker.Stop()
 		for {
@@ -269,7 +274,9 @@ func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffe
 				if len(data) == 0 {
 					continue
 				}
-				event := NewRTSPAudioEvent(ctx, data, conf.URL, af.codec, af.sampleRate, af.bitDepth, af.channels)
+				// The event outlives the session context: once in the flow it
+				// is processed to the end even when the source is stopping.
+				event := NewRTSPAudioEvent(context.WithoutCancel(ctx), data, conf.URL, af.codec, af.sampleRate, af.bitDepth, af.channels)
 				select {
 				case output <- event:
 				case <-ctx.Done():
@@ -278,4 +285,5 @@ func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffe
 			}
 		}
 	}()
+	return done
 }

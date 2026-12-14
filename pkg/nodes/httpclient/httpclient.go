@@ -37,27 +37,29 @@ type HttpClient struct {
 	conf       Configuration
 	in         chan any
 	out        chan any
-	httpClient http.Client
+	httpClient *http.Client
 	logger     *slog.Logger
 }
 
 // Verify HttpClient satisfies the Flow interface.
 var _ streams.Flow = (*HttpClient)(nil)
 
-// NewHttpClient returns a new HttpClient operator.
-// T specifies the incoming element type, and the outgoing element type is R.
-//
-// mapFunction is the Map transformation function.
-// parallelism specifies the number of goroutines to use for parallel processing. If
-// the order of elements in the output stream must be preserved, set parallelism to 1.
-//
-// NewMap will panic if parallelism is less than 1.
+// NewHttpClient returns a new HttpClient operator with an HTTP client of its
+// own. Inside a graph, flows are created through the node's Factory instead,
+// so that all flows of a node share one connection pool.
 func NewHttpClient(conf Configuration) *HttpClient {
+	client, _ := createClient()
+	return newHttpClient(conf, client)
+}
+
+// newHttpClient returns a running HttpClient flow that sends its requests
+// through the given client.
+func newHttpClient(conf Configuration, client *http.Client) *HttpClient {
 	hcFlow := &HttpClient{
 		conf:       conf,
 		in:         make(chan any),
 		out:        make(chan any),
-		httpClient: *createClient(),
+		httpClient: client,
 		logger: slog.Default().With(
 			slog.Group("node",
 				slog.String("type", "http"),
@@ -69,6 +71,24 @@ func NewHttpClient(conf Configuration) *HttpClient {
 	go hcFlow.stream()
 
 	return hcFlow
+}
+
+// factory creates the flows of one HTTP node. All of them send their requests
+// through the same client, so connections to the service are kept alive and
+// reused across requests instead of being opened for every flow.
+type factory struct {
+	conf      *Configuration
+	client    *http.Client
+	transport *http.Transport
+}
+
+func (f *factory) NewFlow() (streams.Flow, error) {
+	return newHttpClient(*f.conf, f.client), nil
+}
+
+func (f *factory) Close() error {
+	f.transport.CloseIdleConnections()
+	return nil
 }
 
 // Via asynchronously streams data to the given Flow and returns it.
@@ -284,13 +304,19 @@ func transportErrorStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-func createClient() *http.Client {
+// createClient returns the HTTP client of a node together with its transport
+// (which is wrapped for tracing inside the client, so it is returned
+// separately to let the owner close idle connections).
+func createClient() (*http.Client, *http.Transport) {
 	transport := &http.Transport{
-		MaxIdleConns:        100,              // Maximum idle connections
-		MaxIdleConnsPerHost: 10,               // Maximum idle connections per host
-		IdleConnTimeout:     90 * time.Second, // Idle connection timeout
-		DisableCompression:  false,            // Enable compression
-		DisableKeepAlives:   false,            // Enable keep-alives
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          256,              // Maximum idle connections
+		MaxIdleConnsPerHost:   64,               // Idle connections kept per service; more are closed after use
+		IdleConnTimeout:       90 * time.Second, // Idle connection timeout
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:    false, // Enable compression
+		DisableKeepAlives:     false, // Enable keep-alives
 	}
 
 	return &http.Client{
@@ -303,7 +329,7 @@ func createClient() *http.Client {
 			}
 			return nil
 		},
-	}
+	}, transport
 }
 
 func init() {
@@ -328,6 +354,17 @@ func (c *HTTPProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
 		spec.SetConfigCache(conf)
 	}
 	return NewHttpClient(*conf), nil
+}
+
+// NewFactory implements nodes.FactoryProvider: the node's configuration is
+// parsed and its HTTP client created once, at start-up.
+func (c *HTTPProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) {
+	conf, err := parseConfiguration(spec.Spec)
+	if err != nil {
+		return nil, err
+	}
+	client, transport := createClient()
+	return &factory{conf: conf, client: client, transport: transport}, nil
 }
 
 func (c *HTTPProcessor) Validate(spec *model.NodeConfig) error {

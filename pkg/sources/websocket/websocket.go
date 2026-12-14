@@ -12,12 +12,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -40,7 +38,15 @@ type WSSource struct {
 	// listenAddr is populated once the underlying TCP listener is bound.
 	addrMu     sync.RWMutex
 	listenAddr string
-	server     *http.Server
+	ready      atomic.Bool
+
+	// conns counts the connection handlers still running; undrained is set
+	// when one of them gave up waiting for its flow.
+	conns     sync.WaitGroup
+	undrained atomic.Bool
+	// stopping is set when the source is shutting down and its connections
+	// are being closed.
+	stopping atomic.Bool
 }
 
 // Upgrader is used to upgrade HTTP connections to WebSocket connections.
@@ -61,7 +67,13 @@ func NewWSSource(conf *Configuration) *WSSource {
 	return source
 }
 
-func (s *WSSource) init(factory sources.FlowFactory) error {
+// serve runs the WebSocket server until ctx is cancelled or the server fails.
+//
+// On cancellation it stops accepting connections and messages, waits - for at
+// most the drain timeout - for every connection to deliver the results of the
+// messages it already received, and closes it (close frame "going away").
+// Connections still open after that are closed forcibly.
+func (s *WSSource) serve(ctx context.Context, factory sources.FlowFactory) error {
 	s.factory = factory
 	serverPort := net.JoinHostPort(s.Conf.Host, strconv.Itoa(s.Conf.Port))
 
@@ -85,33 +97,79 @@ func (s *WSSource) init(factory sources.FlowFactory) error {
 	}
 	s.addrMu.Lock()
 	s.listenAddr = ln.Addr().String()
-	s.server = server
 	s.addrMu.Unlock()
-	s.logger.Info("WebSocket server started", slog.String("addr", s.listenAddr))
+	s.ready.Store(true)
+	defer s.ready.Store(false)
+	s.logger.Info("WebSocket server started", slog.String("addr", s.ListenAddr()))
 
 	serverErrors := make(chan error, 1)
 	go func() {
 		serverErrors <- server.Serve(ln)
 	}()
 
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
-
+	var serveErr error
 	select {
 	case err := <-serverErrors:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("websocket source: server error: %w", err)
+			serveErr = fmt.Errorf("websocket source: server error: %w", err)
 		}
-	case sig := <-shutdown:
-		s.logger.Info("Received signal, starting shutdown", slog.Any("signal", sig))
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	case <-ctx.Done():
+		s.ready.Store(false)
+		s.logger.Info("Stopping: no new connections are accepted, closing the open ones")
+		shutCtx, cancel := context.WithTimeout(context.Background(), sources.DrainTimeout(ctx))
 		if err := server.Shutdown(shutCtx); err != nil {
-			s.logger.Warn("Error during server shutdown", slog.Any("error", err))
 			server.Close()
 		}
+		cancel()
 	}
-	return nil
+
+	s.closeConnections(sources.DrainTimeout(ctx))
+	return serveErr
+}
+
+// closeConnections ends every client connection in order: no further message
+// is read from it, the results of the messages it already sent are written
+// back, then it is closed with a "going away" close frame (see
+// handleConnection). Connections that have not finished after timeout are
+// closed forcibly.
+func (s *WSSource) closeConnections(timeout time.Duration) {
+	s.stopping.Store(true)
+	s.mutex.Lock()
+	for conn := range s.connections {
+		// Interrupts the pending read: the connection handler stops accepting
+		// input and starts draining.
+		_ = conn.SetReadDeadline(time.Now())
+	}
+	s.mutex.Unlock()
+
+	finished := make(chan struct{})
+	go func() {
+		s.conns.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(timeout):
+		s.logger.Warn("Connections did not finish in time; closing them", slog.Duration("timeout", timeout))
+		s.mutex.Lock()
+		for conn := range s.connections {
+			_ = conn.Close()
+		}
+		s.mutex.Unlock()
+		// Writing to a closed connection fails at once, so the handlers end
+		// now; what they could not deliver is lost.
+		select {
+		case <-finished:
+		case <-time.After(connectionDrainTimeout + time.Second):
+			s.undrained.Store(true)
+		}
+	}
+}
+
+// Ready implements sources.ReadinessReporter: the source is ready while its
+// listener is bound and it has not been asked to stop.
+func (s *WSSource) Ready() bool {
+	return s.ready.Load()
 }
 
 // ListenAddr returns the address the underlying listener is bound to.
@@ -135,25 +193,28 @@ func (s *WSSource) Port() int {
 	return n
 }
 
-// Stop gracefully shuts down the underlying HTTP server. Implements
-// sources.Stoppable.
-func (s *WSSource) Stop(ctx context.Context) error {
-	s.addrMu.RLock()
-	srv := s.server
-	s.addrMu.RUnlock()
-	if srv == nil {
-		return nil
-	}
-	return srv.Shutdown(ctx)
+// Start serves connections in request/reply mode: every connection has a flow
+// of its own, whose results are written back on that connection.
+func (s *WSSource) Start(ctx context.Context, factory sources.FlowFactory) error {
+	return s.serve(ctx, factory)
 }
 
-func (s *WSSource) Start(factory sources.FlowFactory) error {
-	return s.init(factory)
-}
-
-func (s *WSSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) error {
+// StartAsync serves connections in asynchronous mode: every connection has a
+// flow of its own, and all of them write to sink. The sink is closed, and its
+// completion awaited, once the source has stopped and every connection has
+// drained.
+func (s *WSSource) StartAsync(ctx context.Context, factory sources.FlowFactory, sink streams.Sink) error {
 	s.sink = &sink
-	return s.init(factory)
+	err := s.serve(ctx, factory)
+	if s.undrained.Load() {
+		// A connection's flow may still be writing to the sink: closing it
+		// now would break that flow.
+		s.logger.Warn("Not closing the output sink: some connections did not drain")
+		return err
+	}
+	close(sink.In())
+	sink.AwaitCompletion()
+	return err
 }
 
 func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +240,11 @@ func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
 	s.connections[conn] = true
 	s.mutex.Unlock()
 
-	go s.handleConnection(conn)
+	s.conns.Add(1)
+	go func() {
+		defer s.conns.Done()
+		s.handleConnection(conn)
+	}()
 }
 
 // reserveSlot claims one of the Capacity connection slots.
@@ -227,12 +292,28 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 		close(outputDone)
 	}
 
-	go func() {
-		s.factory.GenerateFlow(
-			extension.NewChanSource(input),
-			sink,
-		)
-	}()
+	flowDone, err := s.factory.GenerateFlow(extension.NewChanSource(input), sink)
+	if err != nil {
+		// The flow could not be built (for example a node could not reach
+		// its service): tell the client and close the connection.
+		s.logger.Error("Could not build the processing flow", slog.Any("error", err))
+		_ = conn.WriteMessage(websocket.TextMessage,
+			errorMessage(streams.NewErrorEventWithMessage(context.Background(),
+				"The pipeline could not be started: "+err.Error(), http.StatusBadGateway)))
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "pipeline could not be started"),
+			time.Now().Add(time.Second))
+		// Nothing reads this connection's output channel any more.
+		if reply, ok := sink.(*extension.ReplySink); ok {
+			close(reply.Out)
+		} else {
+			close(sink.In())
+		}
+		<-outputDone
+		_ = conn.Close()
+		s.releaseSlot(conn)
+		return
+	}
 
 	s.logger.Info("Start processing input")
 	for {
@@ -255,9 +336,18 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 	close(input)
 	// Give in-flight results a bounded time to be written back, then close
 	// the connection and free its slot.
-	select {
-	case <-outputDone:
-	case <-time.After(connectionDrainTimeout):
+	drained := sources.WaitDrained(flowDone, connectionDrainTimeout, s.logger)
+	if drained {
+		<-outputDone
+	} else {
+		s.undrained.Store(true)
+	}
+	if s.stopping.Load() {
+		// Everything owed to the client has been written: tell it why the
+		// connection ends.
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"),
+			time.Now().Add(time.Second))
 	}
 	_ = conn.Close()
 	s.releaseSlot(conn)
@@ -268,6 +358,10 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 const connectionDrainTimeout = 5 * time.Second
 
 func (s *WSSource) logReadEnd(err error) {
+	if s.stopping.Load() {
+		s.logger.Info("Connection no longer read: the source is stopping")
+		return
+	}
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
 		s.logger.Info("Connection closed by client", slog.Any("reason", err))
 		return

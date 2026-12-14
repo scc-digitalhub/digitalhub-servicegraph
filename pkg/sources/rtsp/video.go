@@ -119,7 +119,7 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 					slog.Int("interval", conf.FrameInterval))
 				return
 			}
-			event := NewRTSPVideoEvent(ctx, jpegData, frameNum, conf.URL)
+			event := NewRTSPVideoEvent(context.WithoutCancel(ctx), jpegData, frameNum, conf.URL)
 			select {
 			case output <- event:
 			case <-ctx.Done():
@@ -181,7 +181,7 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 				return
 			}
 
-			event := NewRTSPVideoEvent(ctx, jpeg, frameNum, conf.URL)
+			event := NewRTSPVideoEvent(context.WithoutCancel(ctx), jpeg, frameNum, conf.URL)
 			select {
 			case output <- event:
 			case <-ctx.Done():

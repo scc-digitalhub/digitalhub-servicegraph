@@ -37,7 +37,7 @@ func TestFrameNumberHeaderIsDecimal(t *testing.T) {
 
 func TestStart_WithoutOutputReturnsError(t *testing.T) {
 	src := NewMJPEGSource(NewConfiguration("http://camera/stream", 1, 1))
-	if err := src.Start(nil); err == nil {
+	if err := src.Start(context.Background(), nil); err == nil {
 		t.Error("Start must fail: the MJPEG source has no request/reply mode")
 	}
 }

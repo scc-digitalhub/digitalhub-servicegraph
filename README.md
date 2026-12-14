@@ -69,7 +69,7 @@ Reads multipart MJPEG streams (commonly from IP cameras or video endpoints) and 
 - `url` (string): MJPEG stream URL (required)
 - `frame_interval` (int): Process every Nth frame (default: 1 — all frames)
 - `read_timeout` (int): Maximum time in seconds to wait for the connection or for the next frame before the stream is considered stalled and reconnected (default: 10)
-- `max_retries` (int): Maximum reconnect attempts; 0 = unlimited (default: 0)
+- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error.
 - `retry_backoff_ms` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000)
 
 The MJPEG source is stream-only: the graph must declare an `output` or `outputs` section.
@@ -97,7 +97,7 @@ Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 aud
 - `audio_max_size` (int): Maximum rolling audio buffer size in bytes (audio only, default: 1 048 576).
 - `audio_processing_interval` (int): Interval in ms at which the buffer is checked and a message emitted (audio only, default: 1000).
 - `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0).
-- `max_retries` (int): Maximum reconnect attempts; 0 = unlimited (default: 0).
+- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error.
 - `retry_backoff` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000).
 
 The RTSP source is stream-only: the graph must declare an `output` or `outputs` section.
@@ -969,7 +969,21 @@ This applies to every source, sink, and service-node configuration.
 
 ### Graceful shutdown
 
-The application listens for `SIGINT` and `SIGTERM`. On either signal it cancels the application context, which asks the active source to stop accepting new requests, drains in-flight events through the flow and any enabled sinks, and flushes the error sink before exiting.
+The application stops gracefully on `SIGINT` or `SIGTERM`:
+
+1. The source stops accepting input (the HTTP source finishes the requests in progress; the WebSocket source stops reading from its clients; stream sources disconnect) and `/ready` starts answering 503.
+2. Events already accepted are processed to the end and delivered: to the caller in request/reply mode, to the output sinks otherwise. WebSocket clients receive the results they are owed and then a "going away" close.
+3. The output and error sinks are flushed and closed, the connections to the services are closed, and the process exits with status 0.
+
+Steps 1–2 are bounded by the `SHUTDOWN_TIMEOUT` environment variable (seconds, default 10); events still being processed when it expires are lost and a warning is logged. A second signal terminates the process immediately.
+
+The application also stops on its own when its source ends: a stream that finishes ends it with status 0; a stream source that exhausts `max_retries` ends it with an error (status 1), so a supervisor can restart it instead of it idling without input.
+
+### Connections to services
+
+Each service node keeps its own connections for the lifetime of the application: an HTTP connection pool for an HTTP node, one gRPC connection for an OpenInference node. In request/reply mode every request (HTTP source) or connection (WebSocket source) is still processed by a flow of its own, so requests run concurrently, but all those flows share the node's connections instead of opening new ones.
+
+A WebSocket service node is different: it holds a session, and each flow has its own. The session is opened when the flow is created and closed when the flow ends (the request is answered, or the client connection closes). If it cannot be opened, the request is answered with status 502, or - for sources with a single flow - the application fails to start.
 
 ### Health endpoint
 
@@ -977,8 +991,11 @@ A lightweight HTTP server is started alongside the flow:
 
 | Path | Description |
 |------|-------------|
-| `GET /health` | Returns `{"status":"ok"}` when the process is up. |
+| `GET /health` | Liveness. Returns `{"status":"ok"}` while the process is up. |
+| `GET /ready` | Readiness. Returns 200 `{"status":"ready"}` while the application can take input: it is running and its source is ready (listener bound for the HTTP and WebSocket sources, stream connected for the MJPEG and RTSP sources). Returns 503 with `starting`, `stopping` or `not ready` otherwise. |
 | `GET /debug/vars` | Standard Go [`expvar`](https://pkg.go.dev/expvar) handler exposing process and Service Graph counters as JSON. |
+
+The readiness check reflects Service Graph itself, not the services its nodes call: an unreachable service shows up as error events, not as "not ready".
 
 The listening port is controlled by the `HEALTH_PORT` environment variable (default `8090`). Set `HEALTH_PORT=0` (or `disabled`) to skip starting the health server, which is required when running multiple App instances in parallel (e.g. integration tests).
 

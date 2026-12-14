@@ -18,7 +18,7 @@ func makeClientWithServer(ts *httptest.Server) *HttpClient {
 	conf := Configuration{URL: ts.URL, Method: "GET", NumInstances: 1}
 	hc := NewHttpClient(conf)
 	// replace default http client with one that hits the test server
-	hc.httpClient = *ts.Client()
+	hc.httpClient = ts.Client()
 	return hc
 }
 

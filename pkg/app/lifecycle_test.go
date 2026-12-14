@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package app
+
+// Regression tests for Phase 3 of docs/hardening-tasks.md: runtime lifecycle.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// runYAML starts the graph and returns the app, its source port (0 for
+// sources without one), a function that stops it and the channel on which
+// RunWithContext's result arrives.
+func runYAML(t *testing.T, y string) (a *App, port int, stop context.CancelFunc, result chan error) {
+	t.Helper()
+	reader, err := model.NewReader()
+	require.NoError(t, err)
+	graph, err := reader.ReadYAML(strings.NewReader(y))
+	require.NoError(t, err)
+	if graph.Input.Kind == "http" || graph.Input.Kind == "websocket" {
+		graph.Input.Spec["host"] = "127.0.0.1" // see startYAML
+	}
+	a, err = NewApp(*graph)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	result = make(chan error, 1)
+	go func() { result <- a.RunWithContext(ctx) }()
+	if graph.Input.Kind == "http" || graph.Input.Kind == "websocket" {
+		port = waitForPort(a, 5*time.Second)
+		require.NotZero(t, port, "source failed to bind")
+	}
+	return a, port, cancel, result
+}
+
+func waitResult(t *testing.T, result chan error, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(timeout):
+		t.Fatal("the application did not stop")
+		return nil
+	}
+}
+
+// Done-criterion: requests reuse the connection to a service instead of
+// opening one per request, and per-request flows leave nothing behind.
+func TestLifecycle_RequestsReuseServiceConnections(t *testing.T) {
+	var opened atomic.Int32
+	service := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, "ok")
+	}))
+	service.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	service.Start()
+	defer service.Close()
+
+	port := startYAML(t, syncGraph("  type: sequence\n  nodes:\n"+httpNode("  - ", "a", service.URL, "")+httpNode("  - ", "b", service.URL, "")))
+
+	client := &http.Client{}
+	post := func() {
+		resp, err := client.Post(fmt.Sprintf("http://127.0.0.1:%d/", port), "text/plain", strings.NewReader("x"))
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	post() // warm up: connections are opened here
+	before := runtime.NumGoroutine()
+
+	const n = 200
+	for i := 0; i < n; i++ {
+		post()
+	}
+	// Two nodes call the service: a couple of connections in total, however
+	// many requests are made (it used to be one per node per request).
+	assert.LessOrEqual(t, int(opened.Load()), 4, "connections opened to the service for %d requests", n+1)
+
+	// The flows of finished requests are gone.
+	assert.Eventually(t, func() bool { return runtime.NumGoroutine() <= before+10 }, 5*time.Second, 50*time.Millisecond,
+		"goroutines before=%d after=%d", before, runtime.NumGoroutine())
+}
+
+// Done-criterion: stopping delivers every acknowledged event. The original
+// experiment returned with 1 of 3 delivered and the sink never flushed.
+func TestLifecycle_StopDrainsAcknowledgedEvents(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write(body)
+	}))
+	defer slow.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\noutput:\n  kind: capture\n  spec:\n    id: drain\nflow:\n" + httpNode("  ", "slow", slow.URL, "")
+	_, port, stop, result := runYAML(t, y)
+
+	const n = 3
+	var acked sync.WaitGroup
+	for i := 0; i < n; i++ {
+		acked.Add(1)
+		go func(i int) {
+			defer acked.Done()
+			assert.Equal(t, http.StatusOK, postTo(t, port, fmt.Sprint(i), nil).status)
+		}(i)
+	}
+	acked.Wait() // all acknowledged; the last ones are still being processed
+
+	stop()
+	require.NoError(t, waitResult(t, result, 10*time.Second))
+
+	// RunWithContext has returned: everything must already be in the sink,
+	// and the sink must have been closed.
+	assert.Len(t, captured("drain"), n, "acknowledged events delivered when the application stopped")
+	sink, _ := captures.Load("drain")
+	select {
+	case <-sink.(*captureSink).done:
+	default:
+		t.Error("the output sink was not flushed and closed")
+	}
+}
+
+// A flow that cannot be built is an error, not a panic: a 502 for the request
+// in request/reply mode, and the reason the application stops in async mode.
+func TestLifecycle_FlowBuildFailureIsAnErrorNotAPanic(t *testing.T) {
+	unreachable := "ws://" + unusedAddr(t) + "/ws"
+	wsNode := "  type: service\n  name: session\n  config:\n    kind: websocket\n    spec:\n      url: " + unreachable + "\n      msg_type: 1\n"
+
+	// Request/reply: every request gets its own flow, hence its own session.
+	port := startYAML(t, syncGraph(wsNode))
+	r := postTo(t, port, `{}`, nil)
+	assert.Equal(t, http.StatusBadGateway, r.status)
+	assert.Contains(t, r.body, "session")
+	// The application is still serving.
+	assert.Equal(t, http.StatusBadGateway, postTo(t, port, `{}`, nil).status)
+
+	// Asynchronous: the single flow is built at start-up, before the source
+	// starts listening, so the application stops with the error.
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader("input:\n  kind: http\n  spec:\n    port: 0\n    host: 127.0.0.1\noutput:\n  kind: ignore\nflow:\n" + wsNode))
+	require.NoError(t, err)
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+	result := make(chan error, 1)
+	go func() { result <- a.RunWithContext(context.Background()) }()
+	err = waitResult(t, result, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "session")
+}
+
+// echoWS is a WebSocket service that echoes messages and counts its sessions.
+type echoWS struct {
+	*httptest.Server
+	open   atomic.Int32
+	opened atomic.Int32
+}
+
+func newEchoWS() *echoWS {
+	e := &echoWS{}
+	upgrader := websocket.Upgrader{}
+	e.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		e.open.Add(1)
+		e.opened.Add(1)
+		defer e.open.Add(-1)
+		defer conn.Close()
+		for {
+			kind, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if conn.WriteMessage(kind, append([]byte("echo:"), msg...)) != nil {
+				return
+			}
+		}
+	}))
+	return e
+}
+
+func (e *echoWS) wsURL() string { return "ws" + strings.TrimPrefix(e.URL, "http") }
+
+// A WebSocket node's session ends with its flow: it used to stay open for
+// ever, one per request.
+func TestLifecycle_WebSocketNodeClosesItsSession(t *testing.T) {
+	service := newEchoWS()
+	defer service.Close()
+	wsNode := "  type: service\n  name: session\n  config:\n    kind: websocket\n    spec:\n      url: " + service.wsURL() + "\n      msg_type: 1\n"
+	port := startYAML(t, syncGraph(wsNode))
+
+	for i := 1; i <= 3; i++ {
+		r := postTo(t, port, fmt.Sprintf("m%d", i), nil)
+		require.Equal(t, http.StatusOK, r.status)
+		assert.Equal(t, fmt.Sprintf("echo:m%d", i), r.body)
+	}
+	assert.Equal(t, int32(3), service.opened.Load(), "one session per request")
+	assert.Eventually(t, func() bool { return service.open.Load() == 0 }, 5*time.Second, 20*time.Millisecond,
+		"sessions still open after their requests finished: %d", service.open.Load())
+}
+
+// A stream source that gives up reconnecting stops the application with an
+// error instead of leaving it idle, and a stop request ends it promptly.
+func TestLifecycle_StreamSourceStopsTheApplication(t *testing.T) {
+	y := func(extra string) string {
+		return "input:\n  kind: mjpeg\n  spec:\n    url: http://" + unusedAddr(t) + "/stream\n    retry_backoff_ms: 20\n" + extra +
+			"output:\n  kind: ignore\nflow:\n" + httpNode("  ", "svc", "http://127.0.0.1:1/", "")
+	}
+
+	_, _, _, result := runYAML(t, y("    max_retries: 2\n"))
+	err := waitResult(t, result, 10*time.Second)
+	require.Error(t, err, "giving up must stop the application")
+	assert.Contains(t, err.Error(), "giving up after 2 reconnect attempts")
+
+	// Unlimited retries: it keeps trying until it is stopped.
+	a, _, stop, result := runYAML(t, y(""))
+	time.Sleep(100 * time.Millisecond)
+	assert.False(t, a.Ready(), "a source without a stream is not ready")
+	stop()
+	assert.NoError(t, waitResult(t, result, 5*time.Second))
+}
+
+// The readiness endpoint follows the lifecycle; liveness stays up.
+func TestLifecycle_ReadinessEndpoint(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer service.Close()
+
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, ""))))
+	require.NoError(t, err)
+	graph.Input.Spec["host"] = "127.0.0.1"
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+
+	get := func(path string) (int, string) {
+		w := httptest.NewRecorder()
+		a.HealthHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w.Code, w.Body.String()
+	}
+
+	code, body := get("/ready")
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.JSONEq(t, `{"status":"starting"}`, body)
+
+	ctx, stop := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- a.RunWithContext(ctx) }()
+	require.NotZero(t, waitForPort(a, 5*time.Second))
+	require.Eventually(t, func() bool { code, _ := get("/ready"); return code == http.StatusOK }, 2*time.Second, 10*time.Millisecond)
+	code, body = get("/ready")
+	assert.Equal(t, http.StatusOK, code)
+	assert.JSONEq(t, `{"status":"ready"}`, body)
+
+	stop()
+	require.NoError(t, waitResult(t, result, 5*time.Second))
+	code, body = get("/ready")
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.JSONEq(t, `{"status":"stopping"}`, body)
+
+	code, _ = get("/health")
+	assert.Equal(t, http.StatusOK, code, "liveness does not depend on the lifecycle")
+}
+
+// Stopping a WebSocket source closes its client connections after delivering
+// what they are owed.
+func TestLifecycle_WebSocketSourceClosesClientsOnStop(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write(append([]byte("done:"), body...))
+	}))
+	defer service.Close()
+
+	y := "input:\n  kind: websocket\n  spec:\n    port: 0\nflow:\n" + httpNode("  ", "svc", service.URL, "")
+	_, port, stop, result := runYAML(t, y)
+
+	conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws", port), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("job")))
+	time.Sleep(50 * time.Millisecond) // the message is being processed
+
+	stop()
+
+	// The reply to the message already sent still arrives, then the close.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err, "the result of a message accepted before the stop must be delivered")
+	assert.Equal(t, "done:job", string(msg))
+	_, _, err = conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "expected a going-away close, got %v", err)
+	// A client that answers the close lets the server finish at once.
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+
+	assert.NoError(t, waitResult(t, result, 8*time.Second))
+}

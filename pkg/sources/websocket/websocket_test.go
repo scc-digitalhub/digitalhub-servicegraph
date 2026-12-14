@@ -23,17 +23,19 @@ type testFactory struct {
 	eventChan chan any
 }
 
-func (f *testFactory) GenerateFlow(source streams.Source, sink streams.Sink) {
+func (f *testFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for v := range source.Out() {
 			f.eventChan <- v
 			// Send a response
 			sink.In() <- "response"
 		}
-		if ch, ok := any(sink).(interface{ In() chan any }); ok {
-			close(ch.In())
-		}
+		close(sink.In())
+		sink.AwaitCompletion()
 	}()
+	return done, nil
 }
 
 func TestNewConfigurationDefaults(t *testing.T) {
@@ -147,7 +149,21 @@ func TestWSSource(t *testing.T) {
 	src := wspkg.NewWSSource(conf)
 	eventChan := make(chan any, 10)
 	factory := &testFactory{eventChan: eventChan}
-	go src.Start(factory)
+	ctx, stop := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() { stopped <- src.Start(ctx, factory) }()
+	defer func() {
+		// The source stops when its context is cancelled.
+		stop()
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Errorf("source returned an error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("source did not return after its context was cancelled")
+		}
+	}()
 	// Wait until the listener is bound and we have a real port.
 	var port int
 	deadline := time.Now().Add(2 * time.Second)

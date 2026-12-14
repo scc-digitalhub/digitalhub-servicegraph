@@ -485,12 +485,10 @@ func BuildTemplate(templateStr, templateName string) (*template.Template, error)
 	return tmpl, nil
 }
 
-// ConvertBody applies a template to the body of an event treating the body as a string. If t is nil, it returns the original body as []byte.
+// ConvertBody applies a template to the body of an event treating the body as
+// a string. in may be an event, a string or a byte slice. If t is nil, it
+// returns the body unchanged.
 func ConvertBody(in any, t *template.Template) ([]byte, error) {
-	if t == nil {
-		return in.([]byte), nil
-	}
-
 	var body []byte
 	switch bodyType := in.(type) {
 	case streams.Event:
@@ -501,6 +499,9 @@ func ConvertBody(in any, t *template.Template) ([]byte, error) {
 		body = bodyType
 	default:
 		body = []byte(fmt.Sprintf("%v", bodyType))
+	}
+	if t == nil {
+		return body, nil
 	}
 
 	var sb strings.Builder

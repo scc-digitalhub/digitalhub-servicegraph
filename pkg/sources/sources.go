@@ -6,24 +6,53 @@ package sources
 
 import (
 	"context"
+	"log/slog"
+	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 )
 
+// FlowFactory builds processing flows for a source.
 type FlowFactory interface {
-	GenerateFlow(source streams.Source, sink streams.Sink)
+	// GenerateFlow builds a flow that reads events from source, runs them
+	// through the graph and writes the results to sink, and starts it.
+	//
+	// It returns as soon as the flow is running. The returned channel is
+	// closed when the flow has finished: source was closed, every event in
+	// flight was processed and sink completed. Closing the source and waiting
+	// for this channel is how a flow is drained.
+	//
+	// An error means the flow could not be built (for example a node could
+	// not connect to its service); nothing is left running in that case.
+	GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error)
 }
 
+// Source is an entry point of the graph.
+//
+// Start and StartAsync run the source and block until it stops. A source
+// stops for one of two reasons:
+//
+//   - ctx is cancelled. This is a graceful stop: the source stops accepting
+//     input, lets the events it already accepted run to completion (bounded
+//     by DrainTimeout) and returns nil.
+//   - the source ends on its own: its stream finished (nil), it gave up
+//     reconnecting, or it could not start (an error).
+//
+// Sources do not install signal handlers: turning a signal into the
+// cancellation of ctx is the caller's job.
 type Source interface {
-	Start(generator FlowFactory) error
-	StartAsync(generator FlowFactory, sink streams.Sink) error
+	// Start runs the source in request/reply mode: results are returned to
+	// whoever sent the request.
+	Start(ctx context.Context, generator FlowFactory) error
+	// StartAsync runs the source in asynchronous mode: results go to sink.
+	StartAsync(ctx context.Context, generator FlowFactory, sink streams.Sink) error
 }
 
-// Stoppable is an optional capability that sources can implement to support
-// graceful shutdown driven by an external context (e.g. App.RunWithContext).
-// Stop should cause any blocking Start/StartAsync call to return promptly.
-type Stoppable interface {
-	Stop(ctx context.Context) error
+// ReadinessReporter is an optional capability of a Source: Ready reports
+// whether the source is currently able to receive input (its listener is
+// bound, or it is connected to its stream).
+type ReadinessReporter interface {
+	Ready() bool
 }
 
 // OutputRequirer is an optional capability of a source plugin (the value
@@ -32,4 +61,47 @@ type Stoppable interface {
 // must declare an output. Graph validation rejects such graphs up front.
 type OutputRequirer interface {
 	RequiresOutput() bool
+}
+
+// DefaultDrainTimeout is how long a stopping source waits for the events it
+// already accepted when the context carries no other value.
+const DefaultDrainTimeout = 10 * time.Second
+
+type drainTimeoutKey struct{}
+
+// WithDrainTimeout returns a context that tells sources how long they may
+// take to drain when they are stopped.
+func WithDrainTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, drainTimeoutKey{}, timeout)
+}
+
+// DrainTimeout returns the drain timeout carried by ctx, or
+// DefaultDrainTimeout.
+func DrainTimeout(ctx context.Context) time.Duration {
+	if timeout, ok := ctx.Value(drainTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+		return timeout
+	}
+	return DefaultDrainTimeout
+}
+
+// WaitDrained waits for a flow to finish after its source was closed, for at
+// most timeout. It reports whether the flow finished in time and logs a
+// warning when it did not: events still in flight are then lost.
+func WaitDrained(done <-chan struct{}, timeout time.Duration, logger *slog.Logger) bool {
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("Flow did not drain in time; events still being processed are lost",
+			slog.Duration("timeout", timeout))
+		return false
+	}
 }

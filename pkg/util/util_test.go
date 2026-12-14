@@ -751,3 +751,16 @@ func TestTemplateFunc_Raw_OutOfRange(t *testing.T) {
 		t.Fatalf("expected error for out-of-range values, got nil")
 	}
 }
+
+// Without a template the body is returned as is, whatever form the input
+// takes. An event used to cause a panic here, which silently stopped the
+// WebSocket node for graphs that set no input_template.
+func TestConvertBody_NoTemplateAcceptsEventsAndStrings(t *testing.T) {
+	ev, _ := streams.NewGenericEvent(context.Background(), []byte("from event"), "", "", nil, nil, 200)
+	for name, in := range map[string]any{"from event": ev, "from string": "from string", "from bytes": []byte("from bytes")} {
+		got, err := util.ConvertBody(in, nil)
+		if err != nil || string(got) != name {
+			t.Errorf("ConvertBody(%T, nil) = %q, %v; want %q", in, got, err, name)
+		}
+	}
+}

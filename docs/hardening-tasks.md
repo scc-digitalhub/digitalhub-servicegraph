@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 
 This list tracks the work that came out of the December 2026 implementation review. It is ordered by phase; each phase states when it is done. Tick an item when its change and its regression test are merged.
 
-- Status: Phases 0, 1 and 2 are implemented and their follow-ups closed, apart from the few items marked open below. Phases 3–5 are not started.
+- Status: Phases 0 to 3 are implemented, apart from the few items marked open below. Phases 4 and 5 are not started.
 - Checks: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...` must pass; CI runs both on every pull request.
 
 ## Phase 0 — Safety net
@@ -133,15 +133,32 @@ Open:
 
 ## Phase 3 — Runtime lifecycle
 
-Done when 200 keep-alive requests reuse one upstream connection and shutdown delivers every acknowledged event. Do Phase 2 first: building the flow once makes all HTTP requests share one stream, which is only correct with ID-based correlation.
+Done when 200 keep-alive requests reuse one upstream connection and shutdown delivers every acknowledged event. Both hold and are tests (`pkg/app/lifecycle_test.go`); a real SIGTERM to the binary with three events in flight wrote all three before exiting with status 0.
 
-- [ ] Build the flow once at start-up and return build errors instead of panicking in `App.GenerateFlow`.
-- [ ] Share HTTP and gRPC clients per node instead of creating them per flow. Today a synchronous request opens new connections to every service.
-- [ ] One context from `main` through sources, nodes and sinks; remove the signal handling inside each source.
-- [ ] Drain in-flight events and flush sinks with a deadline on shutdown. Today acknowledged events are lost in asynchronous mode.
-- [ ] MJPEG and RTSP sources implement `sources.Stoppable` and return when they give up reconnecting, so the process exits instead of idling.
-- [ ] WebSocket node closes its upstream connection when its input closes, so its flow can complete.
-- [ ] Readiness endpoint reflecting source and dependency state; shut the health server down with the app.
+Design decision: request/reply sources keep one flow per request (HTTP) or per connection (WebSocket). What is built once is what the flows share: each service node has a factory (`nodes.Factory`) owning its parsed configuration and its connections. A single shared flow for all HTTP requests was considered and rejected: it would turn `num_instances` (default 1) into a global concurrency limit, serialising requests, and replies of nodes that do not preserve event IDs (the WebSocket node) could no longer be routed to their caller.
+
+- [x] Node resources are built once at start-up and shared by all flows: one HTTP connection pool per HTTP node, one gRPC connection per OpenInference node. 201 requests through two nodes open at most a handful of connections (previously one per node per request) and leave no goroutines behind.
+- [x] Building a flow returns an error instead of panicking (`FlowFactory.GenerateFlow` returns a completion channel and an error). In request/reply mode the request is answered with 502; sources with a single flow build it before they start and fail start-up.
+- [x] One context drives the lifecycle: `Source.Start`/`StartAsync` take a context, the sources install no signal handlers, and `sources.Stoppable` is gone. A second signal terminates the process at once.
+- [x] Stopping drains: the source stops accepting input, closes its flow's input and waits for the flow to finish, which closes and flushes the sinks; then the error sink is flushed. Bounded by `SHUTDOWN_TIMEOUT` (default 10 s).
+- [x] Events of stream sources carry a context that is not cancelled when the source stops, so in-flight events are finished rather than aborted.
+- [x] MJPEG and RTSP sources return when their stream ends or when they give up reconnecting; the application then exits (with an error in the second case) instead of idling. The MJPEG source now resets its retry counter after a session that connected, as the RTSP source did.
+- [x] RTSP source: each session has its own context and waits for its audio flusher, so a reconnect no longer leaves the previous session's flusher emitting stale audio.
+- [x] WebSocket source: on stop it stops reading from clients, delivers the pending results, then closes each connection with a "going away" frame; in asynchronous mode the shared sink is closed and flushed afterwards.
+- [x] WebSocket node closes its session when its input closes (close frame, bounded wait), so its flow completes. It also keeps consuming input after the remote side closed instead of blocking the flow.
+- [x] Readiness endpoint `/ready` (starting, ready, stopping, source not ready); the health server is shut down with the application and a port it cannot bind is logged.
+
+Found during implementation:
+
+- [x] The WebSocket node panicked on every event when no `input_template` was set (`util.ConvertBody` assumed a byte slice), which silently stopped the node. It never worked in a graph without a template.
+- [x] `net/http` treats a connection that was opened but never used as busy for up to 5 s during shutdown; a stop can therefore take that long when clients hold such connections. This is within the default timeout and not changed.
+
+Open:
+
+- [ ] Readiness does not reflect the services the nodes call (no dependency probing).
+- [ ] A WebSocket node's session is opened per flow; the WebSocket source's per-connection flows and the HTTP source's per-request flows therefore open one session each. A node-level setting for a shared session would need the correlation rule that was left out in Phase 2.
+- [ ] Creating a flow per request still costs a few dozen goroutines per request. It is cheap compared with a service call, but a pooled or shared flow could remove it if profiling shows it matters.
+- [ ] OpenTelemetry is still set up inside the HTTP source (Phase 4).
 
 ## Phase 4 — Flow control, resilience and observability
 
@@ -149,7 +166,7 @@ Done when a slow node on a video pipeline keeps latency bounded.
 
 - [ ] Per-edge buffer with an overflow policy: `block`, `drop_oldest` or `drop_newest`.
 - [ ] Per-node timeout (the HTTP node timeout is fixed at 30 s) and circuit breaker.
-- [ ] A panic in a node worker fails the event and keeps the worker; today the worker exits for good.
+- [ ] A panic in a node worker fails the event and keeps the worker; today the worker exits for good (HTTP and OpenInference nodes; the WebSocket node already recovers per element).
 - [ ] Typed stream elements, or checked conversions, in place of unchecked type assertions.
 - [ ] Webhook sink retries; WebSocket sink reconnection.
 - [ ] Per-node Prometheus metrics (events, errors, latency, queue depth).

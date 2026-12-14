@@ -16,9 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"os/signal"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	gortsplib "github.com/bluenviron/gortsplib/v4"
@@ -38,6 +36,7 @@ type RTSPSource struct {
 	factory sources.FlowFactory
 	logger  *slog.Logger
 	input   chan any
+	playing atomic.Bool
 }
 
 // NewRTSPSource creates a new RTSPSource from the supplied Configuration.
@@ -55,82 +54,102 @@ func NewRTSPSource(conf *Configuration) *RTSPSource {
 // Start is not supported: an RTSP stream has no caller to reply to, so the
 // source needs an output sink (see StartAsync). Graph validation rejects such
 // configurations before this is reached.
-func (s *RTSPSource) Start(factory sources.FlowFactory) error {
+func (s *RTSPSource) Start(ctx context.Context, factory sources.FlowFactory) error {
 	return errors.New("rtsp source has no request/reply mode: configure an 'output' or 'outputs' section")
 }
 
-// StartAsync begins reading the RTSP stream and forwarding events to the
-// processing flow. It reconnects automatically on transient failures using
-// exponential back-off. The method blocks until the process receives SIGTERM/SIGINT.
-func (s *RTSPSource) StartAsync(factory sources.FlowFactory, sink streams.Sink) error {
+// StartAsync reads the RTSP stream and feeds its events to the flow until ctx
+// is cancelled, the stream ends, or reconnecting is given up.
+//
+// It reconnects automatically on transient failures using exponential
+// back-off. MaxRetries bounds the number of consecutive reconnect attempts
+// (0 = unlimited); when it is exceeded StartAsync returns an error, so the
+// application stops instead of idling without a stream.
+//
+// In every case the flow's input is then closed and the events already
+// accepted are given the drain timeout to reach the sink.
+func (s *RTSPSource) StartAsync(ctx context.Context, factory sources.FlowFactory, sink streams.Sink) error {
 	s.factory = factory
-	s.input = make(chan any)
+	input := make(chan any)
+	s.input = input
 
-	go func() {
-		factory.GenerateFlow(extension.NewChanSource(s.input), sink)
-	}()
+	// The flow is built first: a failure is returned instead of surfacing
+	// when the first event arrives.
+	flowDone, err := factory.GenerateFlow(extension.NewChanSource(input), sink)
+	if err != nil {
+		return fmt.Errorf("rtsp source: %w", err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	runErr := s.run(ctx, input)
 
-	go func() {
-		defer close(s.input)
-		defer cancel()
+	// Every session has ended (streamMedia waits for its producers): the
+	// input can be closed.
+	close(input)
+	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	return runErr
+}
 
-		initialBackoff := time.Duration(s.Conf.RetryBackoff) * time.Millisecond
-		if initialBackoff <= 0 {
-			initialBackoff = time.Second
+// run keeps the RTSP session alive across transient failures. It returns nil
+// when ctx is cancelled or the stream ends cleanly, and an error when the
+// reconnect attempts are exhausted.
+func (s *RTSPSource) run(ctx context.Context, output chan any) error {
+	initialBackoff := time.Duration(s.Conf.RetryBackoff) * time.Millisecond
+	if initialBackoff <= 0 {
+		initialBackoff = time.Second
+	}
+	backoff := initialBackoff
+	maxRetries := s.Conf.MaxRetries
+	attempt := 0
+
+	for {
+		start := time.Now()
+		err := s.streamMedia(ctx, output)
+		if ctx.Err() != nil {
+			s.logger.Info("Stopping: RTSP session closed")
+			return nil
 		}
-		backoff := initialBackoff
-		maxRetries := s.Conf.MaxRetries
-		attempt := 0
-
-		for {
-			start := time.Now()
-			err := s.streamMedia(ctx, s.input)
-			// If the session was active longer than the initial backoff it clearly connected
-			// successfully; reset retry state so brief disconnects don't exhaust max retries.
-			if time.Since(start) > initialBackoff {
-				attempt = 0
-				backoff = initialBackoff
-			}
-			if err != nil {
-				if errors.Is(err, context.Canceled) {
-					s.logger.Info("RTSP stream cancelled, shutting down")
-					return
-				}
-				if maxRetries > 0 && attempt >= maxRetries {
-					s.logger.Error("Max RTSP reconnect attempts exceeded",
-						slog.Int("attempts", attempt),
-						slog.Any("error", err))
-					return
-				}
-				attempt++
-				s.logger.Warn("RTSP stream error, reconnecting",
-					slog.Any("error", err),
-					slog.Int("attempt", attempt),
-					slog.Duration("backoff", backoff))
-				select {
-				case <-time.After(backoff):
-				case <-ctx.Done():
-					return
-				}
-				backoff = min(backoff*2, 30*time.Second)
-			} else {
-				s.logger.Info("RTSP stream ended cleanly")
-				return
-			}
+		if err == nil {
+			s.logger.Info("RTSP stream ended cleanly")
+			return nil
 		}
-	}()
+		// If the session was active longer than the initial backoff it clearly connected
+		// successfully; reset retry state so brief disconnects don't exhaust max retries.
+		if time.Since(start) > initialBackoff {
+			attempt = 0
+			backoff = initialBackoff
+		}
+		if maxRetries > 0 && attempt >= maxRetries {
+			s.logger.Error("Max RTSP reconnect attempts exceeded",
+				slog.Int("attempts", attempt),
+				slog.Any("error", err))
+			return fmt.Errorf("rtsp source: giving up after %d reconnect attempts: %w", attempt, err)
+		}
+		attempt++
+		s.logger.Warn("RTSP stream error, reconnecting",
+			slog.Any("error", err),
+			slog.Int("attempt", attempt),
+			slog.Duration("backoff", backoff))
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
 
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
-	<-shutdown
-	cancel()
-	return nil
+// Ready implements sources.ReadinessReporter: the source is ready while an
+// RTSP session is playing.
+func (s *RTSPSource) Ready() bool {
+	return s.playing.Load()
 }
 
 // streamMedia establishes an RTSP session, sets up the configured track, and
 // streams data until the context is cancelled or the server closes the session.
+//
+// When it returns nothing writes to output any more: the session's context is
+// cancelled, the client is closed (which waits for its packet callbacks) and
+// the audio flusher has exited.
 func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 	s.logger.Info("Connecting to RTSP stream", slog.String("url", s.Conf.URL))
 
@@ -144,6 +163,11 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 		return fmt.Errorf("starting RTSP client: %w", err)
 	}
 	defer c.Close()
+	// The session context ends with this session, not with the source: it
+	// releases the producers of this session only. (Deferred after Close, so
+	// it is cancelled first and callbacks blocked on a send let go.)
+	sessCtx, endSession := context.WithCancel(ctx)
+	defer endSession()
 
 	desc, _, err := c.Describe(u)
 	if err != nil {
@@ -152,13 +176,15 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 
 	switch s.Conf.MediaType {
 	case MediaTypeVideo:
-		if err := setupVideoTrack(ctx, s.Conf, c, desc, output, s.logger); err != nil {
+		if err := setupVideoTrack(sessCtx, s.Conf, c, desc, output, s.logger); err != nil {
 			return err
 		}
 		if _, err := c.Play(nil); err != nil {
 			return fmt.Errorf("starting RTSP play: %w", err)
 		}
 		s.logger.Info("RTSP video play started")
+		s.playing.Store(true)
+		defer s.playing.Store(false)
 		return s.waitForEnd(ctx, c)
 	case MediaTypeAudio:
 		buf := newAudioBuffer(s.Conf.AudioMaxSize)
@@ -170,8 +196,13 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 			return fmt.Errorf("starting RTSP play: %w", err)
 		}
 		s.logger.Info("RTSP audio play started")
-		startAudioFlusher(ctx, s.Conf, buf, audioFmt, output)
-		return s.waitForEnd(ctx, c)
+		s.playing.Store(true)
+		defer s.playing.Store(false)
+		flusherDone := startAudioFlusher(sessCtx, s.Conf, buf, audioFmt, output)
+		err = s.waitForEnd(ctx, c)
+		endSession()
+		<-flusherDone
+		return err
 	default:
 		return fmt.Errorf("unknown media_type %q", s.Conf.MediaType)
 	}
