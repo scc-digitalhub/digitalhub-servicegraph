@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Data transformation in the service graph: design
 
-- Status: phases 1 and 2 are implemented; phases 3 to 5 are not started. Written 15 December 2026.
+- Status: phases 1 to 4 are implemented, apart from one example of phase 3 (see [Tasks](#tasks)); phase 5 is scheduled by demand. Written 15 December 2026.
 - Scope: how a graph converts data between services (JSON reshaping, image and audio conversion, tensor preparation) without calling a service for it.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -203,19 +203,26 @@ output_expr: |
 
 ### 3. The `media` node: image operations
 
-A `media` node (`type: service`, `kind: media`) applies an ordered list of operations to the event's main part. Each operation is a Go function registered in a catalog with its accepted input type, its output type and a parameter schema. The list is validated at start-up: unknown operation, wrong parameter, or an operation that cannot follow the previous one.
+A `media` node (`type: service`, `kind: media`) applies an ordered list of operations to one value. Each operation is a Go function registered in a catalog (`pkg/nodes/media`) with the kinds of value it accepts, the kind it produces, and a strict parameter schema. The list is validated at start-up: unknown operation, unknown parameter, or an operation that cannot follow the previous one.
+
+| Key of the spec | Meaning |
+|---|---|
+| `ops` | The operations, in order: a name (`decode`) or a map with one key, the name, whose value holds the parameters |
+| `input` | Expression giving the value the operations start from (`parts.image`). Default: the content of the event |
+| `output_part` | Store the result as this named part and leave the content alone. Default: the result becomes the content |
+| `num_instances` | Workers |
 
 | Operation | Input → output | Parameters |
 |---|---|---|
-| `decode` | bytes → image | `mode`: `rgb`, `gray`. Implicit when an operation needs an image and gets bytes |
-| `encode` | image → bytes | `format`: `jpeg`, `png`; `quality` |
+| `decode` | bytes → image | — (implicit when an operation needs an image and gets bytes) |
+| `encode` | image → image | `format`: `jpeg`, `png`; `quality` |
 | `crop` | image → image or list of images | `box`, or `boxes` (dynamic); `format`: `xyxy`, `xywh`; `normalized` |
 | `resize` | image → image | `width`, `height`; `mode`: `stretch`, `fit`, `fill`, `letterbox` (with `pad_color`); `interpolation`: `nearest`, `bilinear`, `bicubic` |
-| `color` | image → image | `to`: `rgb`, `bgr`, `gray` |
-| `blur`, `pixelate` | image → image | `regions` (dynamic; whole image when omitted); `radius` or `block` |
+| `color` | image → image | `to`: `gray`, `rgb` (the order of the channels of a tensor is a parameter of `to_tensor`) |
+| `blur`, `pixelate` | image → image | `regions` (dynamic; whole image when omitted); `sigma` or `kernel`; `block` |
 | `draw_boxes` | image → image | `boxes`, `labels` (dynamic); `color`, `thickness` |
-| `to_tensor` | image or list of images → tensor | `name`, `dtype` (`UINT8`, `FP16`, `FP32`), `layout` (`NCHW`, `NHWC`, `CHW`, `HWC`), `scale`, `mean`, `std` |
-| `from_tensor` | tensor → image | `layout`, `scale` |
+| `to_tensor` | image or list of images → tensor | `name`, `dtype` (`UINT8`, `FP16`, `FP32`), `layout` (`NCHW`, `NHWC`, `CHW`, `HWC`), `order` (`rgb`, `bgr`, `gray`), `scale`, `mean`, `std` |
+| `from_tensor` | tensor → image | `layout`, `order`, `scale` |
 
 Example: crop the detections, prepare a batch for a classifier served over Open Inference. This replaces `image_crop_server.py` and the preprocessing in the classifier.
 
@@ -225,11 +232,11 @@ Example: crop the detections, prepare a batch for a classifier served over Open 
   config:
     kind: "media"
     spec:
-      input: "parts.image"                      # default: the main part
+      input: 'parts.image'
       ops:
         - crop:
-            boxes: "body.detections.filter(d, d.score > 0.5).map(d, d.bbox)"
-        - resize: { width: 224, height: 224, interpolation: "bilinear" }
+            boxes: 'body.detections.filter(d, d.score > 0.5).map(d, d.box)'
+        - resize: {width: 224, height: 224, interpolation: "bilinear"}
         - to_tensor:
             name: "input__0"
             dtype: "FP32"
@@ -242,34 +249,38 @@ Example: crop the detections, prepare a batch for a classifier served over Open 
 
 Decisions:
 
-- **A list of crops stays one event.** `crop` with `boxes` yields a list of images, and `to_tensor` turns it into one batched tensor. This keeps the one-request-one-reply contract of synchronous sources. Fanning out into one event per crop, and gathering the results, interacts with event correlation and is deferred (see [Roadmap](#roadmap), phase 5).
-- **Pure Go by default**: the standard `image`, `image/jpeg` and `image/png` packages and `golang.org/x/image/draw` for scaling. Blur, pixelate, drawing and tensor conversion are small loops written in the project.
-- **An optional build tag for libjpeg-turbo**, following the existing `openh264` tag, only if the phase 2 benchmark shows JPEG decoding to be the bottleneck. Turbo also decodes at reduced size (1/2, 1/4, 1/8), which makes downscaling a 1080p frame for a model much cheaper.
-- **The node is CPU-bound.** It runs on the existing worker pool (`num_instances`) behind the existing node queue, so the overflow policies for live streams apply as they do to service nodes.
+- **Dynamic parameters are expressions when they are strings.** `boxes`, `box`, `regions` and `labels` take a literal value or, as a string, a CEL expression over the event, compiled at start-up. All the expressions of a node share the event's variables, so its body is decoded once.
+- **A list of crops stays one event.** `crop` with `boxes` yields a list part (`payload.List`); the image operations after it work on each element, and `to_tensor` turns it into one batched tensor. This keeps the one-request-one-reply contract of synchronous sources. Fanning out into one event per crop, and gathering the results, interacts with event correlation and is deferred (see [Roadmap](#roadmap), phase 5).
+- **Cropping copies nothing.** A crop is a view of the image it was cut from (a sub-image), and resizing reads the source in whatever form it has. A decoded video frame goes through `crop`, `resize` and `to_tensor` without being converted as a whole or encoded.
+- **Pure Go**: the standard `image`, `image/jpeg` and `image/png` packages and `golang.org/x/image/draw` for scaling (its bilinear and bicubic scalers take every source pixel into account when reducing, as Pillow does). Blur, pixelate, drawing and tensor conversion are small loops written in the project.
+- **Failures are errors of the event**: an operation that cannot work on what an event holds (bytes that are not an image, a box outside the image, crops of different sizes in one batch) makes the event an error with status 422 naming the node and the operation.
+- **The node is CPU-bound.** It runs on the existing worker pool (`num_instances`) behind the existing node queue, so the overflow policies for live streams apply as they do to service nodes. It has the node metrics and a tracing span of the service nodes.
 
 ### 4. Audio operations
 
-The RTSP source already delivers little-endian linear PCM with its format in headers. Audio operations live in the same `media` node and catalog.
+The RTSP source delivers little-endian linear PCM as an audio part that knows its format. Audio operations live in the same `media` node and catalog.
 
 | Operation | Purpose | Notes |
 |---|---|---|
-| `pcm` | Sample format (`s16`, `f32`) and channel mix-down (`mono`) | Loops |
-| `resample` | Change the sample rate (for example 8 kHz G.711 to 16 kHz) | Polyphase windowed-sinc filter in pure Go |
-| `pad_or_trim` | Fixed-length input (Whisper's 30 s) | |
-| `vad` | Drop chunks without speech | Energy threshold with minimum speech duration. Emits nothing for a silent chunk, so it is allowed only in asynchronous graphs |
+| `pcm` | Sample format (`s16`, `f32`) and channel mix-down (`mono`) | Loops; 8, 16, 24 and 32-bit integers and 32-bit floats are read |
+| `resample` | Change the sample rate (for example 8 kHz G.711 to 16 kHz) | Polyphase Kaiser-windowed sinc in pure Go, with the filter of `scipy.signal.resample_poly`. Each event is resampled on its own |
+| `pad_or_trim` | Fixed-length input (Whisper's 30 s) | `seconds` or `samples` |
+| `vad` | Drop chunks without speech | Level per frame against a threshold, with a minimum amount of speech. The node emits nothing for a dropped chunk |
 | `wav` | Wrap PCM in a WAV container for services that expect a file | 44-byte header |
-| `to_tensor` | PCM to tensor | Shared with images |
+| `to_tensor` | PCM to tensor | `FP32` in [-1, 1] or `INT16`; shape `[frames]` or `[frames, channels]` |
 | `log_mel` | Spectrogram features | Deferred: needed only when audio models are called with raw tensors, and must match the Python reference numerically |
 
 ```yaml
 kind: "media"
 spec:
   ops:
-    - pcm: { format: "f32", channels: "mono" }
-    - resample: { rate: 16000 }
-    - vad: { threshold_db: -40, min_speech_ms: 300 }
-    - to_tensor: { name: "audio", dtype: "FP32" }
+    - resample: {rate: 16000}
+    - vad: {threshold_db: -40, min_speech_ms: 300}
 ```
+
+A node that may drop events cannot be used where every event must be answered. A node plugin declares it (`nodes.EventDropper`), and the application refuses, at start-up, such a node in a graph that replies to its caller (no output) and in the branch of an ensemble.
+
+When the result of a node is audio, the `X-Audio-*` headers of the event are updated with its format: a service that reads the sample rate from the headers reads the new one.
 
 ### 5. Custom code
 
@@ -451,28 +462,65 @@ How it was measured, and its limits:
 
 Done when the `label_replacement` example runs without `image_crop_server.py`, and the `video-anonymization` example blurs faces in the graph, with its service reduced to returning face boxes. Output images match the Python ones within a stated tolerance.
 
-- [ ] Operation catalog: registration, parameter schema, input and output types, start-up validation of an operation list. (M)
-- [ ] `media` node: configuration, worker pool, node queue, metrics and tracing consistent with service nodes; registered in the kind check. (M)
-- [ ] Dynamic parameters: CEL expressions for operation parameters, compiled at start-up. (S)
-- [ ] `decode`, `encode`, `color`. (S)
-- [ ] `crop` with `box` and `boxes`, `xyxy` and `xywh`, normalized coordinates, clamping to the image. (S)
-- [ ] `resize` with the four modes and three interpolations. (M)
-- [ ] `to_tensor` and `from_tensor`: dtypes, layouts, scale, mean and std, batching a list of images. (M)
-- [ ] `blur`, `pixelate`, `draw_boxes`. (M)
-- [ ] Parity tests against reference images and tensors produced by Pillow, OpenCV and torchvision, checked in as test data with the script that generates them. (M)
-- [ ] Rewrite `label_replacement` and `object_detection_workflow` to use the `media` node, and `video-anonymization` to blur in the graph; update their READMEs and compose files. (M)
-- [ ] README: "Media node" section with the operation reference. (S)
+Implemented on 15 December 2026, apart from the last item. The code is in `pkg/nodes/media`; the README has a "Media Node" section.
+
+- [x] Operation catalog: registration, parameter schema, input and output kinds, start-up validation of an operation list. (M)
+- [x] `media` node: configuration (`ops`, `input`, `output_part`, `num_instances`), worker pool, metrics and tracing consistent with service nodes; registered in the kind check. (M)
+- [x] Dynamic parameters: CEL expressions for `box`, `boxes`, `regions` and `labels`, compiled at start-up. (S)
+- [x] List part (`payload.List`): the crops of an image as one value, a list in expressions, a JSON array of base64 strings when serialized. (S, added)
+- [x] `decode`, `encode`, `color`. (S)
+- [x] `crop` with `box` and `boxes`, `xyxy` and `xywh`, boxes as lists or maps, normalized coordinates, cutting to the image. (S)
+- [x] `resize` with the four modes and three interpolations. (M)
+- [x] `to_tensor` and `from_tensor`: dtypes, layouts, channel order, scale, mean and std, batching a list of images. (M)
+- [x] `blur`, `pixelate`, `draw_boxes`. (M)
+- [x] Parity tests against reference images and tensors produced by Pillow, OpenCV and torchvision, checked in as test data with the script that generates them (`pkg/nodes/media/testdata`). Results below. (M)
+- [x] `label_replacement`: `pipeline-media.yaml`, without the crop service. `video-anonymization`: `anonymization-pipeline-media.yaml`, with the blurring in the graph; the service gained a `/faces` endpoint that returns the face boxes. Both run against their services; results below. The READMEs describe them. The Compose files are unchanged: the other pipelines of the examples still use every service. (M)
+- [x] README: "Media Node" section with the operation reference. (S)
+- [ ] `object_detection_workflow` with the media node. Not done: its crop service also writes the crops to files, which is the point of that example and which the media node does not do.
+
+Parity with the Python libraries, on a 96×64 test picture with gradients, hard edges and noise (largest and mean difference per pixel value, out of 255; `pkg/nodes/media/parity_test.go`):
+
+| Operation | Reference | Largest | Mean |
+|---|---|---|---|
+| `crop` | Pillow `crop` | 0 | 0 |
+| `resize`, bilinear, down and up | Pillow `resize` | 1 | 0.36 |
+| `resize`, bicubic, down / up | Pillow `resize` | 3 / 10 | 0.32 |
+| `resize`, nearest, down | Pillow `resize` | 0 | 0 |
+| `resize`, nearest, up | Pillow `resize` | 205 | 2.5 |
+| `color: gray` | OpenCV `cvtColor` | 1 | 0.15 |
+| `blur` (`kernel: 21`; `kernel: 19, sigma: 3`) | OpenCV `GaussianBlur` | 1 | 0.12 |
+| `blur` of a region (`kernel: 51`) | OpenCV `GaussianBlur` on the region | 2 | 0.04 |
+| `pixelate` (`block: 8`) | OpenCV area resize down, nearest up | 1 | 0.01 |
+| `to_tensor` with scale, mean, std | torchvision `ToTensor` + `Normalize` | 5·10⁻⁷ | 1·10⁻⁷ |
+| `to_tensor`, `order: bgr`, mean | OpenCV `blobFromImage` | 0 | 0 |
+| `resize` + `to_tensor` | torchvision `Resize` + `ToTensor` + `Normalize` | 0.018 (one level) | 0.005 |
+| JPEG decoding | Pillow (libjpeg) | 97 | 4.5 |
+
+- Enlarging with the nearest pixel, the two libraries pick a different neighbour for pixels that fall exactly between two: a few pixels differ completely.
+- JPEG decoding is the one real difference. libjpeg interpolates the colour planes of a JPEG, which have half the resolution; the Go decoder repeats their samples. The test picture, with hard colour edges and noise, is a hard case. On the crops of a photograph (below) the mean difference is under one level.
+
+The examples, run against their services in containers (linux/arm64):
+
+- **`label_replacement`, `pipeline-media.yaml`** (it calls the detector and the classifier only): the same four detections, boxes and breed labels as `pipeline-expr.yaml`. The classification scores differ in the third decimal (0.9805 against 0.9802, for instance). The crops the media node cuts, compared with those of the crop service for the same boxes, pixel by pixel after decoding: mean difference 0.64 to 0.83 levels, 99th percentile 3 to 5, largest 18. **Stated tolerance: a mean difference under one level out of 255.**
+- **`video-anonymization`, `anonymization-pipeline-media.yaml`**: on a frame of the sample video with a detected face, the frame blurred by the graph against the one blurred by the service: mean difference 0.28 over the frame and 0.44 in the face region (largest 3) when both are encoded at JPEG quality 95; 1.35 and 1.00 at the pipeline's default quality of 80. The face region is changed by the blurring by 16.3 levels on average in both. The pipeline with the MJPEG source and sink served 36 frames in 6 seconds without errors.
 
 ### Phase 4 — Audio operations
 
 Done when the `asr` example, with go2rtc reconfigured to serve G.711 at 8 kHz instead of 16 kHz PCM, feeds Whisper with audio resampled in the graph, and silent chunks are not sent.
 
-- [ ] `pcm`: sample format conversion and mono mix-down. (S)
-- [ ] `resample`: polyphase windowed-sinc; tests against reference output of a Python resampler, with a stated error bound. (M)
-- [ ] `pad_or_trim`, `wav`. (S)
-- [ ] `vad`: energy threshold with minimum speech duration; rejected at start-up in synchronous graphs. (S)
-- [ ] `to_tensor` for audio. (S)
-- [ ] Update the `asr` example and README. (S)
+Implemented on 15 December 2026.
+
+- [x] `pcm`: sample format conversion and mono mix-down. (S)
+- [x] `resample`: polyphase windowed-sinc; tests against the output of `scipy.signal.resample_poly`, checked in as test data. Largest difference over four conversions (8 kHz and 48 kHz and 44.1 kHz to 16 kHz, 8 kHz to 48 kHz): none at 32-bit float precision. (M)
+- [x] `pad_or_trim`, `wav`. (S)
+- [x] `vad`: level threshold with a minimum amount of speech; a node with it is refused at start-up in a graph that replies to its caller and in an ensemble branch. (S)
+- [x] `to_tensor` for audio. (S)
+- [x] `asr` example: `pipeline_media.yaml` and two more streams in the go2rtc configuration (`telephone`: the recording as G.711 A-law at 8 kHz; `silence`). README updated. The existing `pipeline_http.yaml` and its stream are unchanged. (S)
+
+The example, run against its services in containers:
+
+- **`telephone` stream:** the source reports G.711 A-law at 8 kHz; every five-second chunk reaches Whisper as 160 000 bytes (five seconds at 16 kHz, 16-bit) and is transcribed (the recording is the German fable of the north wind and the sun).
+- **`silence` stream:** in 22 seconds no event leaves the graph and the service receives no request. With the `vad` operation removed, the same stream produces a request, and an empty transcription, every five seconds.
 
 ### Phase 5 — By demand
 

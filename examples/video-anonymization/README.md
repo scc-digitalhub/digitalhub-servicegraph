@@ -97,6 +97,16 @@ curl http://localhost:8000/health
 
 3. Open http://localhost:7777/stream in a browser.
 
+#### Blurring in the graph
+
+`anonymization-pipeline-media.yaml` moves the blurring from the service into the graph. The service is only asked where the faces are (`POST /faces`); a [media node](../../README.md#media-node) blurs them in the frame the source produced, which travels through the graph as a [named part](../../README.md#images-audio-and-tensors):
+
+```bash
+../../servicegraph anonymization-pipeline-media.yaml
+```
+
+The stream at http://localhost:7777/stream looks the same. The frame is no longer sent back by the service, and the blurring can be changed in the pipeline file (`blur` to `pixelate`, another `kernel`) without touching the service. On a frame of the sample video the result differs from the service's own by less than half a level out of 255 per pixel value on average, at the same JPEG quality. The pipeline encodes its frames at quality 80, the service at 95: add `- encode: {quality: 95}` after the `blur` operation to match it.
+
 #### Option 2: Anonymization service with Make
 
 1. Set up and start the service locally (it uses the DNN face detector if `make setup` downloaded its models):
@@ -319,6 +329,23 @@ Health check endpoint.
 {
   "status": "healthy",
   "detector": "dnn"  // or "haar"
+}
+```
+
+#### `POST /faces`
+Find the faces in the provided image, without changing it.
+
+**Request**:
+- Body: Image bytes (JPEG/PNG)
+
+**Response**:
+```json
+{
+  "faces": [[283, 280, 57, 57]],  // [x, y, width, height] of every face, in pixels
+  "faces_detected": 1,
+  "width": 960,
+  "height": 540,
+  "status": "success"
 }
 ```
 

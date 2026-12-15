@@ -15,6 +15,7 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 // Content types of the bodies expressions produce.
@@ -99,6 +100,25 @@ func resultPart(value ref.Val) (streams.Part, bool) {
 	}
 	if part, ok := value.(partValue); ok {
 		return part.part, true
+	}
+	// A list made only of parts is a list part: it stays typed, so that a
+	// later node can still work on its elements.
+	if list, ok := value.(traits.Lister); ok {
+		if _, isString := value.(types.String); isString {
+			return nil, false
+		}
+		var items []streams.Part
+		it := list.Iterator()
+		for it.HasNext() == types.True {
+			element, isPart := it.Next().(partValue)
+			if !isPart {
+				return nil, false
+			}
+			items = append(items, element.part)
+		}
+		if len(items) > 0 {
+			return payload.NewList(items), true
+		}
 	}
 	return nil, false
 }

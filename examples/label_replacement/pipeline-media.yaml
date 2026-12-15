@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The same result as pipeline.yaml without the image-cropper service: the
+# graph keeps the picture, crops the detections itself with a media node, and
+# sends the crops to the classifier (see "Media Node" in the main README).
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    read_timeout: 10
+
+flow:
+  type: "sequence"
+  name: "object-detection-workflow"
+  nodes:
+    # Remember the picture: the detector answers with JSON, and the picture is
+    # needed again after it.
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    - type: "service"
+      name: "object-detection"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8081/detect"
+          method: "POST"
+          headers:
+            Content-Type: "image/jpeg"
+          num_instances: 2
+
+    # Cut every detected object out of the picture. The crops are stored next
+    # to the detections, as the named part "crops".
+    - type: "service"
+      name: "crop"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - crop:
+                boxes: 'body.detections.map(d, d.box)'
+            - encode: {quality: 95}
+          output_part: "crops"
+          num_instances: 2
+
+    - type: "service"
+      name: "dog-breed-classifier"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8083/predict"
+          method: "POST"
+          params:
+            top_k: "3"
+          num_instances: 2
+          input_expr: |
+            {
+              "images_b64": parts.crops,
+              "detections": body.detections.transformList(i, d, merge(d, {"index": i})),
+              "original_image_b64": parts.image
+            }
+
+output:
+  kind: "stdout"
+
+error:
+  kind: "errorlog"

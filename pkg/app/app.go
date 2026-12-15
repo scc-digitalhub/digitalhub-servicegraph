@@ -349,7 +349,39 @@ func validateGraph(graph *model.Graph) error {
 	if err := applyExpressionSettings(graph); err != nil {
 		return err
 	}
-	return validateNode(graph.Flow)
+	if err := validateNode(graph.Flow); err != nil {
+		return err
+	}
+	replies := graph.Output == nil && len(graph.Outputs) == 0
+	return validateDroppingNodes(graph.Flow, replies, false)
+}
+
+// validateDroppingNodes refuses the nodes that may drop events (see
+// nodes.EventDropper) where every event must be answered: in a graph that
+// replies to its caller, which would be left waiting, and in the branch of
+// an ensemble, which would wait for a result that never comes. The nodes
+// themselves were validated before.
+func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error {
+	if node.Type == model.Service {
+		plugin, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
+		if err != nil {
+			return err
+		}
+		if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
+			switch {
+			case insideEnsemble:
+				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble, which needs a result from every branch", node.Name)
+			case replies:
+				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Name)
+			}
+		}
+	}
+	for i := range node.Nodes {
+		if err := validateDroppingNodes(&node.Nodes[i], replies, insideEnsemble || node.Type == model.Ensemble); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // applyExpressionSettings validates the graph's expression settings and makes

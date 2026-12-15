@@ -98,6 +98,15 @@ func (f *converterFactory) NewFlow(ctx context.Context) (streams.Flow, error) {
 }
 func (f *converterFactory) Close() error { return nil }
 
+// EventDropper is an optional capability of a node plugin: DropsEvents
+// reports whether a node with the given configuration may emit nothing for
+// an event it receives (a media node that drops audio without speech). Such
+// a node cannot be used where every event must be answered: in a graph that
+// replies to its caller, and in the branch of an ensemble.
+type EventDropper interface {
+	DropsEvents(spec *model.NodeConfig) bool
+}
+
 type Validator interface {
 	// Validate checks the node configuration for correctness without building
 	// the full Flow.

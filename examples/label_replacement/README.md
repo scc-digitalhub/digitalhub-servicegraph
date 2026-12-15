@@ -61,6 +61,16 @@ The detector image is configured for CPU-only PyTorch wheels, so Docker should n
 
 The services receive and return the same data with either file.
 
+### Without the crop service
+
+`pipeline-media.yaml` gives the same result without calling the `image-cropper` service. The graph keeps the picture as a [named part](../../README.md#images-audio-and-tensors) while the detector works on it, cuts the detected objects out itself with a [media node](../../README.md#media-node), and sends the crops to the classifier next to the detections:
+
+```sh
+./servicegraph examples/label_replacement/pipeline-media.yaml
+```
+
+The detections, their boxes and the breed labels are the same as with `pipeline.yaml`. The classification scores differ in the third decimal: the crops are cut from the picture as the Go JPEG decoder reads it, which differs from Pillow's reading by less than one level out of 255 per pixel value on average. The `image-cropper` container may be left out (`docker compose up object-detection dog-breed-classifier`).
+
 ## What to expect
 
 `curl` prints `ack`: the pipeline has an `output` section, so the request is acknowledged and the result goes to the terminal where Service Graph runs. A second or two later it prints the classifier's response (shortened here):

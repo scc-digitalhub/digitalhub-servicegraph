@@ -79,6 +79,18 @@ Event Body: transcription: "{\"transcription\": \" Eins stritten sich Nordwind u
   ./servicegraph examples/asr/pipeline_http.yaml input.audio_chunk_size=64000
   ```
 
+- **Telephone-quality audio, and only when someone speaks.** Many cameras and all telephone lines carry G.711 audio at 8 kHz, and Whisper takes 16 kHz. `pipeline_media.yaml` reads the same recording from the `telephone` stream, which has that format, and puts a [media node](../../README.md#media-node) in front of the service: it resamples every five-second chunk to 16 kHz and drops the chunks without speech.
+
+  ```sh
+  ./servicegraph examples/asr/pipeline_media.yaml
+  ```
+
+  The transcription arrives as before, five seconds at a time. With the `silence` stream nothing is printed, and the service is not called at all:
+
+  ```sh
+  STREAM=silence ./servicegraph examples/asr/pipeline_media.yaml
+  ```
+
 - **Send results elsewhere.** Replace the `stdout` output with a `webhook` or `file` sink (see the main [README](../../README.md#sinks)).
 - **Use your own audio.** Put a file next to `male_0_kmh.mp3` and change the stream in [`go2rtc/go2rtc.yaml`](go2rtc/go2rtc.yaml), or point `input.url` at any RTSP server that offers LPCM or G.711 audio.
 

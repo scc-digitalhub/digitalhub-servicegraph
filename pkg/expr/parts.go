@@ -47,8 +47,17 @@ var (
 	_ traits.FieldTester = partValue{}
 )
 
-// newPartValue returns part as a CEL value.
+// newPartValue returns part as a CEL value. A list of parts (the crops of
+// an image, say) is a CEL list of its elements.
 func newPartValue(part streams.Part) ref.Val {
+	if list, ok := part.(*payload.List); ok {
+		items := list.Items()
+		values := make([]ref.Val, len(items))
+		for i, item := range items {
+			values[i] = newPartValue(item)
+		}
+		return types.NewRefValList(types.DefaultTypeAdapter, values)
+	}
 	return partValue{part: part}
 }
 

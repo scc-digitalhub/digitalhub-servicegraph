@@ -453,7 +453,7 @@ Applies a specific service transformation (e.g., HTTP call, WebSocket message).
 - `type`: "service"
 - `name` (string): Optional node name
 - `config`:
-  - `kind` (string): Service type ("http", "websocket", "openinference", "transform")
+  - `kind` (string): Service type ("http", "websocket", "openinference", "transform", "media")
   - `spec`: Service-specific configuration
 
 #### HTTP Service
@@ -623,9 +623,99 @@ At least one of `expr`, `headers` and `parts` is required. Content that is an im
         X-Detections: 'size(body.detections)'
 ```
 
+#### Media Node
+Works on images and audio without calling a service: crop, resize, blur, conversion to a tensor, resampling and so on. It replaces the services that exist only to prepare data for a model or to cut, blur or convert what a model returned.
+
+A node applies a list of **operations**, in order, to one value: by default the content of the event. The operations are native code. What changes from event to event, such as the boxes to crop, is given as [expressions](#expressions).
+
+**Spec Configuration:**
+- `ops` ([]): The operations. An element is the name of an operation without parameters (`decode`) or a map with one key, the name, whose value holds the parameters (`resize: {width: 224, height: 224}`).
+- `input` (string): Expression giving the value the operations work on, for example a [named part](#images-audio-and-tensors) (`parts.image`) or an image inside a JSON body (`base64.decode(body.image_b64)`). Omitted: the content of the event.
+- `output_part` (string): Store the result as the named part of this name and leave the content of the event as it is. Omitted: the result becomes the content of the event.
+- `num_instances` (int): Number of events processed in parallel (default: 1, which also keeps events in order)
+
+The list is checked when the application starts: an unknown operation or parameter, or an operation that cannot follow the one before (a crop after a conversion to a tensor), stops it. An operation that fails for an event (a picture that cannot be decoded, a box outside the picture) makes that event an error with status 422 that names the node and the operation.
+
+Example: cut the detected objects out of a picture, bring them to one size and make the batch tensor a classifier takes.
+
+```yaml
+- type: "service"
+  name: "crops-to-tensor"
+  config:
+    kind: "media"
+    spec:
+      input: 'parts.image'
+      ops:
+        - crop:
+            boxes: 'body.detections.filter(d, d.score > 0.5).map(d, d.box)'
+        - resize: {width: 224, height: 224}
+        - to_tensor:
+            name: "input__0"
+            scale: 0.00392156862745098        # 1/255
+            mean: [0.485, 0.456, 0.406]
+            std: [0.229, 0.224, 0.225]
+      num_instances: 4
+```
+
+The result, a tensor named `input__0` of shape `[N, 3, 224, 224]`, is the content of the event, and an [OpenInference node](#openinference-node) after it sends it to the model input of that name as it is.
+
+##### Image operations
+
+An image operation takes an image, or a list of images (it then works on each). Bytes that encode an image (JPEG, PNG) are decoded when an operation needs the pixels.
+
+| Operation | Parameters | Result |
+|---|---|---|
+| `decode` | — | The image, decoded. Rarely needed: it reports bytes that are not an image here instead of at the first operation that needs the pixels. |
+| `encode` | `format`: `jpeg` (default) or `png`; `quality`: 1–100 for JPEG (default 80) | The image in that format |
+| `crop` | `box`, or `boxes`; `format`; `normalized` | With `box`, one image; with `boxes`, a list of images, one per box |
+| `resize` | `width`, `height` (one may be omitted and then follows from the other); `mode`; `interpolation`: `bilinear` (default), `nearest`, `bicubic`; `pad_color`: `[r, g, b]` | The image at the new size |
+| `color` | `to`: `gray` or `rgb` | The image in gray, or in colour |
+| `blur` | `sigma` (pixels) or `kernel` (odd size, as in OpenCV); `regions`; `format`; `normalized` | The image with the regions (default: all of it) blurred |
+| `pixelate` | `block`: size of the blocks (default 16); `regions`; `format`; `normalized` | The image with the regions (default: all of it) in blocks of one colour |
+| `draw_boxes` | `boxes`; `labels`: one text per box; `color`: `[r, g, b]` (default green); `thickness` (default 2); `format`; `normalized` | The image with the boxes outlined and labelled |
+| `to_tensor` | `name`; `dtype`: `FP32` (default), `FP16`, `UINT8`; `layout`: `NCHW` (default), `NHWC`, `CHW`, `HWC`; `order`: `rgb` (default), `bgr`, `gray`; `scale`; `mean`; `std` | A tensor |
+| `from_tensor` | `layout`; `order`: `rgb` (default) or `bgr`; `scale` | The image a tensor holds (the output of a model that produces a picture) |
+
+- **Boxes** (`box`, `boxes`, `regions`) are given literally or, as a string, as an expression: `boxes: 'body.detections.map(d, d.box)'`. A box is a list of four numbers, `[left, top, right, bottom]` (`format: xyxy`, the default) or `[left, top, width, height]` (`format: xywh`), or a map with the keys `xmin, ymin, xmax, ymax`, `x1, y1, x2, y2` or `x, y, width, height`. With `normalized: true` the numbers are fractions of the size of the image. A box is cut to the image; one that lies outside it is an error for `crop` and is ignored by the others.
+- **`resize` modes** for an image of another shape than `width` × `height`: `stretch` (default) distorts it; `fit` makes it as large as fits inside; `fill` makes it cover the size and cuts what sticks out; `letterbox` fits it and pads to the size with `pad_color` (default black).
+- **`to_tensor`** computes `(pixel × scale − mean) / std` per channel, with pixel values from 0 to 255: `scale: 0.00392156862745098` (1/255) gives what torchvision's `ToTensor` gives, and `mean`/`std` what its `Normalize` does. `scale` defaults to 1. A `UINT8` tensor holds the pixel values as they are. With a layout that starts with `N` the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first).
+- **`blur`** blurs each region on its own, so nothing outside a region bleeds into it. With `kernel` and no `sigma` the strength is the one OpenCV derives from the kernel size: `kernel: 51` is `cv2.GaussianBlur(roi, (51, 51), 0)`.
+
+A list of images is serialized as a JSON array of base64 strings, and in an expression it is a list: `{"images_b64": parts.crops}`.
+
+The operations give what Pillow, OpenCV and torchvision give for the same input: cropping and the conversion to a tensor exactly, resizing, blurring and gray conversion within one or two levels out of 255 per pixel value. Decoding a JPEG differs slightly more from libjpeg, where colours change sharply (on photographs less than one level on average).
+
+##### Audio operations
+
+Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which knows its sample rate, sample size and channels.
+
+| Operation | Parameters | Result |
+|---|---|---|
+| `resample` | `rate`: the sample rate to produce, in Hz | The audio at that rate |
+| `pcm` | `format`: `s16` (16-bit integers) or `f32` (32-bit floats from −1 to 1); `channels`: `mono` | The audio in that sample format, or mixed down to one channel |
+| `pad_or_trim` | `seconds`, or `samples` | The audio at exactly that length: cut, or padded with silence |
+| `vad` | `threshold_db` (default −40); `min_speech_ms` (default 200); `frame_ms` (default 20) | The audio as it is, **or nothing**: audio with less speech than `min_speech_ms` is dropped |
+| `wav` | — | The audio as a WAV file (bytes), for a service that expects one |
+| `to_tensor` | `name`; `dtype`: `FP32` (default; samples from −1 to 1) or `INT16` | A tensor of shape `[frames]`, or `[frames, channels]` |
+
+- **`resample`** uses a polyphase filter and gives the result of `scipy.signal.resample_poly`. Every event is resampled on its own, with silence assumed before and after it.
+- **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`) or an ensemble branch that contains one.
+- When the result is audio, the `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth` and `X-Audio-Channels` headers of the event follow it.
+
+```yaml
+- type: "service"
+  name: "speech"
+  config:
+    kind: "media"
+    spec:
+      ops:
+        - resample: {rate: 16000}       # telephone audio (8 kHz) to what a speech model takes
+        - vad: {threshold_db: -40, min_speech_ms: 300}
+```
+
 ## Expressions
 
-Expressions compute values from events: the condition of a switch branch (`when`), the request and response mappings of service nodes (`input_expr`, `output_expr`, `input_exprs`), the merge of an ensemble (`merge_mode: expr`) and the `transform` node. They are written in [CEL](https://cel.dev) (Common Expression Language), the language Kubernetes uses for validation rules.
+Expressions compute values from events: the condition of a switch branch (`when`), the request and response mappings of service nodes (`input_expr`, `output_expr`, `input_exprs`), the merge of an ensemble (`merge_mode: expr`), the `transform` node, and the input and the boxes of the `media` node. They are written in [CEL](https://cel.dev) (Common Expression Language), the language Kubernetes uses for validation rules.
 
 Compared with [templates](#template-processing), an expression produces a value, not text, so it cannot produce invalid JSON, and it can filter, compute and choose:
 
@@ -725,7 +815,7 @@ nodes:
           {"image_b64": parts.image, "boxes": body.detections.map(d, d.bbox)}
 ```
 
-Parts are set by the [transform node](#transform-node) (`parts`) and by the [OpenInference node](#openinference-node), whose output tensors become parts named like the outputs. Parts added inside the branches of an ensemble do not survive the merge; those the event had when it entered the ensemble do. Sinks and the reply of the HTTP source carry the content only.
+Parts are set by the [transform node](#transform-node) (`parts`), by the [media node](#media-node) (`output_part`) and by the [OpenInference node](#openinference-node), whose output tensors become parts named like the outputs. Parts added inside the branches of an ensemble do not survive the merge; those the event had when it entered the ensemble do. Sinks and the reply of the HTTP source carry the content only.
 
 A decoded 1080p frame takes about 3 MB while it waits in a [node queue](#node-queue), against a few hundred KB as a JPEG: size the queues of a video graph accordingly.
 

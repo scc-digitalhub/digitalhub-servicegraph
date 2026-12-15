@@ -15,14 +15,15 @@ import (
 // big-endian.)
 const ContentTypePCM = "audio/pcm"
 
-// Audio is an audio part: interleaved linear PCM samples, signed integers in
-// little-endian byte order.
+// Audio is an audio part: interleaved linear PCM samples in little-endian
+// byte order, signed integers or 32-bit floats in [-1, 1].
 type Audio struct {
 	data       []byte
 	sampleRate int
 	bitDepth   int
 	channels   int
 	codec      string
+	float      bool
 }
 
 var _ streams.Part = (*Audio)(nil)
@@ -34,6 +35,15 @@ var _ streams.Part = (*Audio)(nil)
 func NewPCM(data []byte, sampleRate, bitDepth, channels int, codec string) *Audio {
 	return &Audio{data: data, sampleRate: sampleRate, bitDepth: bitDepth, channels: channels, codec: codec}
 }
+
+// NewFloatPCM returns an audio part for 32-bit float samples, which must not
+// be modified afterwards.
+func NewFloatPCM(data []byte, sampleRate, channels int, codec string) *Audio {
+	return &Audio{data: data, sampleRate: sampleRate, bitDepth: 32, channels: channels, codec: codec, float: true}
+}
+
+// IsFloat reports whether the samples are 32-bit floats and not integers.
+func (a *Audio) IsFloat() bool { return a.float }
 
 func (a *Audio) ContentType() string    { return ContentTypePCM }
 func (a *Audio) Bytes() ([]byte, error) { return a.data, nil }

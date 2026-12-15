@@ -876,3 +876,14 @@ func float64ToFloat16(f float64) uint16 {
 		return sign
 	}
 }
+
+// Float16Bits returns the IEEE 754 half-precision (binary16) encoding of f,
+// rounded to nearest even.
+func Float16Bits(f float32) uint16 {
+	return float32ToFloat16(f)
+}
+
+// Float16FromBits returns the value of an IEEE 754 half-precision number.
+func Float16FromBits(bits uint16) float32 {
+	return float16ToFloat32(bits)
+}

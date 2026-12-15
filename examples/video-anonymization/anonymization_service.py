@@ -270,6 +270,48 @@ def anonymize():
         }), 500
 
 
+@app.route('/faces', methods=['POST'])
+def faces():
+    """
+    Detect the faces of an image and return their boxes, without changing
+    the image: for a graph that anonymizes the frame itself.
+
+    Returns: JSON with "faces", a list of [x, y, width, height] in pixels
+    """
+    if face_detector_type is None:
+        init_models()
+
+    try:
+        image_bytes = request.data
+        if not image_bytes:
+            return jsonify({"error": "No image data provided"}), 400
+
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if image is None:
+            return jsonify({"error": "Failed to decode image", "status": "error"}), 400
+
+        if face_detector_type == "dnn":
+            found = detect_faces_dnn(image)
+        else:
+            found = detect_faces_haar(image)
+
+        return jsonify({
+            "faces": [[int(x), int(y), int(w), int(h)] for (x, y, w, h) in found],
+            "faces_detected": len(found),
+            "width": int(image.shape[1]),
+            "height": int(image.shape[0]),
+            "status": "success"
+        }), 200
+
+    except Exception as e:
+        logger.error(f"Error in faces: {e}")
+        return jsonify({
+            "error": str(e),
+            "status": "error"
+        }), 500
+
+
 @app.route('/anonymize/info', methods=['POST'])
 def anonymize_info():
     """

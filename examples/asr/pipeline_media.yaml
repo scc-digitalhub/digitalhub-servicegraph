@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Speech recognition on telephone-quality audio.
+#
+# The stream carries G.711 audio at 8 kHz, as a telephone line or many IP
+# cameras do; Whisper takes 16 kHz. A media node resamples every chunk and
+# drops those without speech, so the recognition service is called only when
+# someone speaks. Compare with pipeline_http.yaml, where the stream already
+# has the rate the service needs and every chunk is sent.
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/${STREAM:-telephone}"
+    media_type: "audio"
+    # Five seconds of 16-bit mono audio at 8 kHz, every five seconds.
+    audio_chunk_size: 80000
+    audio_processing_interval: 5000
+
+output:
+  kind: "stdout"
+  spec: {}
+
+flow:
+  type: "sequence"
+  name: "asr-pipeline"
+  nodes:
+    - type: "service"
+      name: "speech"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resample: {rate: 16000}
+            - vad: {threshold_db: -40, min_speech_ms: 300}
+
+    - type: "service"
+      name: "asr-service"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${ASR_HOST:-localhost}:8081/transcribe"
+          method: "POST"
+          timeout: 120
+          output_expr: '{"transcription": body.transcription, "seconds": body.size / 32000.0}'

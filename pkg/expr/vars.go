@@ -141,7 +141,7 @@ func decodedValue(value any, err error) ref.Val {
 // is shared and never modified.
 func BodyValue(ev streams.Event) ref.Val {
 	switch main := streams.MainPart(ev).(type) {
-	case *payload.Image, *payload.Audio, *payload.Tensor:
+	case *payload.Image, *payload.Audio, *payload.Tensor, *payload.List:
 		return newPartValue(main)
 	}
 	if img := payload.ImageOf(ev); img != nil {
@@ -168,7 +168,7 @@ func partsValue(ev streams.Event) ref.Val {
 
 func partAsValue(ev streams.Event, name string, part streams.Part) ref.Val {
 	switch part.(type) {
-	case *payload.Image, *payload.Audio, *payload.Tensor:
+	case *payload.Image, *payload.Audio, *payload.Tensor, *payload.List:
 		return newPartValue(part)
 	}
 	if strings.HasPrefix(payload.MediaType(part.ContentType()), "image/") {
