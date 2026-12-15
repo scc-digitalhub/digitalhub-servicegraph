@@ -270,6 +270,13 @@ func (conf *Configuration) setOutputTemplate(templateStr string) {
 // The incoming event is never modified: events are shared between ensemble
 // branches.
 func (c *Configuration) Ground(in streams.Event) (streams.Event, error) {
+	return c.ground(in, in.GetBody())
+}
+
+// ground is Ground for a request whose body is already known. It does not
+// read the body of the incoming event, which for an event carrying a typed
+// part (a decoded frame, say) would serialize that part for nothing.
+func (c *Configuration) ground(in streams.Event, body []byte) (streams.Event, error) {
 	// An event that did not enter through a source has no origin: it is then
 	// its own origin.
 	originHeaders, originFields := in.GetHeaders(), in.GetFields()
@@ -293,7 +300,7 @@ func (c *Configuration) Ground(in streams.Event) (streams.Event, error) {
 	maps.Copy(fields, c.Params)
 
 	target := c.targetFor(originFields)
-	event, err := streams.NewGenericEvent(in.GetContext(), in.GetBody(), target, c.Method, headers, fields, 200)
+	event, err := streams.NewGenericEvent(in.GetContext(), body, target, c.Method, headers, fields, 200)
 	if err != nil {
 		return nil, err
 	}

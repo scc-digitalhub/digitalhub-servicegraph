@@ -1,7 +1,9 @@
 package mjpeg
 
 import (
+	"bytes"
 	"context"
+	"image/jpeg"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 // newTestSink starts an MJPEGSink on an OS-assigned port (port 0) and returns it.
@@ -201,6 +204,70 @@ func TestMJPEGSink_SendEventAndReceiveFrame(t *testing.T) {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("timed out waiting for frame")
+	}
+}
+
+// A decoded video frame (as the RTSP source emits it for an H.264 stream)
+// reaches the viewer as a JPEG: the sink reads the body of the event, which
+// encodes the frame.
+func TestMJPEGSink_DecodedFrameIsServedAsJPEG(t *testing.T) {
+	s := newTestSink(t)
+
+	frame, err := payload.NewI420Image(make([]byte, 32*16*3/2), 32, 16, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(frame).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+s.ListenAddr()+defaultPath, nil)
+	if err != nil {
+		t.Fatalf("failed to build request: %v", err)
+	}
+	received := make(chan []byte, 1)
+	go func() {
+		defer close(received)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil {
+			return
+		}
+		part, err := multipart.NewReader(resp.Body, params["boundary"]).NextPart()
+		if err != nil {
+			return
+		}
+		data, _ := io.ReadAll(part)
+		received <- data
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	s.In() <- ev
+	time.Sleep(50 * time.Millisecond)
+	close(s.In())
+	s.AwaitCompletion()
+
+	select {
+	case data := <-received:
+		decoded, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("the viewer did not receive a JPEG (%d bytes): %v", len(data), err)
+		}
+		if decoded.Bounds().Dx() != 32 || decoded.Bounds().Dy() != 16 {
+			t.Fatalf("frame size %v", decoded.Bounds())
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("timed out waiting for frame")
+	}
+	if !frame.IsEncoded() {
+		t.Fatal("the frame must have been encoded for the viewer")
 	}
 }
 

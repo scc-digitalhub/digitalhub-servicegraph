@@ -22,32 +22,44 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/h264"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"strings"
 )
 
-// RTSPVideoEvent carries a JPEG-encoded video frame from an RTSP stream.
+// RTSPVideoEvent carries a video frame from an RTSP stream. Its content is an
+// image part (see payload.Image): the JPEG of an MJPEG stream, or the decoded
+// frame of an H.264 stream. Its body is the frame as a JPEG either way; a
+// decoded frame is encoded when the body is first read, so a frame that
+// reaches only nodes working on its pixels is never encoded.
 type RTSPVideoEvent struct {
 	streams.GenericEvent
-	jpegData  []byte
+	image     *payload.Image
 	frameNum  int64
 	timestamp time.Time
 	ctx       context.Context
 	url       string
 }
 
-// NewRTSPVideoEvent creates a new RTSPVideoEvent.
+// NewRTSPVideoEvent creates an event for a JPEG-encoded frame.
 func NewRTSPVideoEvent(ctx context.Context, jpegData []byte, frameNum int64, url string) *RTSPVideoEvent {
-	return &RTSPVideoEvent{
-		jpegData:  jpegData,
+	return NewRTSPFrameEvent(ctx, payload.NewEncodedImage(jpegData, payload.ContentTypeJPEG), frameNum, url)
+}
+
+// NewRTSPFrameEvent creates an event for a frame, encoded or decoded.
+func NewRTSPFrameEvent(ctx context.Context, frame *payload.Image, frameNum int64, url string) *RTSPVideoEvent {
+	event := &RTSPVideoEvent{
+		image:     frame,
 		frameNum:  frameNum,
 		timestamp: time.Now(),
 		ctx:       ctx,
 		url:       url,
 	}
+	event.SetMainPart(frame)
+	return event
 }
 
 func (e *RTSPVideoEvent) GetContentType() string      { return "image/jpeg" }
-func (e *RTSPVideoEvent) GetBody() []byte             { return e.jpegData }
+func (e *RTSPVideoEvent) GetBody() []byte             { return streams.SerializedPart(e.image) }
 func (e *RTSPVideoEvent) GetTimestamp() time.Time     { return e.timestamp }
 func (e *RTSPVideoEvent) GetContext() context.Context { return e.ctx }
 func (e *RTSPVideoEvent) GetURL() string              { return e.url }
@@ -196,12 +208,16 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 					slog.Int("interval", conf.FrameInterval))
 				return
 			}
-			jpeg, err := EncodeFrameToJPEG(yuv, w, h, conf.JPEGQuality)
+			// The frame is passed on decoded (and copied: the decoder
+			// reuses its buffer). It becomes a JPEG of the configured
+			// quality only if a node or a sink reads the body of the event.
+			frame, err := payload.NewI420Image(yuv, w, h, conf.JPEGQuality)
 			if err != nil {
+				logger.Warn("Dropping H.264 frame", slog.Int64("frame", frameNum), slog.Any("error", err))
 				return
 			}
 
-			event := NewRTSPVideoEvent(context.WithoutCancel(ctx), jpeg, frameNum, conf.URL)
+			event := NewRTSPFrameEvent(context.WithoutCancel(ctx), frame, frameNum, conf.URL)
 			select {
 			case output <- event:
 			case <-ctx.Done():

@@ -16,11 +16,15 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 	"github.com/ohler55/ojg/oj"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 // EventVars returns the variables of an expression evaluated over ev:
 //
-//   - body: the body of the event (see DecodeBody);
+//   - body: the content of the event: an image or an audio buffer when the
+//     event carries one (see BodyValue), its decoded body otherwise (see
+//     DecodeBody);
+//   - parts: the named parts of the event, by name;
 //   - headers: its headers, with lower-case names;
 //   - fields: its query parameters;
 //   - status: its status;
@@ -30,12 +34,14 @@ import (
 //     method, url, path, headers (lower-case names) and fields. An event that
 //     did not enter the graph through a source is its own origin.
 //
-// The body is decoded when the expression first uses it, and at most once.
-// The returned map belongs to one evaluation: it must not be shared between
-// goroutines.
+// The body and the parts are decoded when an expression first uses them, and
+// at most once per event, whatever the number of expressions and nodes that
+// use them. The returned map belongs to one evaluation: it must not be
+// shared between goroutines.
 func EventVars(ev streams.Event) map[string]any {
 	return map[string]any{
-		VarBody:        lazyBody(ev),
+		VarBody:        func() ref.Val { return BodyValue(ev) },
+		VarParts:       func() ref.Val { return partsValue(ev) },
 		VarHeaders:     lowerKeys(ev.GetHeaders()),
 		VarFields:      nonNil(ev.GetFields()),
 		VarStatus:      int64(ev.GetStatus()),
@@ -70,28 +76,27 @@ func MergeVars(values []any) map[string]any {
 	}
 	vars := map[string]any{
 		VarResults: func() ref.Val {
-			results := make([]any, len(values))
+			results := make([]ref.Val, len(values))
 			for i, v := range values {
-				var decoded any
-				var err error
+				var result ref.Val
 				switch value := v.(type) {
 				case nil:
-					continue
+					result = types.NullValue
 				case streams.Event:
-					decoded, err = DecodeBody(value.GetBody(), value.GetContentType())
+					result = BodyValue(value)
 				case []byte:
-					decoded, err = DecodeBody(value, "")
+					result = decodedValue(DecodeBody(value, ""))
 				case string:
-					decoded, err = DecodeBody([]byte(value), "")
+					result = decodedValue(DecodeBody([]byte(value), ""))
 				default:
-					err = fmt.Errorf("unsupported value of type %T", v)
+					result = types.NewErr("unsupported value of type %T", v)
 				}
-				if err != nil {
-					return types.NewErr("result %d: %v", i, err)
+				if types.IsError(result) {
+					return types.NewErr("result %d: %v", i, result)
 				}
-				results[i] = decoded
+				results[i] = result
 			}
-			return types.DefaultTypeAdapter.NativeToValue(results)
+			return types.NewRefValList(types.DefaultTypeAdapter, results)
 		},
 		VarID:     "",
 		VarOrigin: map[string]any{},
@@ -103,15 +108,96 @@ func MergeVars(values []any) map[string]any {
 	return vars
 }
 
-// lazyBody returns a binding that decodes the body of ev on first use.
-func lazyBody(ev streams.Event) func() ref.Val {
-	return func() ref.Val {
-		decoded, err := DecodeBody(ev.GetBody(), ev.GetContentType())
-		if err != nil {
-			return types.NewErr("%v", err)
-		}
-		return types.DefaultTypeAdapter.NativeToValue(decoded)
+// bodyKey and partKey are the keys under which the decoded body and the
+// decoded named parts of an event are cached (see streams.Memo).
+type bodyKey struct{}
+type partKey struct{ name string }
+
+// decoded is a cached result of DecodeBody.
+type decoded struct {
+	value any
+	err   error
+}
+
+// decodedValue returns the result of DecodeBody as a CEL value.
+func decodedValue(value any, err error) ref.Val {
+	if err != nil {
+		return types.NewErr("%v", err)
 	}
+	return types.DefaultTypeAdapter.NativeToValue(value)
+}
+
+// BodyValue returns the content of ev as the CEL value of the "body"
+// variable:
+//
+//   - an image, when the event carries one or its content type is an image
+//     type ("image/..."): body.width, body.height, bytes(body), pixels(body);
+//   - an audio buffer or a tensor, when the event carries one;
+//   - otherwise its body, decoded according to its content type (see
+//     DecodeBody).
+//
+// The decoded body is cached on the event: an event that passes several
+// expressions, in one node or in several, is decoded once. The cached value
+// is shared and never modified.
+func BodyValue(ev streams.Event) ref.Val {
+	switch main := streams.MainPart(ev).(type) {
+	case *payload.Image, *payload.Audio, *payload.Tensor:
+		return newPartValue(main)
+	}
+	if img := payload.ImageOf(ev); img != nil {
+		return newPartValue(img)
+	}
+	cached := streams.Memo(ev, bodyKey{}, func() any {
+		value, err := DecodeBody(ev.GetBody(), ev.GetContentType())
+		return decoded{value: value, err: err}
+	}).(decoded)
+	return decodedValue(cached.value, cached.err)
+}
+
+// partsValue returns the named parts of ev as the CEL value of the "parts"
+// variable: images, audio buffers and tensors as they are, other parts
+// decoded according to their content type, like a body.
+func partsValue(ev streams.Event) ref.Val {
+	named := streams.NamedParts(ev)
+	values := make(map[ref.Val]ref.Val, len(named))
+	for name, part := range named {
+		values[types.String(name)] = partAsValue(ev, name, part)
+	}
+	return types.NewRefValMap(types.DefaultTypeAdapter, values)
+}
+
+func partAsValue(ev streams.Event, name string, part streams.Part) ref.Val {
+	switch part.(type) {
+	case *payload.Image, *payload.Audio, *payload.Tensor:
+		return newPartValue(part)
+	}
+	if strings.HasPrefix(payload.MediaType(part.ContentType()), "image/") {
+		// Bytes that are an image: wrapped once per event, so that the
+		// decoded form is shared.
+		img := streams.Memo(ev, partKey{name}, func() any {
+			data, err := part.Bytes()
+			if err != nil {
+				return err
+			}
+			return payload.NewEncodedImage(data, part.ContentType())
+		})
+		if err, failed := img.(error); failed {
+			return types.NewErr("part %q: %v", name, err)
+		}
+		return newPartValue(img.(*payload.Image))
+	}
+	cached := streams.Memo(ev, partKey{name}, func() any {
+		data, err := part.Bytes()
+		if err != nil {
+			return decoded{err: err}
+		}
+		value, err := DecodeBody(data, part.ContentType())
+		return decoded{value: value, err: err}
+	}).(decoded)
+	if cached.err != nil {
+		return types.NewErr("part %q: %v", name, cached.err)
+	}
+	return types.DefaultTypeAdapter.NativeToValue(cached.value)
 }
 
 // originOf returns the origin of ev as the value of the "origin" variable.
@@ -153,7 +239,8 @@ func nonNil(m map[string]string) map[string]string {
 	return m
 }
 
-// DecodeBody turns the body of an event into the value expressions see:
+// DecodeBody turns a body into the value expressions see (BodyValue, which
+// expressions use, first recognises images):
 //
 //   - an empty body is null;
 //   - a JSON content type ("application/json", "...+json"): the decoded JSON

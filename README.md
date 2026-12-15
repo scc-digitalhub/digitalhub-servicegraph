@@ -94,7 +94,7 @@ Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 aud
 - `url` (string): RTSP stream address (required).
 - `media_type` (string): `"video"` or `"audio"` (required).
 - `frame_interval` (int): Emit one out of every N frames; 1 = all frames (video only, default: 1).
-- `jpeg_quality` (int): JPEG encoding quality for H.264 decoded frames, 1–100 (video only, default: 80).
+- `jpeg_quality` (int): JPEG encoding quality for H.264 decoded frames, 1–100 (video only, default: 80). A frame is encoded when a node or a sink first needs it as a JPEG, not when it is received (see below).
 - `audio_max_size` (int): Maximum rolling audio buffer size in bytes (audio only, default: 1 048 576).
 - `audio_processing_interval` (int): Interval in ms at which the buffer is checked and a message emitted (audio only, default: 1000).
 - `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0). It must not exceed `audio_max_size`, which would leave the source emitting nothing. Both are rounded down to whole frames (one sample of every channel) when audio is emitted.
@@ -125,7 +125,7 @@ input:
     audio_processing_interval: 500
 ```
 
-Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. Audio events carry raw linear PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec: LPCM keeps the stream's sample size (16 bits in practice, 24 or 8 bits are handled too), and G.711 is expanded to 16-bit PCM. They have `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
+Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. The frame of an H.264 stream travels through the graph decoded, as a [typed part](#images-audio-and-tensors): it becomes a JPEG only where one is needed (an HTTP service that receives it, a sink), and a frame that goes to a model as a tensor is never encoded. Audio events carry raw linear PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec: LPCM keeps the stream's sample size (16 bits in practice, 24 or 8 bits are handled too), and G.711 is expanded to 16-bit PCM. They have `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
 
 ## Sinks
 
@@ -537,7 +537,30 @@ Integrates with Open Inference Protocol v2 servers (for example Triton Inference
 - `output_tensor_spec` ([]): list of output tensor specs
 - `params` (map): parameters sent to the model with every request. Values may be strings, booleans or numbers. The protocol has string, boolean and integer parameters only: whole numbers are sent as integers, fractional numbers as text (`0.75` becomes `"0.75"`). Other values (lists, maps) are rejected at start-up.
 - `input_templates` / `output_template`: optional templates for input/output transformation. A template for a tensor must produce a flat JSON array (or a single value) whose elements match the tensor's data type; anything else is an error.
-- `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, either as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
+- `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, as a tensor (`pixels(body)`, `parts.features`), as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
+
+**Tensors carried by the event.** An input that has neither a template nor an expression is taken from the event when the event carries a [tensor](#images-audio-and-tensors) for it: a named part with the name of the input, or the content of the event when that is a tensor (for the input of the same name, or for the only input of the model). Such a tensor is sent in its raw form, without passing through JSON. Its data type must be the one configured for the input. Its shape is sent as it is when it agrees with the configured shape (`-1` matches any size), with a leading `1` when the configured shape has one more dimension in front, and as the configured shape when that has no `-1` and holds the same number of elements.
+
+The output tensors of the model are attached to the resulting event as named parts, named like the outputs, next to the JSON document in the body. The output of one model is therefore the input of the next when the names match, and `output_expr` can read them (`parts.probabilities.shape`).
+
+A video frame reaches a model as a tensor of its pixels, without being encoded as a JPEG on the way:
+
+```yaml
+- type: "service"
+  name: "segmenter"
+  config:
+    kind: "openinference"
+    spec:
+      address: "triton:8001"
+      model_name: "segmenter"
+      input_tensor_spec:
+        - name: "image"
+          datatype: "UINT8"
+          shape: [1, -1, -1, 3]
+      input_exprs:
+        - name: "image"
+          expr: 'pixels(body)'
+```
 - `max_retries` (int), `retry_backoff_ms` (int): retries on transient failures (default: 0 retries, 100 ms)
 - `circuit_breaker`: optional, see [Circuit breaker](#circuit-breaker)
 
@@ -583,9 +606,10 @@ Rewrites the event with [expressions](#expressions), without calling a service. 
 **Spec Configuration:**
 - `expr` (string): Expression that produces the body of the resulting event. Omitted: the body is passed on unchanged.
 - `headers` (map[string]string): Expressions, by header name, each producing the value of a header (a string or a number). The other headers of the event are kept.
+- `parts` (map[string]string): Expressions, by part name, each producing a [named part](#images-audio-and-tensors) of the resulting event: an image, a tensor, or any other value later nodes should find in `parts`. The other named parts of the event are kept.
 - `num_instances` (int): Number of events transformed in parallel (default: 1, which also keeps events in order)
 
-At least one of `expr` and `headers` is required. The resulting event keeps the ID, origin, status and query parameters of the incoming one. Error events from earlier nodes pass through untouched.
+At least one of `expr`, `headers` and `parts` is required. Content that is an image, an audio buffer or a tensor is passed on as it is: a node that only sets headers or parts on a video frame does not encode it. The resulting event keeps the ID, origin, status and query parameters of the incoming one. Error events from earlier nodes pass through untouched.
 
 ```yaml
 - type: "service"
@@ -620,14 +644,15 @@ Templates and JSONPath conditions keep working; a node uses a template or an exp
 
 | Variable | Content |
 |---|---|
-| `body` | The body of the event (see below) |
+| `body` | The content of the event (see below) |
+| `parts` | Its [named parts](#images-audio-and-tensors), by name: `parts.image` |
 | `headers` | Its headers, as a map with **lower-case** names: `headers["content-type"]` |
 | `fields` | Its query parameters |
 | `status` | Its status (a number) |
 | `content_type` | Its content type |
 | `id` | Its ID |
 | `origin` | The request the event descends from: `origin.headers`, `origin.fields`, `origin.method`, `origin.path`, `origin.url`, `origin.id` (see [Events and correlation](#events-and-correlation)) |
-| `results` | In an ensemble merge only, in place of `body`, `headers`, `fields`, `status` and `content_type`: the bodies of the branch results, in branch order |
+| `results` | In an ensemble merge only, in place of `body`, `parts`, `headers`, `fields`, `status` and `content_type`: the bodies of the branch results, in branch order |
 
 What `body` is depends on the content type of the event:
 
@@ -635,7 +660,8 @@ What `body` is depends on the content type of the event:
 |---|---|
 | `application/json`, `...+json` | The decoded JSON value. A body that is not valid JSON is an error. |
 | `text/...` other than `text/plain` | A string |
-| `image/...`, `audio/...`, `video/...`, `application/octet-stream` | Bytes |
+| `image/...` | An image (see [Images, audio and tensors](#images-audio-and-tensors)) |
+| `audio/...`, `video/...`, `application/octet-stream` | Bytes; the audio of the RTSP source is an audio buffer |
 | `text/plain`, anything else, or none | The decoded JSON value if the body is a JSON object or array; else a string if it is valid UTF-8; else bytes |
 | (empty body) | `null` |
 
@@ -650,8 +676,58 @@ Where an expression produces a body, the result decides the content type:
 | Map, list, number, boolean, `null` | Encoded as JSON | `application/json` |
 | String | The text | `text/plain` |
 | Bytes | The bytes | Unchanged |
+| Image, audio buffer | Its bytes (the image as it was received, or as a JPEG) | That of the image or audio |
+| Tensor | Its Open Inference JSON object | `application/json` |
 
-Bytes inside a map or list are encoded as base64 strings.
+Bytes inside a map or list are encoded as base64 strings, and so are images and audio buffers; a tensor inside a map or list is its JSON object.
+
+### Images, audio and tensors
+
+Besides JSON, text and bytes, an event can carry **typed parts**: an image, an audio buffer or a tensor. A part keeps the form it was given and converts on demand, once: a video frame from an H.264 stream is encoded as a JPEG only when something needs its bytes, a JPEG is decoded only when something needs its pixels.
+
+An expression does not look inside a part. It reads its properties, converts it, or puts it in its result:
+
+| Part | Properties | Conversions |
+|---|---|---|
+| Image | `width`, `height`, `content_type` | `bytes(img)`: the encoded image. `pixels(img)`: its pixels as a tensor. |
+| Audio buffer | `sample_rate`, `bit_depth`, `channels`, `codec`, `frames`, `duration` (seconds), `content_type` | `bytes(audio)`: the PCM samples |
+| Tensor | `name`, `datatype`, `shape`, `elements`, `content_type` | `bytes(tensor)`: its raw elements, little-endian |
+
+| Function | Result |
+|---|---|
+| `pixels(image)` | The pixels as a `UINT8` tensor of shape `[height, width, 3]`, in RGB order |
+| `pixels(image, order)` | The same in the given order: `"rgb"`, `"bgr"`, or `"gray"` (one channel) |
+| `image(bytes)` | The image the bytes encode (JPEG or PNG), for an image that arrives inside JSON: `image(base64.decode(body.image_b64)).width` |
+
+`pixels` also accepts bytes. A `body` with an image content type is an image whatever its source, so `{"image_b64": body}` wraps a picture in JSON and `body.width > 1000` tests its size without decoding it (only the header is read).
+
+**Named parts.** An event has its content (`body`) and any number of named parts next to it (`parts`). A node replaces the content of the events it processes, but the named parts **travel with the event** from node to node, like its ID and origin. This is how a later node can still use the picture an earlier node sent to a detector, without the detector having to return it:
+
+```yaml
+nodes:
+  - type: "service"
+    name: "keep-image"
+    config:
+      kind: "transform"
+      spec:
+        parts:
+          image: 'body'                 # remember the picture under the name "image"
+  - type: "service"
+    name: "detect"                      # receives the picture, answers JSON detections
+    config: { kind: "http", spec: { url: "http://detector:8081/detect" } }
+  - type: "service"
+    name: "crop"
+    config:
+      kind: "http"
+      spec:
+        url: "http://cropper:8082/crop"
+        input_expr: |
+          {"image_b64": parts.image, "boxes": body.detections.map(d, d.bbox)}
+```
+
+Parts are set by the [transform node](#transform-node) (`parts`) and by the [OpenInference node](#openinference-node), whose output tensors become parts named like the outputs. Parts added inside the branches of an ensemble do not survive the merge; those the event had when it entered the ensemble do. Sinks and the reply of the HTTP source carry the content only.
+
+A decoded 1080p frame takes about 3 MB while it waits in a [node queue](#node-queue), against a few hundred KB as a JPEG: size the queues of a video graph accordingly.
 
 ### Functions
 
@@ -704,8 +780,9 @@ expressions:
 |---|---|
 | `{{ . \| jp "$.image_b64" \| json }}` | `body.image_b64` |
 | `{{ . \| jp "$.items[*].name" \| json }}` | `body.items.map(i, i.name)` (always a list; `jp` returns a single match unwrapped) |
-| `{{ . \| base64encode }}` | `base64.encode(body)` for a binary body |
-| `{{ . \| raw }}` | `body` (bytes pass through unchanged) |
+| `{{ . \| base64encode }}` | `base64.encode(body)` for a binary body; an image body is simply `body` inside a JSON result |
+| `{{ . \| raw }}` | `body` (bytes and images pass through unchanged) |
+| `{{ . \| tensor "UINT8" }}` on a JPEG frame | `pixels(body)` gives the pixels themselves, as a tensor |
 | A field that may be missing (`jp` gives an empty list) | `body.?field.orValue([])` |
 
 Two examples exist in both forms: `examples/label_replacement` and `examples/detections_consensus` have a `pipeline.yaml` with templates and a `pipeline-expr.yaml` with expressions.
@@ -998,6 +1075,8 @@ Each node answers an event with a new event (the response of its service, or an 
 - ensembles to join the results that belong to the same event regardless of the order in which branches deliver them;
 - any node to forward the caller's original headers (see [Header forwarding](#header-forwarding));
 - error events to be traced back: the error log includes the ID of the event that failed.
+
+An event also keeps its [named parts](#images-audio-and-tensors) from node to node: values such as the original picture, which later nodes may need although the services in between do not return them.
 
 The ID is also visible outside Service Graph, as the `X-Event-Id` header: it is sent with every request the HTTP node and the webhook sink make, it is the request `id` of OpenInference calls, and the HTTP source returns it to the caller with every response (in asynchronous mode, with the acknowledgement). A caller reporting a problem can quote it, and service logs can be matched with the Service Graph error log.
 

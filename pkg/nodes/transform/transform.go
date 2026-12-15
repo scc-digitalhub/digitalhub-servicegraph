@@ -20,6 +20,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/flow"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
@@ -37,16 +38,22 @@ type Configuration struct {
 	// of a header of the resulting event. The other headers of the incoming
 	// event are kept.
 	Headers map[string]string `json:"headers,omitempty"`
+	// Parts are CEL expressions, by part name, each producing a named part
+	// of the resulting event (see streams.Part): an image, a tensor or any
+	// other value the event should carry to later nodes next to its body.
+	// The other named parts of the incoming event are kept.
+	Parts map[string]string `json:"parts,omitempty"`
 	// NumInstances is the number of events transformed in parallel (default
 	// 1, which also keeps events in order).
 	NumInstances int `json:"num_instances,omitempty"`
 
 	body    *expr.Program
-	headers []header
+	headers []named
+	parts   []named
 }
 
-// header is one compiled entry of Configuration.Headers.
-type header struct {
+// named is one compiled entry of Configuration.Headers or Parts.
+type named struct {
 	name    string
 	program *expr.Program
 }
@@ -59,8 +66,8 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if err := util.Convert(spec, conf); err != nil {
 		return nil, err
 	}
-	if conf.Expr == "" && len(conf.Headers) == 0 {
-		return nil, errors.New("transform node requires an expr or headers")
+	if conf.Expr == "" && len(conf.Headers) == 0 && len(conf.Parts) == 0 {
+		return nil, errors.New("transform node requires an expr, headers or parts")
 	}
 	if conf.NumInstances < 0 {
 		return nil, errors.New("transform node requires a non-negative num_instances")
@@ -75,22 +82,36 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 		}
 		conf.body = program
 	}
-	names := make([]string, 0, len(conf.Headers))
-	for name := range conf.Headers {
+	var err error
+	if conf.headers, err = compileNamed("header", conf.Headers); err != nil {
+		return nil, err
+	}
+	if conf.parts, err = compileNamed("part", conf.Parts); err != nil {
+		return nil, err
+	}
+	return conf, nil
+}
+
+// compileNamed compiles the expressions of a map, in the order of their
+// names.
+func compileNamed(what string, sources map[string]string) ([]named, error) {
+	names := make([]string, 0, len(sources))
+	for name := range sources {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	compiled := make([]named, 0, len(names))
 	for _, name := range names {
 		if name == "" {
-			return nil, errors.New("transform node has a header without a name")
+			return nil, fmt.Errorf("transform node has a %s without a name", what)
 		}
-		program, err := expr.Compile(conf.Headers[name])
+		program, err := expr.Compile(sources[name])
 		if err != nil {
-			return nil, fmt.Errorf("transform node has an invalid expression for header %q: %w", name, err)
+			return nil, fmt.Errorf("transform node has an invalid expression for %s %q: %w", what, name, err)
 		}
-		conf.headers = append(conf.headers, header{name: name, program: program})
+		compiled = append(compiled, named{name: name, program: program})
 	}
-	return conf, nil
+	return compiled, nil
 }
 
 // transformer applies the configuration of one node to events.
@@ -142,23 +163,38 @@ func (t *transformer) process(msg streams.Event) (result streams.Event) {
 	vars := expr.EventVars(msg)
 	ctx := msg.GetContext()
 
-	body := msg.GetBody()
 	headers := msg.GetHeaders()
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	if t.conf.body != nil {
-		var contentType string
-		var err error
-		body, contentType, err = t.conf.body.EvalBody(ctx, vars)
+	// The result continues the processing of msg: same ID and origin.
+	builder := streams.Derive(msg)
+
+	// The content: the result of the expression, or that of msg as it is. A
+	// typed part (a decoded frame, say) is passed on as such, so that it is
+	// not serialized for nothing.
+	switch {
+	case t.conf.body != nil:
+		result, err := t.conf.body.EvalResult(ctx, vars)
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: expr: %w", t.name, err), expr.Status(err))
+		}
+		contentType := result.ContentType
+		if result.Part != nil {
+			builder.WithMainPart(result.Part)
+			contentType = result.Part.ContentType()
+		} else {
+			builder.WithBody(result.Body)
 		}
 		// Bytes do not say what they are: the content type of the event is
 		// kept for them.
 		if contentType != "" {
 			util.SetHeader(headers, "Content-Type", contentType)
 		}
+	case streams.MainPart(msg) != nil:
+		builder.WithMainPart(streams.MainPart(msg))
+	default:
+		builder.WithBody(msg.GetBody())
 	}
 	for _, h := range t.conf.headers {
 		value, err := h.program.EvalString(ctx, vars)
@@ -167,10 +203,23 @@ func (t *transformer) process(msg streams.Event) (result streams.Event) {
 		}
 		util.SetHeader(headers, h.name, value)
 	}
+	for _, p := range t.conf.parts {
+		result, err := p.program.EvalResult(ctx, vars)
+		if err != nil {
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: part %q: %w", t.name, p.name, err), expr.Status(err))
+		}
+		part := result.Part
+		if part == nil {
+			contentType := result.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			part = payload.NewRaw(result.Body, contentType)
+		}
+		builder.AddPart(p.name, part)
+	}
 
-	// The result continues the processing of msg: same ID and origin.
-	built, err := streams.Derive(msg).
-		WithBody(body).
+	built, err := builder.
 		WithURL(msg.GetURL()).
 		WithMethod(msg.GetMethod()).
 		WithHeaders(headers).

@@ -168,6 +168,13 @@ type GenericEvent struct {
 	context   context.Context
 	timestamp time.Time
 	origin    *Origin
+	// main, when set, is the content of the event in typed form; body is
+	// then nil and GetBody serializes main on demand. parts are the named
+	// parts the event carries next to its content. See Part.
+	main  Part
+	parts map[string]Part
+	// memo caches values derived from the event (see Memo).
+	memo memoTable
 }
 
 var _ Event = (*GenericEvent)(nil)
@@ -284,16 +291,40 @@ func Inherit(child Event, parent Event) Event {
 	}
 	g.origin = parent.GetOrigin()
 	g.timestamp = parent.GetTimestamp()
+	// The named parts travel with the event; a part the child carries under
+	// the same name replaces the parent's.
+	for name, part := range NamedParts(parent) {
+		if _, own := g.parts[name]; own {
+			continue
+		}
+		if g.parts == nil {
+			g.parts = make(map[string]Part)
+		}
+		g.parts[name] = part
+	}
 	return child
 }
 
-// GetContentType returns the content type of the body
+// GetContentType returns the content type of the body: the Content-Type
+// header, or else the content type of the event's main part.
 func (ae *GenericEvent) GetContentType() string {
-	return lookupHeader(ae.headers, "Content-Type")
+	if contentType := lookupHeader(ae.headers, "Content-Type"); contentType != "" {
+		return contentType
+	}
+	if ae.main != nil {
+		return ae.main.ContentType()
+	}
+	return ""
 }
 
-// GetBody returns the body of the event
+// GetBody returns the body of the event. For an event whose content is a
+// typed part (see Part) it is the serialized form of that part, produced on
+// first use; a part that cannot be serialized gives a nil body, and the
+// failure is logged.
 func (ae *GenericEvent) GetBody() []byte {
+	if ae.body == nil && ae.main != nil {
+		return SerializedPart(ae.main)
+	}
 	return ae.body
 }
 
@@ -378,6 +409,8 @@ type GenericEventBuilder struct {
 	parent  Event
 	ctx     context.Context
 	body    []byte
+	main    Part
+	parts   map[string]Part
 	rawUrl  string
 	method  string
 	headers map[string]string
@@ -396,8 +429,9 @@ func NewGenericEventBuilder(ctx context.Context) *GenericEventBuilder {
 }
 
 // Derive returns a builder for an event that continues the processing of
-// parent: the built event carries the parent's ID, origin and timestamp (see
-// Inherit) and its context, but none of its body, headers or status. Nodes
+// parent: the built event carries the parent's ID, origin, timestamp and
+// named parts (see Inherit) and its context, but none of its body, headers
+// or status. Nodes
 // use it for every event they emit in response to an input event - results
 // and errors alike - so the output can be traced back to the input.
 func Derive(parent Event) *GenericEventBuilder {
@@ -413,6 +447,25 @@ func Derive(parent Event) *GenericEventBuilder {
 // WithBody sets the body of the event
 func (b *GenericEventBuilder) WithBody(body []byte) *GenericEventBuilder {
 	b.body = body
+	b.main = nil
+	return b
+}
+
+// WithMainPart makes a typed part the content of the event, in place of a
+// body: GetBody then serializes the part on demand (see Part).
+func (b *GenericEventBuilder) WithMainPart(part Part) *GenericEventBuilder {
+	b.main = part
+	b.body = nil
+	return b
+}
+
+// AddPart attaches a named part to the event. A part with the same name
+// inherited from the parent (see Derive) is replaced.
+func (b *GenericEventBuilder) AddPart(name string, part Part) *GenericEventBuilder {
+	if b.parts == nil {
+		b.parts = make(map[string]Part)
+	}
+	b.parts[name] = part
 	return b
 }
 
@@ -471,6 +524,10 @@ func (b *GenericEventBuilder) Build() (*GenericEvent, error) {
 	event, err := NewGenericEvent(b.ctx, b.body, b.rawUrl, b.method, b.headers, b.fields, b.status)
 	if err != nil {
 		return nil, err
+	}
+	event.main = b.main
+	if len(b.parts) > 0 {
+		event.parts = maps.Clone(b.parts)
 	}
 	if b.parent != nil {
 		Inherit(event, b.parent)

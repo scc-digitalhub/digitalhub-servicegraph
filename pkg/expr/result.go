@@ -14,6 +14,7 @@ import (
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 )
 
 // Content types of the bodies expressions produce.
@@ -55,6 +56,8 @@ func toNative(value ref.Val) (any, error) {
 		return toNative(v.GetValue())
 	case *types.Err:
 		return nil, v
+	case partValue:
+		return v.embedded()
 	case traits.Mapper:
 		out := make(map[string]any, sizeOf(v))
 		it := v.Iterator()
@@ -87,6 +90,17 @@ func toNative(value ref.Val) (any, error) {
 		return nil, errors.New("the result is unknown")
 	}
 	return nil, fmt.Errorf("a value of type %s cannot be part of a result", value.Type().TypeName())
+}
+
+// resultPart returns the typed part a result is, if it is one.
+func resultPart(value ref.Val) (streams.Part, bool) {
+	if optional, ok := value.(*types.Optional); ok && optional.HasValue() {
+		value = optional.GetValue()
+	}
+	if part, ok := value.(partValue); ok {
+		return part.part, true
+	}
+	return nil, false
 }
 
 // sizeOf returns the number of elements of a list or map.
@@ -126,6 +140,12 @@ func toBody(value ref.Val) ([]byte, string, error) {
 		return []byte(v), "", nil
 	case types.String:
 		return []byte(v), ContentTypeText, nil
+	case partValue:
+		body, err := v.part.Bytes()
+		if err != nil {
+			return nil, "", err
+		}
+		return body, v.part.ContentType(), nil
 	}
 	native, err := toNative(value)
 	if err != nil {

@@ -62,7 +62,7 @@ func TestTransform_ContentType(t *testing.T) {
 	assert.Equal(t, []byte{0xff, 0xd8, 0xff}, out.GetBody())
 	assert.Equal(t, "image/jpeg", out.GetContentType())
 
-	out = newNode(t, map[string]any{"expr": `{"image_b64": base64.encode(body)}`}).process(request(t, "\xff\xd8\xff", "image/jpeg"))
+	out = newNode(t, map[string]any{"expr": `{"image_b64": body}`}).process(request(t, "\xff\xd8\xff", "image/jpeg"))
 	assert.JSONEq(t, `{"image_b64": "/9j/"}`, string(out.GetBody()))
 	assert.Equal(t, "application/json", out.GetContentType())
 }
@@ -135,7 +135,8 @@ func TestTransform_Configuration(t *testing.T) {
 		spec map[string]any
 		want string
 	}{
-		{"nothing to do", map[string]any{}, "requires an expr or headers"},
+		{"nothing to do", map[string]any{}, "requires an expr, headers or parts"},
+		{"invalid part expression", map[string]any{"parts": map[string]any{"image": `body.`}}, `part "image"`},
 		{"invalid expression", map[string]any{"expr": `body.`}, "invalid expr"},
 		{"invalid header expression", map[string]any{"headers": map[string]any{"X-A": `nope()`}}, `header "X-A"`},
 		{"negative instances", map[string]any{"expr": `body`, "num_instances": -1}, "non-negative num_instances"},

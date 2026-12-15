@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
@@ -577,27 +579,228 @@ func mappingErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
-// tensorFromExpr evaluates the expression of an input tensor over msg and
-// returns the raw contents of the tensor and its number of elements. Bytes
+// tensorFromExpr evaluates the expression of an input tensor over msg. The
+// result is either a tensor (pixels(body), parts.features), returned as
+// such, or the raw contents of the tensor with its number of elements: bytes
 // are the contents as they are; a flat list of values, or a single value, is
 // converted according to the data type of the tensor.
-func tensorFromExpr(program *expr.Program, msg streams.Event, spec TensorSpec) ([]byte, int64, error) {
+func tensorFromExpr(program *expr.Program, msg streams.Event, spec TensorSpec) (*payload.Tensor, []byte, int64, error) {
 	value, err := program.Eval(msg.GetContext(), expr.EventVars(msg))
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	if raw, ok := value.([]byte); ok {
-		return raw, computeElementCount(spec.DataType, len(raw)), nil
+	switch v := value.(type) {
+	case *payload.Tensor:
+		return v, nil, 0, nil
+	case *payload.Image:
+		return nil, nil, 0, errors.New("the result is an image; pixels(...) turns an image into a tensor")
+	case streams.Part:
+		return nil, nil, 0, fmt.Errorf("the result is a part of type %q, not a tensor", v.ContentType())
+	case []byte:
+		return nil, v, computeElementCount(spec.DataType, len(v)), nil
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
-		return nil, 0, fmt.Errorf("the result cannot be encoded: %w", err)
+		return nil, nil, 0, fmt.Errorf("the result cannot be encoded: %w", err)
 	}
 	data, length, err := util.ConvertTensorData(encoded, spec.DataType)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to convert tensor data: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to convert tensor data: %w", err)
 	}
-	return data, length, nil
+	return nil, data, length, nil
+}
+
+// carriedTensors returns, by input name, the tensors msg carries for the
+// inputs of the model: a named part with the name of an input and, when the
+// content of the event is itself a tensor, that tensor for the input of the
+// same name (or for the only input of the model).
+func carriedTensors(msg streams.Event, specs []TensorSpec) map[string]*payload.Tensor {
+	var carried map[string]*payload.Tensor
+	use := func(name string, tensor *payload.Tensor) {
+		if carried == nil {
+			carried = make(map[string]*payload.Tensor)
+		}
+		carried[name] = tensor
+	}
+	named := streams.NamedParts(msg)
+	for _, spec := range specs {
+		if tensor, ok := named[spec.Name].(*payload.Tensor); ok {
+			use(spec.Name, tensor)
+		}
+	}
+	if main, ok := streams.MainPart(msg).(*payload.Tensor); ok {
+		for _, spec := range specs {
+			if main.Name() == spec.Name || len(specs) == 1 {
+				use(spec.Name, main)
+				break
+			}
+		}
+	}
+	return carried
+}
+
+// tensorShape returns the shape to send for a tensor of shape actual given
+// the configured shape of the input:
+//
+//   - actual, when it agrees with the configured shape (same number of
+//     dimensions, equal where the configuration is not -1);
+//   - actual with a leading 1, when the configured shape has one dimension
+//     more in front, 1 or -1: a batch of one;
+//   - the configured shape, when it has no -1 and holds exactly the elements
+//     of the tensor (a reshape). A configured shape with -1 that disagrees
+//     with the tensor is not used to reshape it: a gray image must not
+//     become a colour image a third as wide.
+//
+// Otherwise it returns actual and false: the tensor knows its shape better
+// than the configuration does.
+func tensorShape(configured, actual []int64) (shape []int64, fits bool) {
+	agrees := func(configured, actual []int64) bool {
+		if len(configured) != len(actual) {
+			return false
+		}
+		for i, dim := range configured {
+			if dim != -1 && dim != actual[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if agrees(configured, actual) {
+		return actual, true
+	}
+	if len(configured) == len(actual)+1 && (configured[0] == 1 || configured[0] == -1) && agrees(configured[1:], actual) {
+		return append([]int64{1}, actual...), true
+	}
+	elements, capacity := int64(1), int64(1)
+	for _, dim := range actual {
+		elements *= dim
+	}
+	for _, dim := range configured {
+		if dim <= 0 {
+			return actual, false
+		}
+		capacity *= dim
+	}
+	if len(configured) > 0 && capacity == elements {
+		return slices.Clone(configured), true
+	}
+	return actual, false
+}
+
+// outputTensors returns the output tensors of a response as named parts, by
+// output name. An output that cannot be represented as a tensor part is left
+// out; it is still in the response document.
+func outputTensors(response *pb.ModelInferResponse) map[string]streams.Part {
+	var parts map[string]streams.Part
+	for i, output := range response.Outputs {
+		if output.Name == "" {
+			continue
+		}
+		var raw []byte
+		switch {
+		case output.Contents != nil:
+			var ok bool
+			if raw, ok = rawContents(output.Datatype, output.Contents); !ok {
+				continue
+			}
+		case i < len(response.RawOutputContents):
+			raw = response.RawOutputContents[i]
+		default:
+			continue
+		}
+		tensor, err := payload.NewTensor(output.Name, output.Datatype, output.Shape, raw)
+		if err != nil {
+			continue
+		}
+		if parts == nil {
+			parts = make(map[string]streams.Part)
+		}
+		parts[output.Name] = tensor
+	}
+	return parts
+}
+
+// rawContents returns the typed contents of a tensor in the protocol's raw
+// form: elements of the size of the data type, in little-endian byte order.
+func rawContents(datatype string, contents *pb.InferTensorContents) ([]byte, bool) {
+	switch strings.ToUpper(datatype) {
+	case "BOOL":
+		raw := make([]byte, len(contents.BoolContents))
+		for i, v := range contents.BoolContents {
+			if v {
+				raw[i] = 1
+			}
+		}
+		return raw, true
+	case "INT8":
+		raw := make([]byte, len(contents.IntContents))
+		for i, v := range contents.IntContents {
+			raw[i] = byte(int8(v))
+		}
+		return raw, true
+	case "INT16":
+		raw := make([]byte, 0, 2*len(contents.IntContents))
+		for _, v := range contents.IntContents {
+			raw = binary.LittleEndian.AppendUint16(raw, uint16(int16(v)))
+		}
+		return raw, true
+	case "INT32":
+		raw := make([]byte, 0, 4*len(contents.IntContents))
+		for _, v := range contents.IntContents {
+			raw = binary.LittleEndian.AppendUint32(raw, uint32(v))
+		}
+		return raw, true
+	case "INT64":
+		raw := make([]byte, 0, 8*len(contents.Int64Contents))
+		for _, v := range contents.Int64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, uint64(v))
+		}
+		return raw, true
+	case "UINT8":
+		raw := make([]byte, len(contents.UintContents))
+		for i, v := range contents.UintContents {
+			raw[i] = byte(v)
+		}
+		return raw, true
+	case "UINT16":
+		raw := make([]byte, 0, 2*len(contents.UintContents))
+		for _, v := range contents.UintContents {
+			raw = binary.LittleEndian.AppendUint16(raw, uint16(v))
+		}
+		return raw, true
+	case "UINT32":
+		raw := make([]byte, 0, 4*len(contents.UintContents))
+		for _, v := range contents.UintContents {
+			raw = binary.LittleEndian.AppendUint32(raw, v)
+		}
+		return raw, true
+	case "UINT64":
+		raw := make([]byte, 0, 8*len(contents.Uint64Contents))
+		for _, v := range contents.Uint64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, v)
+		}
+		return raw, true
+	case "FP32":
+		raw := make([]byte, 0, 4*len(contents.Fp32Contents))
+		for _, v := range contents.Fp32Contents {
+			raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(v))
+		}
+		return raw, true
+	case "FP64":
+		raw := make([]byte, 0, 8*len(contents.Fp64Contents))
+		for _, v := range contents.Fp64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, math.Float64bits(v))
+		}
+		return raw, true
+	case "BYTES":
+		var raw []byte
+		for _, element := range contents.BytesContents {
+			raw = binary.LittleEndian.AppendUint32(raw, uint32(len(element)))
+			raw = append(raw, element...)
+		}
+		return raw, true
+	}
+	return nil, false
 }
 
 // buildInferRequest builds a ModelInferRequest from the input event
@@ -610,13 +813,44 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 	// Process input through expressions or templates if specified
 	mapData := make(map[string][]byte)
 	mapLen := make(map[string]int64)
+	// mapShape holds the shape of the inputs that come as tensors, which
+	// know their own.
+	mapShape := make(map[string][]int64)
+	useTensor := func(tensorSpec TensorSpec, tensor *payload.Tensor) error {
+		if !strings.EqualFold(tensor.DataType(), tensorSpec.DataType) {
+			return fmt.Errorf("input tensor '%s' is declared %s, the tensor to send is %s",
+				tensorSpec.Name, strings.ToUpper(tensorSpec.DataType), tensor.DataType())
+		}
+		shape, fits := tensorShape(tensorSpec.Shape, tensor.Shape())
+		if !fits {
+			oic.shapeWarn.Do(func() {
+				oic.getLogger().Warn("A tensor does not fit the configured shape of the input; sending the shape of the tensor",
+					slog.String("tensor_name", tensorSpec.Name),
+					slog.Any("configured_shape", tensorSpec.Shape),
+					slog.Any("tensor_shape", tensor.Shape()))
+			})
+		}
+		mapData[tensorSpec.Name] = tensor.Data()
+		mapLen[tensorSpec.Name] = tensor.Elements()
+		mapShape[tensorSpec.Name] = shape
+		return nil
+	}
+	// The tensors the event carries for the inputs of the model: a named
+	// part with the name of an input, or the content of the event itself.
+	carried := carriedTensors(msg, oic.conf.InputTensorSpec)
 	// convert each single tensor
-	if len(oic.conf.inputTemplateObjMap) > 0 || len(oic.conf.inputExprMap) > 0 {
+	if len(oic.conf.inputTemplateObjMap) > 0 || len(oic.conf.inputExprMap) > 0 || len(carried) > 0 {
 		for _, tensorSpec := range oic.conf.InputTensorSpec {
 			if program := oic.conf.inputExprMap[tensorSpec.Name]; program != nil {
-				data, length, err := tensorFromExpr(program, msg, tensorSpec)
+				tensor, data, length, err := tensorFromExpr(program, msg, tensorSpec)
 				if err != nil {
 					return nil, fmt.Errorf("input expression '%s': %w", tensorSpec.Name, err)
+				}
+				if tensor != nil {
+					if err := useTensor(tensorSpec, tensor); err != nil {
+						return nil, err
+					}
+					continue
 				}
 				oic.getLogger().Debug("Processed tensor via expression",
 					slog.String("tensor_name", tensorSpec.Name),
@@ -625,6 +859,12 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 				)
 				mapData[tensorSpec.Name] = data
 				mapLen[tensorSpec.Name] = length
+				continue
+			}
+			if tensor := carried[tensorSpec.Name]; tensor != nil && oic.conf.inputTemplateObjMap[tensorSpec.Name] == nil {
+				if err := useTensor(tensorSpec, tensor); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			if oic.conf.inputTemplateObjMap[tensorSpec.Name] != nil {
@@ -700,6 +940,12 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 
 	// Extract inputs from the tensor request
 	for _, inputSpec := range oic.conf.InputTensorSpec {
+		if shape := mapShape[inputSpec.Name]; shape != nil {
+			request.Inputs = append(request.Inputs, &pb.ModelInferRequest_InferInputTensor{
+				Name: inputSpec.Name, Datatype: inputSpec.DataType, Shape: shape,
+			})
+			continue
+		}
 		tensorInput, err := oic.buildInferInputTensor(mapLen[inputSpec.Name], inputSpec)
 		if err != nil {
 			return nil, err
@@ -1123,12 +1369,23 @@ func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx contex
 		return nil, fmt.Errorf("failed to marshal response: %w", err)
 	}
 
+	// The output tensors also travel with the result as named parts, in
+	// their raw form: a later node can use them without going through the
+	// JSON document.
+	tensors := outputTensors(response)
+	withTensors := func(builder *streams.GenericEventBuilder) *streams.GenericEventBuilder {
+		for name, tensor := range tensors {
+			builder.AddPart(name, tensor)
+		}
+		return builder
+	}
+
 	// Apply the output expression or template if specified
 	var finalData []byte
 	if oic.conf.outputExpr != nil {
 		// The expression sees the response document as the JSON body of an
-		// event of this flow.
-		document, err := streams.NewGenericEventBuilder(ctx).
+		// event of this flow, and the output tensors as its parts.
+		document, err := withTensors(streams.NewGenericEventBuilder(ctx)).
 			WithBody(responseJSON).
 			AddHeader("Content-Type", expr.ContentTypeJSON).
 			WithStatus(statusCode).
@@ -1144,7 +1401,7 @@ func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx contex
 		if err != nil {
 			return nil, fmt.Errorf("output_expr: %w", err)
 		}
-		builder := streams.NewGenericEventBuilder(ctx).WithBody(body).WithStatus(statusCode)
+		builder := withTensors(streams.NewGenericEventBuilder(ctx)).WithBody(body).WithStatus(statusCode)
 		if contentType != "" {
 			builder.AddHeader("Content-Type", contentType)
 		}
@@ -1161,7 +1418,7 @@ func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx contex
 		finalData = responseJSON
 	}
 	// Create result event
-	result, err := streams.NewGenericEventBuilder(ctx).
+	result, err := withTensors(streams.NewGenericEventBuilder(ctx)).
 		WithBody(finalData).
 		WithStatus(statusCode).
 		Build()

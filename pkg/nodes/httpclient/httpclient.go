@@ -224,33 +224,37 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 	childCtx, span := tr.Start(rootContext, "HTTP Client Node")
 	defer span.End()
 
-	// enrich message via grounding function
-	req, err := hc.conf.Ground(msg)
-	if err != nil {
-		return streams.NewErrorEventFrom(msg, err, 500), false
-	}
-
 	// The request body: the result of the input expression, of the input
-	// template, or the body of the event as it is.
+	// template, or the body of the event as it is. With an expression the
+	// body of the event is read only if the expression uses it.
 	var requestBody []byte
-	requestHeaders := req.GetHeaders()
+	var contentType string
+	var err error
 	switch {
 	case hc.conf.inExpr != nil:
-		var contentType string
 		requestBody, contentType, err = hc.conf.inExpr.EvalEvent(msg)
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: input_expr: %w", hc.name, err), expr.Status(err)), false
 		}
-		// The expression decides what the body is, unless the node's
-		// configuration says otherwise.
-		if contentType != "" && !util.HasHeader(hc.conf.Headers, "Content-Type") {
-			util.SetHeader(requestHeaders, "Content-Type", contentType)
+	default:
+		if body := msg.GetBody(); body != nil {
+			requestBody, err = util.ConvertBody(body, hc.conf.inTemplateObj)
+			if err != nil {
+				return streams.NewErrorEventFrom(msg, err, 500), false
+			}
 		}
-	case req.GetBody() != nil:
-		requestBody, err = util.ConvertBody(req.GetBody(), hc.conf.inTemplateObj)
-		if err != nil {
-			return streams.NewErrorEventFrom(msg, err, 500), false
-		}
+	}
+
+	// enrich message via grounding function
+	req, err := hc.conf.ground(msg, requestBody)
+	if err != nil {
+		return streams.NewErrorEventFrom(msg, err, 500), false
+	}
+	requestHeaders := req.GetHeaders()
+	// The expression decides what the body is, unless the node's
+	// configuration says otherwise.
+	if contentType != "" && !util.HasHeader(hc.conf.Headers, "Content-Type") {
+		util.SetHeader(requestHeaders, "Content-Type", contentType)
 	}
 	if requestBody != nil {
 		// add request body to span

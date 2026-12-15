@@ -346,19 +346,36 @@ func TestBinaryAndTextBodies(t *testing.T) {
 	image, err := streams.NewGenericEvent(context.Background(), []byte{0xff, 0xd8, 0xff}, "", "",
 		map[string]string{"Content-Type": "image/jpeg"}, nil, 200)
 	require.NoError(t, err)
-	program, err := Compile(`{"image_b64": base64.encode(body), "size": size(body)}`)
+	// An image body is an image: its bytes are bytes(body), and in a JSON
+	// result it is a base64 string.
+	program, err := Compile(`{"image_b64": body, "again": base64.encode(bytes(body)), "size": size(bytes(body))}`)
 	require.NoError(t, err)
 	body, _, err := program.EvalBody(context.Background(), EventVars(image))
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"image_b64": "/9j/", "size": 3}`, string(body))
+	assert.JSONEq(t, `{"image_b64": "/9j/", "again": "/9j/", "size": 3}`, string(body))
 
-	// Bytes pass through an expression unchanged.
+	// It passes through an expression unchanged, with its content type.
 	program, err = Compile(`body`)
 	require.NoError(t, err)
 	body, contentType, err := program.EvalBody(context.Background(), EventVars(image))
 	require.NoError(t, err)
 	assert.Equal(t, []byte{0xff, 0xd8, 0xff}, body)
+	assert.Equal(t, "image/jpeg", contentType)
+
+	// Bytes of no particular type pass through too; they do not say what
+	// they are.
+	binary, err := streams.NewGenericEvent(context.Background(), []byte{0xff, 0xfe, 0x00}, "", "",
+		map[string]string{"Content-Type": "application/octet-stream"}, nil, 200)
+	require.NoError(t, err)
+	body, contentType, err = program.EvalBody(context.Background(), EventVars(binary))
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xff, 0xfe, 0x00}, body)
 	assert.Empty(t, contentType)
+	program, err = Compile(`{"data": base64.encode(body), "size": size(body)}`)
+	require.NoError(t, err)
+	body, _, err = program.EvalBody(context.Background(), EventVars(binary))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"data": "//4A", "size": 3}`, string(body))
 
 	text, err := streams.NewGenericEvent(context.Background(), []byte("hello world"), "", "",
 		map[string]string{"Content-Type": "text/plain"}, nil, 200)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/g711"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 // RTSPAudioEvent carries a snapshot of the rolling LPCM audio buffer.
@@ -47,7 +48,7 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 	codec string, sampleRate, bitDepth, channels int) *RTSPAudioEvent {
 	dataCopy := make([]byte, len(audioData))
 	copy(dataCopy, audioData)
-	return &RTSPAudioEvent{
+	event := &RTSPAudioEvent{
 		audioData:  dataCopy,
 		codec:      codec,
 		sampleRate: sampleRate,
@@ -57,13 +58,17 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 		ctx:        ctx,
 		url:        url,
 	}
+	// The content of the event is an audio part: nodes read the format of
+	// the samples from it instead of parsing the headers.
+	event.SetMainPart(payload.NewPCM(dataCopy, sampleRate, bitDepth, channels, codec))
+	return event
 }
 
 // AudioContentType is the content type of audio events: raw linear PCM in
 // little-endian byte order, whatever the stream's codec; the sample size is
 // in the X-Audio-Bit-Depth header (16 for G.711). (It is not audio/L16,
 // which by definition is big-endian.)
-const AudioContentType = "audio/pcm"
+const AudioContentType = payload.ContentTypePCM
 
 func (e *RTSPAudioEvent) GetContentType() string      { return AudioContentType }
 func (e *RTSPAudioEvent) GetBody() []byte             { return e.audioData }

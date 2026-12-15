@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Data transformation in the service graph: design
 
-- Status: phase 1 is implemented; phases 2 to 5 are not started. Written 15 December 2026.
+- Status: phases 1 and 2 are implemented; phases 3 to 5 are not started. Written 15 December 2026.
 - Scope: how a graph converts data between services (JSON reshaping, image and audio conversion, tensor preparation) without calling a service for it.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -94,33 +94,40 @@ What they have in common, and what this design takes from them:
 
 ### 1. Typed payloads
 
-An event keeps its current interface. In addition it may carry **parts**: named, typed, immutable values.
+An event keeps its current interface. In addition it may carry **parts**: typed, immutable values (`streams.Part`, implemented in `pkg/streams/payload`).
 
-| Part type | Content | Default serialization (what `GetBody()` returns) |
+| Part | Content | Serialized form (what `GetBody()` returns) |
 |---|---|---|
-| `json` | A decoded JSON value | `application/json` |
-| `bytes` | Opaque bytes with a content type | As is |
-| `image` | A frame: pixel format (I420, RGB24, GRAY8), width, height, stride, planes | `image/jpeg`, at the quality configured where the frame was produced |
-| `audio` | Linear PCM: sample rate, channels, sample format (S16LE, F32LE) | `audio/L16` style raw PCM, with the existing `X-Audio-*` headers |
-| `tensor` | Open Inference data type, shape, little-endian data | Open Inference v2 JSON tensor |
+| Image | Encoded bytes (JPEG, PNG) or decoded pixels (a standard `image.Image`; a video frame is a YCbCr 4:2:0 image) | The bytes it was built from, or a JPEG at the quality configured where the frame was produced |
+| Audio | Linear PCM, little-endian: sample rate, bit depth, channels, source codec | The samples (`audio/pcm`) |
+| Tensor | Open Inference data type, shape, raw little-endian elements | The Open Inference v2 JSON tensor object |
+| Raw | Bytes of a known content type (a JSON document, text, anything else) | The bytes |
 
 Rules:
 
-- **Lazy, cached conversion.** A part holds whichever forms have been asked for. An `image` built from a JPEG decodes on first pixel access; an `image` built from pixels encodes on first `GetBody()`. Each conversion happens at most once per part, guarded for concurrent readers.
+- **Lazy, cached conversion.** An image built from a JPEG is decoded when its pixels are first needed; an image built from pixels is encoded when its bytes are first needed. Each conversion happens at most once per part and is safe to ask for from several goroutines.
 - **Immutability.** Parts are never modified, in line with the existing rule that events are immutable and may be shared by ensemble branches. An operation produces a new part.
-- **One main part.** An event has a main part, which defines `GetBody()` and `GetContentType()`, and optional named ones (for example `image` plus `detections`). Nodes that know nothing about parts see an ordinary event.
+- **Content and named parts.** An event has its content, which is either a body or one main part (then `GetBody()` and `GetContentType()` are those of the part), and any number of named parts next to it. Nodes that know nothing about parts see an ordinary event.
+- **Named parts travel with the event.** A node replaces the content of the events it processes; the named parts are inherited by every event derived from an event, like its ID and origin. A later node can therefore use the picture an earlier node sent to a detector without the detector returning it. Parts added inside ensemble branches do not survive the merge; those the event had when it entered do.
+- **Images are recognised by content type.** A body with an `image/...` content type is an image wherever it comes from (an upload, a service response), built once per event so that its decoded form is shared. A response therefore needs no declaration to be usable as an image downstream.
 - **Serialization at the edge** is decided by the node that sends:
-  - HTTP and WebSocket nodes send the main part's default serialization, or the result of an input mapping (see below). A mapping that returns a map containing image parts serializes them as base64 strings; a `multipart` option sends them as separate parts instead.
-  - The OpenInference node sends `tensor` parts whose names match its `input_tensor_spec` directly as raw tensor contents, with no JSON text in between.
-  - Sinks use the default serialization.
-- **Responses** from services arrive as `bytes` or `json`, as today. A node can declare that a response is an image (`output_part: image`), which makes it lazily decodable downstream.
+  - HTTP and WebSocket nodes send the serialized content, or the result of an input mapping. Inside a JSON result an image or audio part is a base64 string and a tensor its JSON object.
+  - The OpenInference node sends the tensors the event carries for its inputs (a named part with the name of an input, or the content when it is a tensor) as raw tensor contents, with no JSON text in between, and attaches its output tensors to the result as named parts.
+  - Sinks, and the reply of the HTTP source, use the serialized content.
+- **Derived values are cached on the event** (`streams.Memo`): the decoded JSON body, the image of an image body. An event that passes several expressions, in one node or in several, is decoded once.
 
 Implementation notes:
 
-- New package `pkg/streams/payload` for the part types and conversions. Events expose parts through an optional interface (`Parts() map[string]Part`, `MainPart() Part`), following the pattern of the existing optional `envelope` interface. `Inherit` carries parts forward only when the child event asks for it.
-- The RTSP H.264 path emits an `image` part holding the decoded I420 frame. JPEG encoding moves from the source to the first consumer that needs bytes, and disappears when the consumer is a `media` node.
-- The MJPEG source and the RTSP MJPEG path keep emitting JPEG bytes, now wrapped as an `image` part so that decoding is shared.
+- The `Part` interface lives in `pkg/streams`, next to `Event`; the part types live in `pkg/streams/payload`. Events expose parts through an optional interface (`MainPart()`, `NamedParts()`), following the pattern of the existing optional `envelope` interface; `Inherit` merges the named parts of the parent into the child.
+- The RTSP H.264 path emits the decoded frame (copied: the decoder reuses its buffer) as an image part. JPEG encoding moves from the source to the first consumer that reads the body, and does not happen when no consumer does.
+- The MJPEG source and the RTSP MJPEG path emit their JPEG bytes as an image part, so that decoding is shared. RTSP audio is an audio part.
+- The OpenInference node still builds its JSON response document for the body of the result. The output tensors are attached as parts next to it, as references to the raw data. Building the document only on demand would save the encoding of large tensors, but a tensor holding NaN cannot be encoded as JSON, and today that is reported as an error of the node; a lazy body would turn it into an empty body later. It is left as it is until profiles show the cost.
 - No buffer pooling in the first version. Parts are shared between branches, so ownership is not obvious; pooling is added only if profiles show allocation as a bottleneck.
+
+Not built, against the first draft of this document:
+
+- `output_part` on the HTTP node, to declare a response an image. Recognising images by content type makes it unnecessary.
+- A `multipart` option for HTTP requests with several parts. No example needs it: a mapping sends an image next to JSON as base64, and phase 3 removes the services that would receive it. Moved to phase 5, by demand.
 
 ### 2. Expressions: CEL
 
@@ -138,8 +145,8 @@ Why CEL:
 
 | Variable | Content |
 |---|---|
-| `body` | The main part: a JSON value for `json`, `bytes` for raw bodies, an opaque handle for `image`, `audio` and `tensor` (phase 2). Until parts exist, the body is decoded according to its content type; JSON sent as `text/plain` or without a content type is recognised |
-| `parts` | Map of named parts (phase 2) |
+| `body` | The content of the event: an image, an audio buffer or a tensor when the event carries one or its content type is an image type; otherwise the body decoded according to its content type (JSON sent as `text/plain` or without a content type is recognised) |
+| `parts` | Map of named parts: images, audio buffers and tensors as such, other parts decoded like a body |
 | `headers`, `fields` | Headers (names in lower case) and query parameters of the current event |
 | `status`, `content_type`, `id` | Event attributes |
 | `origin` | The source request: `origin.headers`, `origin.fields`, `origin.method`, `origin.path`, `origin.url`, `origin.id` |
@@ -155,6 +162,8 @@ Why CEL:
 | Ensemble | `merge_mode: expr` with `expr` | The merged body |
 | New `transform` node (`type: service`, `kind: transform`) | `expr`, optional `headers` map of expressions | A mapping step with no service call |
 | `media` node operations | Any parameter marked as dynamic (crop boxes, regions to blur, labels to draw) | The parameter value |
+
+**Parts in expressions.** An image, an audio buffer or a tensor is an opaque value with properties (`body.width`, `parts.scores.shape`). `bytes(part)` is its serialized form (for a tensor, its raw elements), `pixels(image)` its pixels as a `UINT8` tensor `[height, width, channels]`, `image(bytes)` the image the bytes encode. As the whole result of an expression a part is passed on as it is, without being serialized.
 
 **Environment.** Standard library plus the `cel-go` extensions for strings, encoders (base64), math, lists, sets, bindings and two-variable comprehensions; optional types enabled (`body.?x.orValue(0)`); cross-type numeric comparison enabled, because JSON numbers arrive as `double` and `body.count > 1` must work.
 
@@ -289,7 +298,7 @@ Anything the catalog and CEL cannot express is a service node, as today: a Digit
 | Item | Risk or question | How it is settled |
 |---|---|---|
 | Memory of raw frames | A 1080p I420 frame is about 3 MB, RGB about 6 MB, against roughly 100 to 300 KB as JPEG. A queue of N events holds N frames. | Document it; default queue sizes for nodes fed by a video source; measure in phase 2. Converting to the model's input size early keeps frames small. |
-| Pure Go JPEG speed | May limit frame rate on high-resolution streams. | Benchmark in phase 2 on 1080p frames against libjpeg-turbo. The result decides the build tag. |
+| Pure Go JPEG speed | Limits the frame rate of high-resolution streams wherever a JPEG is really needed (an HTTP service, a sink). | Measured in phase 2 (see the tasks): libjpeg-turbo encodes a 1080p frame about 9 times faster and decodes it about 5 times faster. A build tag for it is justified for graphs that send high-resolution frames as JPEG at more than a few frames per second; it stays in phase 5. Frames that go to a model as tensors no longer pass through JPEG at all. |
 | Lazy conversion under sharing | Two branches asking for the same conversion at once. | Conversions are guarded per part and tested under the race detector. |
 | CEL ergonomics | Strict numeric types and errors on missing fields surprise authors. | Cross-type comparison and optional types are enabled; documentation leads with both traps; error messages name the expression. |
 | Is CEL plus the catalog enough? | Unknown until real pipelines are migrated. | Phase 1 and phase 3 each end by rewriting existing examples. Any transformation that still needs a Python service is recorded; a recurring pattern becomes a catalog operation or a custom function, and only a class of them justifies Starlark or WASM. |
@@ -356,17 +365,87 @@ Found while implementing:
 
 Done when an RTSP H.264 frame reaches an OpenInference model as a tensor without a JPEG being produced, existing graphs and examples run unchanged, and the benchmark results are recorded in this document.
 
-- [ ] Package `pkg/streams/payload`: part types `json`, `bytes`, `image`, `audio`, `tensor`; immutability; default serialization of each. (M)
-- [ ] Lazy cached conversions: JPEG and PNG to image and back, I420 to RGB, tensor to Open Inference JSON; safe for concurrent readers; race tests. (M)
-- [ ] Event support: optional parts interface, main part defining `GetBody()` and `GetContentType()`, propagation through `Inherit` and the ensemble join. (M)
-- [ ] CEL binding for parts: `parts`, opaque handles for media, base64 serialization when a media part appears in a JSON result. (S)
-- [ ] RTSP source: emit the decoded H.264 frame as an `image` part; JPEG encoding on demand at the configured `jpeg_quality`. (S)
-- [ ] MJPEG source and RTSP MJPEG path: wrap JPEG bytes as an `image` part. (S)
-- [ ] RTSP audio: emit an `audio` part; headers unchanged. (S)
-- [ ] OpenInference node: send `tensor` parts matching `input_tensor_spec` as raw contents (gRPC and REST); return output tensors as `tensor` parts. (M)
-- [ ] HTTP node: `output_part` to type a response; `multipart` option for requests with several parts. (M)
-- [ ] Sinks (MJPEG, file, folder, webhook, WebSocket): verify they receive the default serialization; regression tests. (S)
-- [ ] Benchmarks: JPEG decode and encode of 1080p frames in pure Go against libjpeg-turbo; memory per queued frame; end-to-end frame latency before and after on the `pipeline` example. Record the results and the decision on the build tag here. (M)
+Implemented on 15 December 2026. The code is in `pkg/streams` (`Part`, named parts, `Memo`), `pkg/streams/payload`, `pkg/expr` and the nodes and sources; the README has an "Images, audio and tensors" section. The tests that existed before this work pass unchanged. Two tests written in phase 1 changed, because a body with an image content type is now an image in expressions and no longer bytes (`base64.encode(body)` became `body` inside a JSON result, or `base64.encode(bytes(body))`). The examples were not run again in containers.
+
+- [x] Package `pkg/streams/payload`: image, audio, tensor and raw parts; immutability; serialized form of each. JSON has no part type of its own: it is a raw part, decoded once per event. (M)
+- [x] Lazy cached conversions: JPEG and PNG to image and back, YCbCr to RGB, BGR and gray, tensor to Open Inference JSON; safe for concurrent readers; race tests. (M)
+- [x] Event support: optional parts interface, main part defining `GetBody()` and `GetContentType()`, named parts inherited by derived events and kept across the ensemble join; per-event cache of derived values. (M)
+- [x] CEL binding for parts: `body` and `parts`, opaque values with properties, `bytes`, `pixels`, `image`; base64 when an image or audio part appears in a JSON result, the JSON object for a tensor. (S)
+- [x] `transform` node: `parts` to set named parts; typed content passed on without being serialized. (S, added)
+- [x] RTSP source: emit the decoded H.264 frame as an image part; JPEG encoding on demand at the configured `jpeg_quality`, byte for byte what the source produced before. (S)
+- [x] MJPEG source and RTSP MJPEG path: emit the JPEG as an image part. (S)
+- [x] RTSP audio: emit an audio part; headers unchanged. (S)
+- [x] OpenInference node: send the tensors the event carries for its inputs as raw contents (gRPC; converted to typed values for REST); accept a tensor from an input expression; return output tensors as parts. (M)
+- [x] HTTP node: a request built by an expression no longer reads, and so no longer encodes, content it does not send. `output_part` and `multipart` are not built (see [Typed payloads](#1-typed-payloads)). (S)
+- [x] Sinks: they read the body of the event, which is the serialized content; regression test with a decoded frame at the MJPEG sink. (S)
+- [x] Benchmarks: JPEG decode and encode of 1080p frames in pure Go against libjpeg-turbo; memory per frame; cost of turning a frame into a model request with and without JPEG. Results below. (M)
+- [x] Run a graph on an H.264 stream and compare the frame latency with the previous version. Results under "Run on an H.264 stream" below. (The `pipeline` example was not used: its stream is MJPEG, and its inference services are not needed to measure the graph.)
+
+Benchmarks on a 1080p frame with photographic content, in a Linux arm64 container on an Apple M4 Pro (Go 1.26, libjpeg-turbo from Debian 12):
+
+| Operation | Pure Go | libjpeg-turbo |
+|---|---|---|
+| Encode a frame as JPEG (quality 80) | 25.1 ms | 2.7 ms |
+| Decode a JPEG to YCbCr | 14.2 ms | 2.7 ms |
+| Decode a JPEG to RGB | 18.4 ms | 3.1 ms |
+| Decode a JPEG to RGB at a quarter of the size (480×270) | — | 2.1 ms |
+| Copy a decoded frame (what the source does per frame) | 0.4 ms | — |
+| Decoded frame to an RGB tensor | 4.0 ms | — |
+
+| Form of a 1080p frame | Size |
+|---|---|
+| Decoded, YCbCr 4:2:0 (what an event from an H.264 stream holds) | 3.1 MB |
+| RGB tensor | 6.2 MB |
+| JPEG, quality 80 | 0.27 MB |
+
+What this means for a graph:
+
+- **A frame that goes to a model as a tensor** costs about 4.4 ms (copy and conversion) instead of 25 ms to encode it in the source, plus the decoding in the model server that is no longer needed. Building the model request from a frame (`BenchmarkFrameToRequest`, same machine, macOS) takes 4.8 ms with `pixels(body)` against 20.4 ms with the JPEG.
+- **A frame that is still sent as a JPEG** costs what it did, now in the worker of the node that sends it instead of the source's packet callback, and nothing if no node or sink reads it.
+- **Decision on the libjpeg-turbo build tag:** justified where a graph must produce or read JPEGs of high-resolution frames at more than a few frames per second (pure Go caps one core at about 40 encodes per second at 1080p). It is kept in phase 5 and is no longer a guess. Its reduced-size decoding would also make "1080p JPEG to a model-sized tensor" about nine times cheaper than in pure Go.
+- **Memory:** a queued decoded frame is about eleven times the size of its JPEG. Queues in front of nodes fed by a video source should be sized with that in mind; the README says so.
+
+Run on an H.264 stream (15 December 2026). The sample video of the examples (H.264, 30 frames per second) was served over RTSP by go2rtc, re-encoded at its own size (960×540) and scaled to 1080p. Service Graph was built with the `openh264` tag from the previous commit (phase 1, where the source encodes every frame as a JPEG) and from the working tree, and run for 900 frames per configuration in a Linux arm64 container (8 CPUs of an Apple M4 Pro).
+
+Two graphs were measured:
+
+- **A, JPEG to a service:** every frame is posted to an HTTP service. The same graph for both versions.
+- **B, frame to a model:** every frame goes to an Open Inference (gRPC) model. Before, as a JPEG in a `UINT8` tensor that the model server decodes; now, as a tensor of its pixels (`pixels(body)`).
+
+End-to-end latency per frame, in milliseconds, from the moment the frame was due by the stream's own clock to its delivery (to the service in A, to a collector after the model answered in B):
+
+| Graph | Stream | Workers | Before: mean / p50 / p90 | Now: mean / p50 / p90 |
+|---|---|---|---|---|
+| A | 540p | 1 | 9.0 / 10.5 / 12.5 | 8.9 / 10.5 / 12.2 |
+| A | 1080p | 1 | 38.6 / 31.0 / 66.4 | 34.5 / 30.4 / 54.5 |
+| A | 1080p | 4 | 48.1 / 35.0 / 76.0 | 30.7 / 30.0 / 37.4 |
+| B | 540p | 1 | 14.1 / 15.6 / 17.3 | 4.4 / 6.6 / 8.9 |
+| B | 1080p | 1 | 63.4 / 57.1 / 89.8 | 19.0 / 17.0 / 37.2 |
+
+CPU and memory at 30 frames per second:
+
+| Graph | Stream | Service Graph, CPU cores: before → now | Model server, CPU cores: before → now | Service Graph, peak memory: before → now |
+|---|---|---|---|---|
+| A | 540p | 0.34 → 0.34 | — | 50 → 58 MB |
+| A | 1080p | 0.89 → 0.92 | — | 95 → 120 MB |
+| B | 540p | 0.33 → 0.23 | 0.20 → 0.05 | 56 → 68 MB |
+| B | 1080p | 0.94 → 0.53 | 0.52 → 0.16 | 104 → 155 MB |
+
+What the run shows:
+
+- **Frames sent as JPEG cost what they did.** Latency and CPU of graph A are unchanged at 540p and within run-to-run variation at 1080p with one worker (three runs of the previous version, whose encoding does not depend on the number of workers, gave means of 38.6, 41.9 and 48.1 ms; two runs of the new one with one worker gave 34.5 and 35.6 ms).
+- **`num_instances` now applies to the encoding.** The frame is encoded by the worker of the node that sends it, so several workers encode in parallel. In the previous version the source encoded one frame at a time, whatever the node's setting: with four workers the 90th percentile at 1080p is 37 ms against 76 ms.
+- **A frame sent to a model as pixels arrives about three times sooner** at 1080p (17 ms against 57 ms at the median), Service Graph uses a little over half the CPU, and the model server a third.
+- **One 1080p stream at 30 frames per second sent as JPEG takes about 0.9 of a core** in either version. This is the pure Go JPEG encoder at its limit, and the case the libjpeg-turbo build tag is for.
+- **Memory grows** by 8 to 25 MB for graph A and by about 50 MB for graph B at 1080p (more with more workers, each holding a frame and its tensor), as expected from decoded frames.
+
+How it was measured, and its limits:
+
+- Both versions were patched, in copies outside the repository, to send two headers with every frame: the time the source's packet callback saw the complete frame, and the frame's RTP timestamp. A collector records them on delivery.
+- The latency is computed against the RTP timestamp, not the callback time. The previous version encodes inside the packet callback, so a frame that arrives while it is busy waits in the socket buffer before it is timestamped; measured from the callback, that wait is invisible and the previous version looks better than it is (at 1080p, 37 to 44 ms of such waiting at the 90th percentile, against 2 to 3 ms now). The offset between the two clocks is taken per run as the 10th percentile of (callback time − RTP time).
+- The stream server delivers frames with jitter of its own (up to about 45 ms at the 99th percentile), which is why the 99th percentiles of all runs lie between 60 and 170 ms and are not in the table.
+- The model in graph B is a stand-in that returns one byte. For the previous version it decodes the JPEG with the Go decoder, as a model server must before it can use the frame; a server decoding with libjpeg-turbo would take roughly 14 ms less per 1080p frame, which would put the previous median near 43 ms.
+- The source is a file transcoded and paced by go2rtc, not a physical camera. One machine, one run per configuration except where stated.
 
 ### Phase 3 — Image operations
 
@@ -400,10 +479,12 @@ Done when the `asr` example, with go2rtc reconfigured to serve G.711 at 8 kHz in
 Scheduled when a pipeline needs it.
 
 - [ ] Fan-out and gather: one event per element of a list part, results joined by event ID; defined behaviour for synchronous sources and for errors in a sub-event.
-- [ ] `libjpegturbo` build tag and release image variant, if the phase 2 benchmark justifies it (together with the H.264 image variant from the hardening list).
+- [ ] `libjpegturbo` build tag and release image variant, for graphs that produce or read JPEGs of high-resolution frames at a high rate (see the phase 2 benchmark) (together with the H.264 image variant from the hardening list).
 - [ ] `log_mel` with parity tests against the Whisper and librosa implementations.
 - [ ] Review of the transformations still done in Python services after phases 1 to 4; decide whether a script node (Starlark) or WASM modules are warranted.
 - [ ] Additional image formats (WebP decode) and operations requested by users.
+- [ ] `multipart` requests from the HTTP node, to send an image and its metadata without base64.
+- [ ] OpenInference node: build the JSON response document only when the body is read, once a way to report a tensor that JSON cannot express (NaN) is settled.
 
 ## References
 

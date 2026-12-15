@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 const (
@@ -31,7 +32,9 @@ type Configuration struct {
 	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
 }
 
-// MJPEGEvent represents a single JPEG frame from the MJPEG stream
+// MJPEGEvent represents a single JPEG frame from the MJPEG stream. Its
+// content is an image part (see payload.Image), so the nodes that work on
+// the pixels of the frame share one decoding of it.
 type MJPEGEvent struct {
 	streams.GenericEvent
 	jpegData  []byte
@@ -50,6 +53,7 @@ func NewMJPEGEvent(ctx context.Context, jpegData []byte, frameNum int64, url str
 		ctx:       ctx,
 		url:       url,
 	}
+	event.SetMainPart(payload.NewEncodedImage(jpegData, payload.ContentTypeJPEG))
 	return event
 }
 

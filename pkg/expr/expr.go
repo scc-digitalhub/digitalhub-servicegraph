@@ -23,6 +23,7 @@ import (
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/ext"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 )
 
 // DefaultCostLimit is the evaluation cost an expression may reach before it
@@ -65,6 +66,7 @@ const (
 	VarContentType = "content_type"
 	VarID          = "id"
 	VarOrigin      = "origin"
+	VarParts       = "parts"
 	VarResults     = "results"
 )
 
@@ -104,6 +106,7 @@ func environment(s scope) (*cel.Env, error) {
 			cel.Variable(VarOrigin, cel.MapType(cel.StringType, cel.DynType)),
 		}
 		opts = append(opts, functions()...)
+		opts = append(opts, partFunctions()...)
 		base, err := cel.NewEnv(opts...)
 		if err != nil {
 			envErr = err
@@ -115,6 +118,7 @@ func environment(s scope) (*cel.Env, error) {
 			cel.Variable(VarFields, cel.MapType(cel.StringType, cel.StringType)),
 			cel.Variable(VarStatus, cel.IntType),
 			cel.Variable(VarContentType, cel.StringType),
+			cel.Variable(VarParts, cel.MapType(cel.StringType, cel.DynType)),
 		)
 		if err != nil {
 			envErr = err
@@ -186,6 +190,7 @@ func compile(source string, s scope, condition bool) (*Program, error) {
 		cel.InterruptCheckFrequency(interruptCheckFrequency),
 	}
 	options = append(options, functionCosts()...)
+	options = append(options, cel.CostTrackerOptions(partFunctionCosts()...))
 	program, err := env.Program(ast, options...)
 	if err != nil {
 		return nil, fmt.Errorf("invalid expression: %w", err)
@@ -256,11 +261,17 @@ func (p *Program) eval(ctx context.Context, vars map[string]any) (ref.Val, error
 }
 
 // Eval evaluates the program and returns its result as a Go value: nil, bool,
-// int64, uint64, float64, string, []byte, []any or map[string]any.
+// int64, uint64, float64, string, []byte, []any or map[string]any. A result
+// that is a typed part (an image, a tensor, ...) is returned as that
+// streams.Part; inside a list or a map a part is what it is in a JSON result
+// (see EvalBody).
 func (p *Program) Eval(ctx context.Context, vars map[string]any) (any, error) {
 	out, err := p.eval(ctx, vars)
 	if err != nil {
 		return nil, err
+	}
+	if part, ok := resultPart(out); ok {
+		return part, nil
 	}
 	native, err := toNative(out)
 	if err != nil {
@@ -288,8 +299,12 @@ func (p *Program) EvalBool(ctx context.Context, vars map[string]any) (bool, erro
 //   - bytes are the body as they are, and the content type is empty: the
 //     expression does not say what the bytes are;
 //   - a string is the body as text ("text/plain");
+//   - a typed part (an image, an audio buffer, a tensor) is its serialized
+//     form, with its content type;
 //   - anything else (a map, a list, a number, a boolean, null) is encoded as
-//     JSON ("application/json").
+//     JSON ("application/json"). Inside it bytes are a base64 string, as is
+//     an image or an audio buffer; a tensor is its Open Inference JSON
+//     object.
 func (p *Program) EvalBody(ctx context.Context, vars map[string]any) (body []byte, contentType string, err error) {
 	out, err := p.eval(ctx, vars)
 	if err != nil {
@@ -300,6 +315,35 @@ func (p *Program) EvalBody(ctx context.Context, vars map[string]any) (body []byt
 		return nil, "", &Error{Source: p.source, Err: err}
 	}
 	return body, contentType, nil
+}
+
+// Result is what an expression that produces the content of an event
+// produced: a typed part, or a body with its content type (see EvalBody).
+type Result struct {
+	// Part is the result when it is a typed part; Body is then nil. Using
+	// the part as it is, instead of its serialized form, spares the
+	// serialization when the next node does not need it.
+	Part streams.Part
+	// Body and ContentType are the result otherwise.
+	Body        []byte
+	ContentType string
+}
+
+// EvalResult evaluates the program and returns its result as the content of
+// an event.
+func (p *Program) EvalResult(ctx context.Context, vars map[string]any) (Result, error) {
+	out, err := p.eval(ctx, vars)
+	if err != nil {
+		return Result{}, err
+	}
+	if part, ok := resultPart(out); ok {
+		return Result{Part: part}, nil
+	}
+	body, contentType, err := toBody(out)
+	if err != nil {
+		return Result{}, &Error{Source: p.source, Err: err}
+	}
+	return Result{Body: body, ContentType: contentType}, nil
 }
 
 // EvalString evaluates the program and returns its result as text: a string
