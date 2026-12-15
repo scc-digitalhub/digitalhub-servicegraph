@@ -47,6 +47,10 @@ type WSSource struct {
 	// stopping is set when the source is shutting down and its connections
 	// are being closed.
 	stopping atomic.Bool
+	// forced is closed when the stop budget has run out: connection handlers
+	// stop waiting for their flows and finish at once, so none outlives the
+	// source (and keeps using node resources the application then releases).
+	forced chan struct{}
 }
 
 // Upgrader is used to upgrade HTTP connections to WebSocket connections.
@@ -79,6 +83,7 @@ func (s *WSSource) serve(ctx context.Context, factory sources.FlowFactory) error
 
 	s.connections = make(map[*websocket.Conn]bool)
 	s.mutex = &sync.Mutex{}
+	s.forced = make(chan struct{})
 
 	// Per-instance mux and server (avoid http.DefaultServeMux which causes
 	// duplicate-handler panics when WSSource is instantiated more than once).
@@ -158,12 +163,15 @@ func (s *WSSource) closeConnections(timeout time.Duration) {
 			_ = conn.Close()
 		}
 		s.mutex.Unlock()
-		// Writing to a closed connection fails at once, so the handlers end
-		// now; what they could not deliver is lost.
+		// The handlers stop waiting for their flows, and writing to a closed
+		// connection fails at once, so they end now; what they could not
+		// deliver is lost.
+		close(s.forced)
+		s.undrained.Store(true)
 		select {
 		case <-finished:
 		case <-time.After(time.Second):
-			s.undrained.Store(true)
+			s.logger.Warn("Connection handlers did not finish after their connections were closed")
 		}
 	}
 }
@@ -347,7 +355,10 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 			s.logReadEnd(err)
 			break
 		}
-		input <- event
+		select {
+		case input <- event:
+		case <-s.forced: // the flow does not take input and the stop budget is spent
+		}
 	}
 	s.logger.Info("Input processing closed")
 
@@ -355,9 +366,22 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 	close(input)
 	// Give in-flight results a bounded time to be written back, then close
 	// the connection and free its slot.
-	drained := sources.WaitDrained(flowDone, connectionDrainTimeout, s.logger)
+	drained := false
+	timer := time.NewTimer(connectionDrainTimeout)
+	select {
+	case <-flowDone:
+		drained = true
+	case <-timer.C:
+		s.logger.Warn("The connection's flow did not finish in time; its results are lost",
+			slog.Duration("timeout", connectionDrainTimeout))
+	case <-s.forced:
+	}
+	timer.Stop()
 	if drained {
-		<-outputDone
+		select {
+		case <-outputDone:
+		case <-s.forced:
+		}
 	} else {
 		s.undrained.Store(true)
 	}

@@ -6,7 +6,6 @@ package rtsp
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -23,10 +22,12 @@ import (
 )
 
 // RTSPAudioEvent carries a snapshot of the rolling LPCM audio buffer.
-// All payloads are delivered as 16-bit big-endian linear PCM regardless of
-// the wire codec (LPCM, G.711 µ-law, or G.711 A-law); the original codec is
-// reported in the X-Audio-Codec header so downstream nodes can identify the
-// source without inspecting the bytes.
+// All payloads are delivered as linear PCM in little-endian byte order
+// regardless of the wire codec (LPCM, G.711 µ-law, or G.711 A-law). G.711 is
+// expanded to 16 bits; LPCM keeps the stream's sample size, reported in the
+// X-Audio-Bit-Depth header. The original codec is reported in the
+// X-Audio-Codec header so downstream nodes can identify the source without
+// inspecting the bytes.
 type RTSPAudioEvent struct {
 	streams.GenericEvent
 	audioData  []byte
@@ -58,9 +59,10 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 	}
 }
 
-// AudioContentType is the content type of audio events: raw signed 16-bit
-// PCM in little-endian byte order, whatever the stream's codec. (It is not
-// audio/L16, which by definition is big-endian.)
+// AudioContentType is the content type of audio events: raw linear PCM in
+// little-endian byte order, whatever the stream's codec; the sample size is
+// in the X-Audio-Bit-Depth header (16 for G.711). (It is not audio/L16,
+// which by definition is big-endian.)
 const AudioContentType = "audio/pcm"
 
 func (e *RTSPAudioEvent) GetContentType() string      { return AudioContentType }
@@ -84,15 +86,25 @@ func (e *RTSPAudioEvent) GetHeaders() map[string]string {
 func (e *RTSPAudioEvent) GetHeader(key string) string { return e.GetHeaders()[key] }
 
 // audioBuffer is a mutex-protected rolling byte buffer.
-// Oldest bytes are discarded when the buffer exceeds maxBytes.
+// Oldest bytes are discarded when the buffer exceeds maxBytes, a whole frame
+// (one sample of every channel) at a time, so that the buffer and every chunk
+// taken from it start on a frame boundary.
 type audioBuffer struct {
 	mu       sync.Mutex
 	data     []byte
 	maxBytes int
+	frame    int // bytes per frame; 1 until the format is known
 }
 
 func newAudioBuffer(maxBytes int) *audioBuffer {
-	return &audioBuffer{maxBytes: maxBytes}
+	return &audioBuffer{maxBytes: maxBytes, frame: 1}
+}
+
+// setFormat sets the frame size from the PCM format the buffer receives.
+func (b *audioBuffer) setFormat(bitDepth, channels int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.frame = max((bitDepth+7)/8, 1) * max(channels, 1)
 }
 
 // append adds samples to the buffer, trimming the oldest bytes if needed.
@@ -100,8 +112,9 @@ func (b *audioBuffer) append(samples []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.data = append(b.data, samples...)
-	if len(b.data) > b.maxBytes {
-		b.data = b.data[len(b.data)-b.maxBytes:]
+	if excess := len(b.data) - b.maxBytes; excess > 0 {
+		excess = (excess + b.frame - 1) / b.frame * b.frame // whole frames
+		b.data = b.data[min(excess, len(b.data)):]
 	}
 }
 
@@ -117,11 +130,13 @@ func (b *audioBuffer) snapshot() []byte {
 	return out
 }
 
-// latestChunk returns a copy of the last chunkSize bytes in the buffer.
-// Returns nil when the buffer contains fewer than chunkSize bytes.
+// latestChunk returns a copy of the last chunkSize bytes in the buffer,
+// rounded down to whole frames. Returns nil when the buffer contains fewer
+// than that.
 func (b *audioBuffer) latestChunk(chunkSize int) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	chunkSize = max(chunkSize/b.frame*b.frame, b.frame)
 	if len(b.data) < chunkSize {
 		return nil
 	}
@@ -130,23 +145,34 @@ func (b *audioBuffer) latestChunk(chunkSize int) []byte {
 	return chunk
 }
 
-func convertBigEndianToLittleEndian(in []byte) []byte {
+// toLittleEndian converts big-endian PCM samples (as RTP carries them) of
+// bitDepth bits to little-endian by reversing the bytes of each sample.
+// Samples of one byte (or less) have no byte order and are copied as they
+// are, as is a trailing partial sample.
+func toLittleEndian(in []byte, bitDepth int) []byte {
 	out := make([]byte, len(in))
-	for i := 0; i+1 < len(in); i += 2 {
-		v := binary.BigEndian.Uint16(in[i:])
-		binary.LittleEndian.PutUint16(out[i:], v)
+	copy(out, in)
+	width := (bitDepth + 7) / 8
+	if width < 2 {
+		return out
+	}
+	for i := 0; i+width <= len(out); i += width {
+		sample := out[i : i+width]
+		for a, b := 0, width-1; a < b; a, b = a+1, b-1 {
+			sample[a], sample[b] = sample[b], sample[a]
+		}
 	}
 	return out
 }
 
 // audioFormat holds the PCM encoding parameters discovered during track setup.
 // They are forwarded to every RTSPAudioEvent so downstream nodes can interpret
-// the payload.  bitDepth is always 16 (the expanded L16 representation);
-// codec identifies the wire encoding before expansion.
+// the payload: bitDepth is the stream's sample size for LPCM and 16 for G.711
+// (expanded); codec identifies the wire encoding before expansion.
 type audioFormat struct {
 	codec      string // "lpcm", "g711-ulaw", "g711-alaw"
 	sampleRate int
-	bitDepth   int // always 16 after expansion
+	bitDepth   int // the LPCM sample size, or 16 for expanded G.711
 	channels   int
 }
 
@@ -172,15 +198,16 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 		}
 		c.OnPacketRTP(medi, lpcmFmt, func(pkt *rtp.Packet) {
 			samples, err := rtpDec.Decode(pkt)
-			samples = convertBigEndianToLittleEndian(samples)
 			if err != nil {
 				logger.Warn("LPCM decode error", slog.Any("error", err))
 				return
 			}
+			samples = toLittleEndian(samples, lpcmFmt.BitDepth)
 			if len(samples) > 0 {
 				buf.append(samples)
 			}
 		})
+		buf.setFormat(lpcmFmt.BitDepth, lpcmFmt.ChannelCount)
 		af := audioFormat{
 			codec:      "lpcm",
 			sampleRate: lpcmFmt.SampleRate,
@@ -232,6 +259,7 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 		}
 	})
 
+	buf.setFormat(16, g711Fmt.ChannelCount)
 	af := audioFormat{
 		codec:      codecName,
 		sampleRate: g711Fmt.SampleRate,

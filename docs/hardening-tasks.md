@@ -124,7 +124,7 @@ Follow-ups, with the decisions taken:
 - [x] `forward_params` on the HTTP node. Decision: nothing is forwarded unless listed (`"*"` for all); configured `params` win.
 - [x] Switch node. Decision: a branch without a condition is the default branch (at most one, anywhere in the list); an event that matches no condition, when there is no default branch, becomes an error with status 422. Error events from earlier nodes go around the switch. Previously unmatched events went to the last branch even if its own condition did not match.
 - [x] The event ID is visible outside servicegraph as `X-Event-Id`: sent by the HTTP node and the webhook sink, used as the request id of OpenInference calls, and returned by the HTTP source with every reply and acknowledgement.
-- [x] WebSocket node correlation. Decision: left as is. Messages received from a WebSocket service are new events, so an ensemble branch containing a WebSocket node is joined by arrival order. This is documented in the README.
+- [x] WebSocket node correlation. Decision: left as is (confirmed after the second pull request review, where arrival-order matching was accepted as a feature). Messages received from a WebSocket service are new events, so an ensemble branch containing a WebSocket node is joined by arrival order. This is documented in the README.
 
 Open:
 
@@ -221,7 +221,7 @@ High:
 - [x] The README lost about 300 lines (Operations, environment-variable interpolation, strict validation, Quick Start, Designer) in the commit that added the examples' READMEs: a search for the heading `## Examples` also matched `### Examples`. Restored; the README now differs from the version before that commit only by the intended additions.
 - [x] The circuit breaker never opened for a service that hangs: the HTTP source's request context, not its `process_timeout` deadline, travelled with the event, so the node saw "cancelled" and recorded nothing. The event now carries the deadline; a call cut short by the request's deadline counts as a failure, a cancelled one as abandoned (`resilience.Breaker.RecordOutcome`), in the HTTP and OpenInference nodes. Events whose deadline passed before the node are not sent.
 - [x] Ensemble: a late result whose event had dropped out of the memory of resolved events was attached to whichever event was waiting. Results that descend from an admitted event, or come from a branch seen to carry IDs through, are now matched by ID only.
-- [x] Ensemble: in a branch matched by arrival order (WebSocket node), one join timeout shifted every later pairing by one. The ensemble now counts the results each such branch still owes to resolved events and discards them when they arrive.
+- [x] Ensemble: in a branch matched by arrival order (WebSocket node), one join timeout shifted every later pairing by one. The ensemble now counts the results each such branch still owes to resolved events and discards them when they arrive. (Replaced by sequence numbers in the second review.)
 - [x] Ensemble: `fail_fast` waited for the slowest branch (for ever without `join_timeout_ms`). The first failure now resolves the event at once.
 - [x] Queues with a drop policy accepted error events without limit. Error events keep priority over ordinary events, but a queue full of them drops them like any other; the size is never exceeded.
 - [x] The WebSocket node never finished when its input closed during a reconnection, leaking the session and holding shutdown for its full timeout. Ending the input now stops reconnection. Its replies also no longer carry the session's context, which ends with the session and would make the next node refuse them.
@@ -254,6 +254,41 @@ Low:
 - [x] The span of an asynchronous HTTP event was never ended on the 400, 413 and 504 paths.
 - [x] Integer tensor values out of range wrapped silently (UINT8 300 became 44); they are now errors, as are fractional values.
 - [x] `.gitignore` ignores the binaries built in the repository root (`/digitalhub-servicegraph`, `/servicegraph`).
+
+## Second pull request review (15 December 2026)
+
+Findings of the review of commit `c61a637` ("PR fixes"). Each fix has a regression test; every test listed was also run against `c61a637` and failed there, except where noted.
+
+Blocking:
+
+- [x] Ensemble: the per-branch counter of owed results (previous round) mis-merged results without any error when `fail_fast` resolved events out of order; after one lost reply it discarded every later reply of the branch; it had no upper limit; and a passed-through error arriving after its event was resolved left it one too high. Replaced by sequence numbers: every event gets one as it enters the ensemble, and the n-th result of an arrival-order branch goes to the n-th event. A result that carries a known ID (a passed-through error, or an error event from the WebSocket node) moves the branch past its event. A result for a resolved event is discarded as late, unless the event timed out more than one further `join_timeout_ms` ago: its result is then presumed lost, and the branch's result goes to the next event. Tests: `TestEnsemble_FailFastOutOfOrderKeepsArrivalOrderAligned`, `TestEnsemble_ArrivalOrderBranchRecoversFromLostReplies` (one lost reply, and an outage of 20 events), `TestEnsemble_LatePassedThroughErrorKeepsArrivalOrderAligned`.
+- [x] A stuck error sink still hung shutdown: a report waiting for room on the error channel held the lock the channel's closing needs. Reports now also wait on a "closing" channel, released when the stop begins; what could not be handed over is counted and logged. Test: `TestLifecycle_StuckErrorSinkDoesNotHangTheStop` (the application did not stop on `c61a637`).
+
+Should fix:
+
+- [x] The breaker blamed a service for time that earlier steps had used up: in a sequence `[slow, healthy]` the healthy service's circuit opened. A call cut off by the deadline now counts only if it had a fair chance (at least the node's `timeout`, or half the event's time budget, whichever is less), and a call that got an answer is judged by that answer, even at the deadline. Tests: `TestResilience_SlowEarlierStepDoesNotOpenTheNextCircuit`, `TestBreaker_RecordOutcome`.
+- [x] The breaker accepted outcomes of calls made in an earlier state: a late success closed an open circuit without a trial, and a late abandonment let a second trial through. `Allow` now returns a ticket naming the breaker's generation (every state change starts one), and outcomes of earlier generations are ignored. Test: `TestBreaker_IgnoresOutcomesOfEarlierStates` (unit test of the new API; not run against `c61a637`).
+- [x] INT64 and UINT64 tensor values at the type's limit passed the range check (the limits are not exact in float64) and converted differently on amd64 and arm64. The upper limits are now exclusive. Test: `TestConvertTensorData_IntegerRanges`.
+- [x] The WebSocket node reconnected from its reader and its writer at once, each closing the other's new connection (4 sessions instead of 2 in the test). One goroutine reconnects; the other uses the new connection. Inputs the node cannot send (input template error, failed write) now become error events for them, so they are reported and an ensemble stays aligned. Test: `TestWebSocketClient_ReconnectsOnceWhenBothSidesSeeTheDrop`.
+- [x] The WebSocket sink's reconnection ignored shutdown: with `max_retries: -1` and the peer gone it never finished. Once its input ends it stops waiting to reconnect (a dial or backoff in progress is interrupted). Test: `TestWebSocketSink_FinishesWhenInputEndsWhileReconnecting`.
+- [x] RTSP audio: 24-bit LPCM was byte-swapped in pairs, and the last byte of 8-bit audio was zeroed. Samples are now reversed by their own width (8-bit copied as is), and the rolling buffer and chunks keep whole frames. Tests: `TestToLittleEndian`, `TestAudioBuffer_KeepsWholeFrames` (new functions; not run against `c61a637`).
+- [x] RTSP: stopping the source during DESCRIBE/SETUP/PLAY waited for the client's read timeout (9.7 s). The client is now closed when the context ends. Test: `TestStartAsync_StopsWhileConnecting`.
+- [x] HTTP source: `max_input_size: 9223372036854775807` made the read limit wrap to a negative value, so every body was empty. Test: `TestNewHTTPEvent_LargestInputLimit`.
+
+Minor:
+
+- [x] RTSP: `audio_chunk_size` larger than `audio_max_size` is rejected.
+- [x] WebSocket source: a connection handler waiting for its flow outlived the source by up to 5 s, while the application released the node resources the flow used. Once the stop budget is spent, handlers stop waiting (and stop feeding a flow that takes no input). Test: `TestStop_HandlersFinishWithTheSource`.
+- [x] A `GenerateFlow` after the run released its resources read the shared maps without the lock and built resources nothing released. Each run now has an immutable set of shared resources, and a flow requested after release is refused. Test: `TestLifecycle_NoFlowAfterTheRunEnds`.
+- [x] `TestLifecycle_NotReadyWhenStoppedDuringStartup` could not fail. It now uses a source that reports ready throughout and a test hook that lets the stop arrive before the run is marked running. It fails 5 of 5 times with the readiness fix removed, and passes with it.
+- [x] README: a synchronous HTTP reply is the flow's first result, and a flow that produces none gets 504.
+- [x] Found while verifying: right after a stop, `/ready` could say "not ready" instead of "stopping" (the source clears its own ready flag before the application's watcher records the stop; `TestLifecycle_ReadinessEndpoint` failed once in four runs). The application now checks the run's context directly.
+- [x] FP16 values were rounded twice (via float32); they are now rounded once from float64. Tests: `TestFloat64ToFloat16_RoundsOnce`, `TestFloat64ToFloat16_IsNearest`.
+- [x] Ensemble: evictions counted since the last summary are logged when the ensemble finishes.
+
+Decision:
+
+- [x] WebSocket correlation stays as decided in Phase 2, and arrival-order matching is an accepted feature. A WebSocket node does not pair replies with requests (it also serves streaming services that answer a message several times or not at all). As a consequence, an arrival-order branch that loses a reply while events follow each other closely (within twice `join_timeout_ms`) joins its later replies with the wrong event until it has been idle for that long or reports a failure by ID. The README documents this under Ensemble and recommends a node that carries the event ID where wrong joins are unacceptable.
 
 ## Phase 5 — Security and expressiveness
 

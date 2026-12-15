@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -144,8 +145,14 @@ func NewHTTPEventAsync(ctx context.Context, r *http.Request, maxInputSize int64)
 	event := &HTTPEvent{ctx: ctx}
 	defer r.Body.Close()
 
-	// Read one byte more than allowed, to tell "exactly the limit" from "over".
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxInputSize+1))
+	// Read one byte more than allowed, to tell "exactly the limit" from
+	// "over". (The largest limit has no byte more: maxInputSize+1 would wrap
+	// to a negative limit, and every body would be read as empty.)
+	readLimit := maxInputSize
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit))
 	if err != nil {
 		return nil, errors.New("failed to read request body")
 	}

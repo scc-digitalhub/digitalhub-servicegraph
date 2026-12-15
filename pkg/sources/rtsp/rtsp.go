@@ -201,6 +201,12 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 	// it is cancelled first and callbacks blocked on a send let go.)
 	sessCtx, endSession := context.WithCancel(ctx)
 	defer endSession()
+	// Describe, Setup and Play do not take a context: closing the client is
+	// what makes them return when the source is stopped while it is still
+	// connecting (to a server that does not answer, they would wait for the
+	// client's read timeout).
+	stopWatching := context.AfterFunc(ctx, c.Close)
+	defer stopWatching()
 
 	desc, _, err := c.Describe(u)
 	if err != nil {
@@ -327,7 +333,7 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.RetryBackoff < 0 {
 		return nil, fmt.Errorf("rtsp source: retry_backoff must be >= 0")
 	}
-	return NewConfiguration(
+	parsed := NewConfiguration(
 		conf.URL,
 		conf.MediaType,
 		WithFrameInterval(conf.FrameInterval),
@@ -337,5 +343,12 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 		WithAudioChunkSize(conf.AudioChunkSize),
 		WithMaxRetries(conf.MaxRetries),
 		WithRetryBackoff(conf.RetryBackoff),
-	), nil
+	)
+	// A chunk larger than the buffer could never be filled: the source would
+	// connect and never emit anything.
+	if parsed.AudioChunkSize > parsed.AudioMaxSize {
+		return nil, fmt.Errorf("rtsp source: audio_chunk_size (%d) must not exceed audio_max_size (%d)",
+			parsed.AudioChunkSize, parsed.AudioMaxSize)
+	}
+	return parsed, nil
 }

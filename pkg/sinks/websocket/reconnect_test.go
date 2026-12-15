@@ -93,3 +93,40 @@ func connectionLost(s *WebSocketSink) bool {
 		return false
 	}
 }
+
+// With unlimited reconnection and the peer gone for good, the sink must still
+// finish when its input ends; it used to retry for ever.
+func TestWebSocketSink_FinishesWhenInputEndsWhileReconnecting(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.TextMessage)
+	conf.MaxRetries = -1
+	conf.RetryBackoffMs = 50
+	sink, err := NewWebSocketSink(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Close() // the peer is gone: every reconnection fails
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !connectionLost(sink) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	sink.In() <- "undeliverable" // the sink starts reconnecting
+	time.Sleep(200 * time.Millisecond)
+	close(sink.In())
+
+	done := make(chan struct{})
+	go func() { sink.AwaitCompletion(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the sink did not finish after its input ended")
+	}
+}

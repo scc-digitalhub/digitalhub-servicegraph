@@ -20,6 +20,16 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
+// sharedResources is what the flows of a run share: the factory of every
+// service node, the parsed spec of every ensemble and the label of every node.
+type sharedResources struct {
+	factories map[*model.Node]nodes.Factory
+	ensembles map[*model.Node]*flow.EnsembleSpec
+	// labels names every node in logs and metrics: its own name, or a
+	// generated one ("http-2") for an unnamed node.
+	labels map[*model.Node]string
+}
+
 type App struct {
 	sources.FlowFactory
 	graph   *model.Graph
@@ -27,25 +37,29 @@ type App struct {
 	source  sources.Source
 
 	// errMu guards errorCh against being closed (at shutdown) while a flow is
-	// still reporting an error event.
+	// still reporting an error event. errStop is closed when shutdown starts
+	// closing errorCh: a report still waiting for room on the channel gives
+	// up (and is counted in errLost) instead of holding errMu, which would
+	// keep shutdown waiting on an error sink that does not keep up.
 	errMu       sync.RWMutex
 	errorClosed bool
+	errStop     chan struct{}
+	errStopped  atomic.Bool
+	errLost     atomic.Int64
 
 	// srcMu guards source, which is set by RunWithContext and read by
 	// SourcePort from other goroutines.
 	srcMu sync.RWMutex
 
-	// What the flows of the graph share, built once (see prepare): the
-	// factory of every service node and the parsed spec of every ensemble.
-	// prepMu guards prepared and the maps below. The shared resources are
-	// built for a run and released when it ends, so an App can be run again.
-	prepMu    sync.Mutex
-	prepared  bool
-	factories map[*model.Node]nodes.Factory
-	ensembles map[*model.Node]*flow.EnsembleSpec
-	// labels names every node in logs and metrics: its own name, or a
-	// generated one ("http-2") for an unnamed node.
-	labels map[*model.Node]string
+	// What the flows of the graph share (see prepare), built for a run and
+	// released when it ends, so an App can be run again. prepMu guards shared
+	// and released; the resources themselves are not modified once built.
+	// released is set when a run has released them: a flow requested after
+	// that (a late connection, say) is refused rather than given resources
+	// that nothing would release.
+	prepMu   sync.Mutex
+	shared   *sharedResources
+	released bool
 	// drops rate-limits the log lines about events dropped by node queues.
 	dropMu sync.Mutex
 	drops  map[string]*dropLog
@@ -53,8 +67,26 @@ type App struct {
 	// state is the lifecycle state reported by the readiness endpoint.
 	state atomic.Int32
 	// stopRequested is set as soon as the run's context ends, whatever the
-	// state at that moment (it may still be starting).
+	// state at that moment (it may still be starting). runDone is that
+	// context's Done channel, so that the end is known even before the
+	// goroutine that sets stopRequested has run.
 	stopRequested atomic.Bool
+	runDone       atomic.Pointer[<-chan struct{}]
+}
+
+// stopping reports whether the current run has been asked to stop.
+func (a *App) stopping() bool {
+	if a.stopRequested.Load() {
+		return true
+	}
+	if done := a.runDone.Load(); done != nil {
+		select {
+		case <-*done:
+			return true
+		default:
+		}
+	}
+	return false
 }
 
 // reportError counts an error event and hands a copy to the error sink. It is
@@ -68,16 +100,48 @@ func (a *App) reportError(e any) {
 	if a.errorCh == nil || a.errorClosed {
 		return
 	}
-	a.errorCh <- e
+	// While the application runs, a slow error sink slows the flows down
+	// (back-pressure); once shutdown has begun, it can no longer hold them.
+	select {
+	case a.errorCh <- e:
+	case <-a.errStop:
+		a.errLost.Add(1)
+	}
 }
 
-// closeErrors closes the error fan-in channel exactly once.
+// openErrors creates the error fan-in channel for a run.
+func (a *App) openErrors() chan any {
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	a.errorCh = make(chan any, 64)
+	a.errStop = make(chan struct{})
+	a.errorClosed = false
+	a.errStopped.Store(false)
+	a.errLost.Store(0)
+	return a.errorCh
+}
+
+// closeErrors closes the error fan-in channel exactly once. Reports still
+// waiting for room on it are released first (see reportError).
 func (a *App) closeErrors() {
+	a.errMu.RLock()
+	stop, closed := a.errStop, a.errorClosed
+	a.errMu.RUnlock()
+	if stop == nil || closed {
+		return
+	}
+	if a.errStopped.CompareAndSwap(false, true) {
+		close(stop)
+	}
 	a.errMu.Lock()
 	defer a.errMu.Unlock()
 	if a.errorCh != nil && !a.errorClosed {
 		a.errorClosed = true
 		close(a.errorCh)
+	}
+	if lost := a.errLost.Load(); lost > 0 {
+		slog.Warn("Error events reported during shutdown could not be handed to the error sink; they were counted but not delivered",
+			slog.Int64("events", lost))
 	}
 }
 

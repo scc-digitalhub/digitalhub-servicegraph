@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,8 +39,12 @@ type WebSocketClient struct {
 	out        chan any
 	connection *ws.Conn
 	mu         sync.RWMutex // protects connection during reconnect
-	closing    atomic.Bool  // set when the input has ended and the session is being closed
-	logger     *slog.Logger
+	// reconnMu lets one goroutine at a time replace the connection: the read
+	// loop and the writer can both see it fail, and must not each dial a new
+	// one (each closing the other's).
+	reconnMu sync.Mutex
+	closing  atomic.Bool // set when the input has ended and the session is being closed
+	logger   *slog.Logger
 	// ctx bounds dialling and tells forward that the session is over; it is
 	// cancelled when the input ends or the read loop stops.
 	ctx    context.Context
@@ -119,9 +124,19 @@ func dialWithBackoff(ctx context.Context, logger *slog.Logger, conf *Configurati
 	}
 }
 
-// reconnect replaces the current connection with a fresh dial, using the same
-// backoff policy as the initial connection.
-func (wsc *WebSocketClient) reconnect() error {
+// reconnect replaces failed, the connection the caller saw fail, with a fresh
+// dial, using the same backoff policy as the initial connection. If failed
+// has already been replaced (the other goroutine reconnected first), the
+// current connection is kept.
+func (wsc *WebSocketClient) reconnect(failed *ws.Conn) error {
+	wsc.reconnMu.Lock()
+	defer wsc.reconnMu.Unlock()
+	wsc.mu.RLock()
+	current := wsc.connection
+	wsc.mu.RUnlock()
+	if current != failed {
+		return nil
+	}
 	initialBackoff := time.Duration(wsc.conf.RetryBackoffMs) * time.Millisecond
 	conn, err := dialWithBackoff(wsc.ctx, wsc.logger, &wsc.conf, wsc.conf.MaxRetries, initialBackoff)
 	if err != nil {
@@ -240,13 +255,20 @@ func (wsc *WebSocketClient) forward(element any) {
 		wsc.out <- element
 		return
 	}
+	// An element that cannot be sent becomes an error event for it: the
+	// failure is reported like any node's, and an ensemble joining this
+	// node's results by arrival order learns that no reply will come for it.
 	body, err := util.ConvertBody(element, wsc.conf.inTemplateObj)
 	if err != nil {
 		wsc.logger.Error("error processing input template", slog.Any("error", err))
+		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
+			fmt.Errorf("websocket node: input template: %w", err), http.StatusInternalServerError)
 		return
 	}
 	if err := wsc.forwardMessage(streams.NewEventFrom(wsc.ctx, body)); err != nil {
-		wsc.logger.Error("Failed to forward message, message dropped", slog.Any("error", err))
+		wsc.logger.Error("Failed to forward message", slog.Any("error", err))
+		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
+			fmt.Errorf("websocket node: %w", err), http.StatusBadGateway)
 	}
 }
 
@@ -290,7 +312,7 @@ func (wsc *WebSocketClient) sink() {
 				wsc.logger.Error("Reconnects disabled (max_retries=0), closing sink")
 				return
 			}
-			if reconErr := wsc.reconnect(); reconErr != nil {
+			if reconErr := wsc.reconnect(conn); reconErr != nil {
 				wsc.logger.Error("Reconnect failed, closing sink", slog.Any("error", reconErr))
 				return
 			}
@@ -329,7 +351,7 @@ func (wsc *WebSocketClient) forwardMessage(event streams.Event) error {
 	if wsc.conf.MaxRetries == 0 {
 		return fmt.Errorf("write failed and reconnects disabled: %w", err)
 	}
-	if reconErr := wsc.reconnect(); reconErr != nil {
+	if reconErr := wsc.reconnect(conn); reconErr != nil {
 		return fmt.Errorf("write failed and reconnect unsuccessful: %w", reconErr)
 	}
 	// One retry after successful reconnect.

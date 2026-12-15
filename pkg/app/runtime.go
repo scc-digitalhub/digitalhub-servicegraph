@@ -37,32 +37,44 @@ const (
 	stateStopped
 )
 
-// prepare builds, once, everything the flows of the graph share: a Factory
-// for each service node (parsed configuration, HTTP connection pool, gRPC
-// connection) and the parsed spec of each ensemble. A node that cannot be
-// configured makes prepare fail, which is reported at start-up.
+// prepare builds, once per run, everything the flows of the graph share: a
+// Factory for each service node (parsed configuration, HTTP connection pool,
+// gRPC connection), the parsed spec of each ensemble and the label of each
+// node. A node that cannot be configured makes prepare fail, which is
+// reported at start-up.
 //
-// The resources belong to a run: releaseShared frees them when the run ends,
-// and the next run (or the next GenerateFlow) builds them again.
-func (a *App) prepare() error {
+// The resources belong to a run: RunWithContext builds them (startRun) and
+// releaseShared frees them when the run ends. A flow requested after that,
+// until the next run, is refused.
+func (a *App) prepare(startRun bool) (*sharedResources, error) {
 	a.prepMu.Lock()
 	defer a.prepMu.Unlock()
-	if a.prepared {
-		return nil
+	if startRun {
+		a.released = false
 	}
-	a.factories = map[*model.Node]nodes.Factory{}
-	a.ensembles = map[*model.Node]*flow.EnsembleSpec{}
-	a.labels = map[*model.Node]string{}
+	if a.shared != nil {
+		return a.shared, nil
+	}
+	if a.released {
+		return nil, errors.New("the application has stopped")
+	}
+	res := &sharedResources{
+		factories: map[*model.Node]nodes.Factory{},
+		ensembles: map[*model.Node]*flow.EnsembleSpec{},
+		labels:    map[*model.Node]string{},
+	}
+	a.dropMu.Lock()
 	a.drops = map[string]*dropLog{}
-	if err := a.prepareNode(a.graph.Flow); err != nil {
-		a.closeFactories()
-		return err
+	a.dropMu.Unlock()
+	if err := res.prepareNode(a.graph.Flow); err != nil {
+		res.close()
+		return nil, err
 	}
-	a.prepared = true
-	return nil
+	a.shared = res
+	return res, nil
 }
 
-func (a *App) prepareNode(node *model.Node) error {
+func (res *sharedResources) prepareNode(node *model.Node) error {
 	// Every node gets a label for logs and metrics.
 	label := node.Name
 	if label == "" {
@@ -70,9 +82,9 @@ func (a *App) prepareNode(node *model.Node) error {
 		if node.Type == model.Service {
 			kind = node.Config.Kind
 		}
-		label = fmt.Sprintf("%s-%d", kind, len(a.labels)+1)
+		label = fmt.Sprintf("%s-%d", kind, len(res.labels)+1)
 	}
-	a.labels[node] = label
+	res.labels[node] = label
 
 	switch node.Type {
 	case model.Service:
@@ -81,46 +93,50 @@ func (a *App) prepareNode(node *model.Node) error {
 		if err != nil {
 			return fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
 		}
-		a.factories[node] = factory
+		res.factories[node] = factory
 		return nil
 	case model.Ensemble:
 		spec, err := flow.ParseEnsembleSpec(node.Config.Spec)
 		if err != nil {
 			return err
 		}
-		a.ensembles[node] = spec
+		res.ensembles[node] = spec
 	}
 	for i := range node.Nodes {
-		if err := a.prepareNode(&node.Nodes[i]); err != nil {
+		if err := res.prepareNode(&node.Nodes[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// releaseShared closes the node factories. It is called when the application
-// stops, after every flow has finished.
+// releaseShared closes the node factories. It is called when the run ends,
+// after every flow has finished (or the stop budget has run out).
 func (a *App) releaseShared() {
 	a.prepMu.Lock()
 	defer a.prepMu.Unlock()
-	a.closeFactories()
-	a.prepared = false
+	if a.shared != nil {
+		a.shared.close()
+		a.shared = nil
+	}
+	a.released = true
 }
 
-// closeFactories closes the node factories; prepMu is held.
-func (a *App) closeFactories() {
-	for node, factory := range a.factories {
+// close closes the node factories.
+func (res *sharedResources) close() {
+	for node, factory := range res.factories {
 		if err := factory.Close(); err != nil {
 			slog.Warn("Error releasing node resources", slog.String("node", node.Name), slog.Any("error", err))
 		}
 	}
-	a.factories = map[*model.Node]nodes.Factory{}
 }
 
 // instance is one node of a flow being built: the flow of a service node, or
 // the instances of the children of a composite node.
 type instance struct {
 	node     *model.Node
+	label    string
+	spec     *flow.EnsembleSpec // ensembles only
 	flow     streams.Flow
 	children []*instance
 }
@@ -129,10 +145,10 @@ type instance struct {
 // the only step of building a flow that can fail (a node may need a resource
 // of its own, such as a WebSocket session); the flows created so far are
 // recorded in created so the caller can release them.
-func (a *App) instantiate(node *model.Node, created *[]streams.Flow) (*instance, error) {
-	inst := &instance{node: node}
+func (a *App) instantiate(res *sharedResources, node *model.Node, created *[]streams.Flow) (*instance, error) {
+	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node]}
 	if node.Type == model.Service {
-		factory, ok := a.factories[node]
+		factory, ok := res.factories[node]
 		if !ok {
 			return nil, fmt.Errorf("node %q (%s) was not prepared", node.Name, node.Config.Kind)
 		}
@@ -148,7 +164,7 @@ func (a *App) instantiate(node *model.Node, created *[]streams.Flow) (*instance,
 		return nil, fmt.Errorf("unsupported node type: %s", node.Type)
 	}
 	for i := range node.Nodes {
-		child, err := a.instantiate(&node.Nodes[i], created)
+		child, err := a.instantiate(res, &node.Nodes[i], created)
 		if err != nil {
 			return nil, err
 		}
@@ -173,7 +189,7 @@ func release(flows []streams.Flow) {
 func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 	node := inst.node
 	if node.Queue != nil {
-		outlet = outlet.Via(a.newQueue(node))
+		outlet = outlet.Via(a.newQueue(node, inst.label))
 	}
 	switch node.Type {
 	case model.Service:
@@ -191,7 +207,7 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 		return f
 
 	case model.Ensemble:
-		spec := a.ensembles[node]
+		spec := inst.spec
 		names := make([]string, len(inst.children))
 		for i, child := range inst.children {
 			names[i] = child.node.Name
@@ -261,8 +277,7 @@ type dropLog struct {
 const dropLogInterval = 10 * time.Second
 
 // newQueue creates the bounded queue configured in front of node.
-func (a *App) newQueue(node *model.Node) *flow.Buffer {
-	label := a.labels[node]
+func (a *App) newQueue(node *model.Node, label string) *flow.Buffer {
 	policy, _ := flow.ParseOverflowPolicy(node.Queue.Overflow) // validated at start-up
 	m := metrics.ForQueue(label)
 	return flow.NewBuffer(node.Queue.Size, policy, m.SetDepth, func(any) {
@@ -300,14 +315,15 @@ func (a *App) noteDrop(label string, policy flow.OverflowPolicy) {
 // the connections of the nodes belong to the node factories and are shared by
 // all the flows of the application.
 func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
-	if err := a.prepare(); err != nil {
+	res, err := a.prepare(false)
+	if err != nil {
 		return nil, err
 	}
 
 	// Create every node's flow before wiring anything, so a failure leaves
 	// nothing half-connected.
 	var created []streams.Flow
-	inst, err := a.instantiate(a.graph.Flow, &created)
+	inst, err := a.instantiate(res, a.graph.Flow, &created)
 	if err != nil {
 		release(created)
 		return nil, fmt.Errorf("failed to build processing flow: %w", err)
@@ -414,7 +430,7 @@ func shutdownTimeout() time.Duration {
 // Ready reports whether the application can currently process input: it is
 // running (not starting, stopping or stopped) and its source is ready.
 func (a *App) Ready() bool {
-	if a.state.Load() != stateRunning || a.stopRequested.Load() {
+	if a.state.Load() != stateRunning || a.stopping() {
 		return false
 	}
 	a.srcMu.RLock()
@@ -450,7 +466,7 @@ func (a *App) HealthHandler() http.Handler {
 		}
 		status := "not ready"
 		switch {
-		case a.stopRequested.Load(), a.state.Load() == stateStopping, a.state.Load() == stateStopped:
+		case a.stopping(), a.state.Load() == stateStopping, a.state.Load() == stateStopped:
 			status = "stopping"
 		case a.state.Load() == stateStarting:
 			status = "starting"
@@ -505,6 +521,8 @@ func (a *App) Run() error {
 func (a *App) RunWithContext(ctx context.Context) error {
 	a.state.Store(stateStarting)
 	a.stopRequested.Store(false)
+	done := ctx.Done()
+	a.runDone.Store(&done)
 	defer a.state.Store(stateStopped)
 
 	// SHUTDOWN_TIMEOUT bounds the whole stop. Its clock starts when the stop
@@ -534,7 +552,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 
 	// Build what the flows share. A node that cannot be configured is
 	// reported here, before anything is started.
-	if err := a.prepare(); err != nil {
+	if _, err := a.prepare(true); err != nil {
 		return err
 	}
 	defer a.releaseShared()
@@ -571,11 +589,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	// Forward error events from the fan-in channel to the error sink. It is
 	// closed, and the error sink flushed, once the source has stopped and its
 	// flows have drained.
-	a.errMu.Lock()
-	a.errorCh = make(chan any, 64)
-	a.errorClosed = false
-	errorCh := a.errorCh
-	a.errMu.Unlock()
+	errorCh := a.openErrors()
 	var errFlushed sync.WaitGroup
 	errFlushed.Add(1)
 	go func() {
@@ -622,6 +636,9 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		}
 	}()
 
+	if testHookBeforeRunning != nil {
+		testHookBeforeRunning()
+	}
 	a.state.Store(stateRunning)
 	if async {
 		return source.StartAsync(runCtx, a, sink)
@@ -629,6 +646,10 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	// Request/reply mode: results go back to whoever sent the request.
 	return source.Start(runCtx, a)
 }
+
+// testHookBeforeRunning, when set by a test, runs just before the run is
+// marked as running, so that a test can make a stop arrive first.
+var testHookBeforeRunning func()
 
 // outputSink creates the sink the flow writes to. async is false when the
 // graph declares no output, i.e. the source works in request/reply mode. The

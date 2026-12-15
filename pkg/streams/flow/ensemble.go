@@ -123,6 +123,17 @@ func (s *EnsembleSpec) MergeFunction() func([]any) streams.Event {
 // events) is matched by arrival order instead, to the oldest element still
 // waiting for that branch.
 //
+// More precisely, such a branch is assumed to produce one result per element,
+// in order: every element gets a sequence number when it enters the
+// ensemble, and the branch's n-th result goes to the n-th element. A result
+// the ensemble can identify (an error event passed through, which keeps its
+// ID) moves the branch past its element. A result whose element is already
+// resolved (by fail_fast, join_timeout_ms or max_pending) is discarded as
+// late; when the element timed out more than one further join timeout ago,
+// its result is presumed lost instead, and the branch's result goes to the
+// next element. Without join_timeout_ms nothing is presumed lost: a branch
+// that loses results without reporting them stays one element behind.
+//
 // Usage:
 //
 //	ens := NewEnsemble(outlet, n, merge, spec, names)
@@ -146,7 +157,7 @@ type Ensemble struct {
 	// window, oldest overwritten first) so that a result arriving after its
 	// event was resolved - late, or a duplicate - is recognised and discarded
 	// instead of being attached to another event.
-	resolved     map[streams.ID]int
+	resolved     map[streams.ID]resolvedEntry
 	resolvedRing []streams.ID
 	resolvedNext int
 	dropped      uint64 // branch results that matched no element
@@ -159,11 +170,16 @@ type Ensemble struct {
 	// longer remembers) is discarded instead of being matched by arrival
 	// order.
 	correlating []bool
-	// owed[i] counts the events resolved without a result from branch i,
-	// for a branch matched by arrival order: the next owed[i] results of
-	// that branch belong to those events and are discarded, which keeps the
-	// following results paired with the right events.
-	owed []int
+
+	// Arrival-order matching. Every element gets a sequence number (seq);
+	// next[i] is the sequence number of the element the next result of
+	// branch i, matched by arrival order, belongs to. bySeq holds the
+	// waiting elements, history the recently resolved ones (a window of the
+	// same size as the memory of resolved IDs).
+	seq     uint64
+	next    []uint64
+	bySeq   map[uint64]*group
+	history []*group
 
 	// evicted counts the events resolved by the pending limit since the
 	// last log line about it (see noteEviction).
@@ -175,13 +191,21 @@ type Ensemble struct {
 
 // group is one element waiting for its branch results.
 type group struct {
-	id      streams.ID // "" when the element cannot be correlated by ID
-	source  any
-	values  []any
-	have    []bool
-	count   int
-	created time.Time
-	elem    *list.Element
+	id       streams.ID // "" when the element cannot be correlated by ID
+	seq      uint64
+	source   any
+	values   []any
+	have     []bool
+	count    int
+	created  time.Time
+	elem     *list.Element
+	resolved bool
+}
+
+// resolvedEntry is what the ensemble remembers about a resolved event ID.
+type resolvedEntry struct {
+	count int    // occurrences in the window (an ID can be reused)
+	seq   uint64 // sequence number of the latest element with this ID
 }
 
 // NewEnsemble creates the ensemble and starts distributing the elements of
@@ -205,9 +229,10 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 		out:         NewPassThrough(),
 		pending:     list.New(),
 		byID:        map[streams.ID][]*group{},
-		resolved:    map[streams.ID]int{},
+		resolved:    map[streams.ID]resolvedEntry{},
 		correlating: make([]bool, n),
-		owed:        make([]int, n),
+		next:        make([]uint64, n),
+		bySeq:       map[uint64]*group{},
 		logger:      slog.Default().With(slog.String("node", "ensemble")),
 	}
 	if e.policy == "" {
@@ -217,6 +242,7 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 		e.maxPending = DefaultMaxPending
 	}
 	e.resolvedRing = make([]streams.ID, max(4*e.maxPending, 1024))
+	e.history = make([]*group, len(e.resolvedRing))
 	for i := range e.inputs {
 		e.inputs[i] = NewPassThrough()
 		e.names[i] = strconv.Itoa(i)
@@ -258,6 +284,9 @@ func (e *Ensemble) register(element any) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	g.seq = e.seq
+	e.seq++
+	e.bySeq[g.seq] = g
 	g.elem = e.pending.PushBack(g)
 	if g.id != "" {
 		e.byID[g.id] = append(e.byID[g.id], g)
@@ -320,8 +349,13 @@ func (e *Ensemble) Join(branches ...streams.Flow) streams.Flow {
 		for e.pending.Len() > 0 {
 			e.resolve(e.pending.Front().Value.(*group))
 		}
-		dropped, late := e.dropped, e.late
+		dropped, late, evicted := e.dropped, e.late, e.evicted
 		e.mu.Unlock()
+		if evicted > 0 {
+			e.logger.Warn("Ensemble pending limit reached; resolved the oldest waiting events without all branch results",
+				slog.Int("max_pending", e.maxPending),
+				slog.Uint64("resolved_since_last_report", evicted))
+		}
 		if dropped > 0 || late > 0 {
 			e.logger.Warn("Ensemble discarded branch results",
 				slog.Uint64("matching_no_waiting_event", dropped),
@@ -377,9 +411,8 @@ func (e *Ensemble) deliver(i int, value any) {
 // admitted event (it has an origin), or when its branch has already shown
 // that it preserves event IDs. Only the remaining results - from branches
 // that do not derive their output from their input, like the WebSocket
-// node, or that are not events - are matched by arrival order, to the oldest
-// element still waiting for branch i, after the results owed to events that
-// were resolved without them have been discarded.
+// node, or that are not events - are matched by arrival order (see
+// matchInOrder).
 func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 	if ev, ok := value.(streams.Event); ok && ev != nil {
 		id := ev.GetID()
@@ -391,43 +424,98 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 			e.correlating[i] = e.correlating[i] || preservesIDs
 			for _, g := range waiting {
 				if !g.have[i] {
+					e.passed(i, g.seq)
 					return g, false
 				}
 			}
 			return nil, true // duplicate result for a waiting event
 		}
-		if _, known := e.resolved[id]; known {
+		if entry, known := e.resolved[id]; known {
 			e.correlating[i] = e.correlating[i] || preservesIDs
+			e.passed(i, entry.seq)
 			return nil, true // late result for a resolved event
 		}
 		if e.correlating[i] || ev.GetOrigin() != nil {
 			return nil, true // late result for an event no longer remembered
 		}
 	}
-	if e.owed[i] > 0 {
-		// The result of an event that was resolved without it.
-		e.owed[i]--
-		return nil, true
+	return e.matchInOrder(i)
+}
+
+// passed records that branch i, if it is matched by arrival order, has
+// produced the result of element seq: its later results belong to later
+// elements. (Such a branch produces its results in order, so the elements
+// it skipped will get no result from it.)
+func (e *Ensemble) passed(i int, seq uint64) {
+	if !e.correlating[i] && e.next[i] <= seq {
+		e.next[i] = seq + 1
 	}
-	for el := e.pending.Front(); el != nil; el = el.Next() {
-		if g := el.Value.(*group); !g.have[i] {
+}
+
+// matchInOrder matches a result of branch i by arrival order: it belongs to
+// element next[i]. The elements the branch can no longer owe a result to are
+// skipped: those that already have one, those resolved so long ago that
+// their result is presumed lost, and those the ensemble no longer
+// remembers. A result for an element that is resolved but may still be owed
+// one is late (stale); a result with no element left is extra (nil).
+func (e *Ensemble) matchInOrder(i int) (g *group, stale bool) {
+	if oldest := e.seq - min(e.seq, uint64(len(e.history))); e.next[i] < oldest {
+		e.next[i] = oldest // forgotten
+	}
+	now := time.Now()
+	for ; e.next[i] < e.seq; e.next[i]++ {
+		g := e.slot(e.next[i])
+		switch {
+		case g == nil, g.have[i], g.resolved && e.presumedLost(g, now):
+			continue
+		case g.resolved:
+			e.next[i]++
+			return nil, true
+		default:
+			e.next[i]++
 			return g, false
 		}
 	}
 	return nil, false
 }
 
+// slot returns the element with sequence number seq, waiting or recently
+// resolved, or nil if the ensemble no longer remembers it.
+func (e *Ensemble) slot(seq uint64) *group {
+	if g, ok := e.bySeq[seq]; ok {
+		return g
+	}
+	if g := e.history[seq%uint64(len(e.history))]; g != nil && g.seq == seq {
+		return g
+	}
+	return nil
+}
+
+// presumedLost reports whether the result a branch still owes the resolved
+// element g is presumed lost rather than late: a result is expected within
+// the join timeout, and one coming within a second join timeout is still
+// recognised as late. Without a join timeout nothing is presumed lost.
+func (e *Ensemble) presumedLost(g *group, now time.Time) bool {
+	return e.timeout > 0 && now.Sub(g.created) > 2*e.timeout
+}
+
 // remember records id as recently resolved, forgetting the oldest entry of
 // the window when it is full.
-func (e *Ensemble) remember(id streams.ID) {
+func (e *Ensemble) remember(id streams.ID, seq uint64) {
 	if old := e.resolvedRing[e.resolvedNext]; old != "" {
-		if e.resolved[old]--; e.resolved[old] <= 0 {
+		entry := e.resolved[old]
+		if entry.count--; entry.count <= 0 {
 			delete(e.resolved, old)
+		} else {
+			e.resolved[old] = entry
 		}
 	}
 	e.resolvedRing[e.resolvedNext] = id
 	e.resolvedNext = (e.resolvedNext + 1) % len(e.resolvedRing)
-	e.resolved[id]++
+	entry := e.resolved[id]
+	entry.count++
+	entry.seq = seq
+	e.resolved[id] = entry
 }
 
 // sweep resolves elements that have waited longer than the join timeout.
@@ -471,15 +559,16 @@ func (e *Ensemble) resolve(g *group) {
 		} else {
 			e.byID[g.id] = waiting
 		}
-		e.remember(g.id)
+		e.remember(g.id, g.seq)
 	}
-	// Branches matched by arrival order still owe a result for this event.
-	for i := range g.have {
-		if !g.have[i] && !e.correlating[i] {
-			e.owed[i]++
-		}
-	}
-	if result := e.result(g); result != nil {
+	delete(e.bySeq, g.seq)
+	result := e.result(g)
+	// Keep what arrival-order matching needs (which branches delivered),
+	// not the element and its results.
+	g.resolved = true
+	g.source, g.values = nil, nil
+	e.history[g.seq%uint64(len(e.history))] = g
+	if result != nil {
 		e.out.In() <- result
 	}
 }

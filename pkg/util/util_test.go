@@ -873,6 +873,14 @@ func TestConvertTensorData_IntegerRanges(t *testing.T) {
 		{`[4294967296]`, "UINT32", false},
 		{`[2147483648]`, "INT32", false},
 		{`[-1]`, "UINT64", false},
+		// The largest 64-bit values are not exact in float64: they round to
+		// 2^64 and 2^63, which are out of range (and used to convert to a
+		// different value on each platform).
+		{`[18446744073709551615]`, "UINT64", false},
+		{`[18446744073709549568]`, "UINT64", true}, // the largest float64 below 2^64
+		{`[9223372036854775807]`, "INT64", false},
+		{`[9223372036854774784]`, "INT64", true}, // the largest float64 below 2^63
+		{`[-9223372036854775808]`, "INT64", true},
 		{`[1.5]`, "FP32", true},
 	} {
 		_, _, err := util.ConvertTensorData([]byte(tc.data), tc.dataType)

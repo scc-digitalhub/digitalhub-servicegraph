@@ -260,23 +260,31 @@ func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event
 	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
 		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", oic.name, ctx.Err()), transportErrorStatus(ctx.Err()))
 	}
-	if !oic.breaker.Allow() {
+	ticket, allowed := oic.breaker.Allow()
+	if !allowed {
 		oic.metrics.BreakerRejected()
 		return streams.NewErrorEventFrom(msg,
 			fmt.Errorf("node %q: %w", oic.name, resilience.ErrOpen), http.StatusServiceUnavailable)
 	}
 	end := oic.metrics.Begin()
+	started := time.Now()
 	serviceFailed := false
 	defer func() {
 		if r := recover(); r != nil {
 			oic.getLogger().Error("Panic while processing an event", slog.Any("panic", r))
 			result = streams.NewErrorEventFrom(msg, fmt.Errorf("node %q failed unexpectedly: %v", oic.name, r),
 				http.StatusInternalServerError)
-			oic.breaker.Abandon()
+			oic.breaker.Abandon(ticket)
 			end(false)
 			return
 		}
-		oic.breaker.RecordOutcome(msg.GetContext(), serviceFailed)
+		oic.breaker.RecordOutcome(resilience.Call{
+			Ticket:         ticket,
+			Ctx:            msg.GetContext(),
+			Started:        started,
+			BudgetStart:    budgetStart(msg),
+			AttemptTimeout: time.Duration(oic.conf.Timeout) * time.Second,
+		}, serviceFailed)
 		end(!streams.IsError(result))
 	}()
 	result, serviceFailed = oic.inferCall(msg)
@@ -305,6 +313,15 @@ func waitBackoff(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// budgetStart is when the time budget of msg's deadline began: when the
+// event it continues entered the flow.
+func budgetStart(msg streams.Event) time.Time {
+	if origin := msg.GetOrigin(); origin != nil {
+		return origin.Timestamp
+	}
+	return time.Time{}
 }
 
 // transportErrorStatus maps a failed round trip (no response received) to the

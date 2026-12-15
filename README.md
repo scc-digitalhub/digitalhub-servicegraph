@@ -33,7 +33,7 @@ Receives HTTP requests and converts them into stream events.
 
 Omitting `port` selects the default; `port: 0` asks the operating system for a free port.
 
-Without an `output`/`outputs` section the source works in **synchronous** (request/reply) mode: the caller receives the result of the flow, or the failure as described in [Error handling](#error-handling). With an output the source acknowledges each request with `ack` and the result goes to the configured sinks.
+Without an `output`/`outputs` section the source works in **synchronous** (request/reply) mode: the caller receives the result of the flow, or the failure as described in [Error handling](#error-handling). The reply is the flow's first result: a flow that produces several results for one request (a switch that sends the event down more than one branch, say) replies with the first, and the others are discarded. A flow that produces no result within `process_timeout` (an ensemble still waiting for a branch, a node that drops the event) is answered with status 504. With an output the source acknowledges each request with `ack` and the result goes to the configured sinks.
 
 **Usage:**
 ```yaml
@@ -97,7 +97,7 @@ Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 aud
 - `jpeg_quality` (int): JPEG encoding quality for H.264 decoded frames, 1–100 (video only, default: 80).
 - `audio_max_size` (int): Maximum rolling audio buffer size in bytes (audio only, default: 1 048 576).
 - `audio_processing_interval` (int): Interval in ms at which the buffer is checked and a message emitted (audio only, default: 1000).
-- `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0).
+- `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0). It must not exceed `audio_max_size`, which would leave the source emitting nothing. Both are rounded down to whole frames (one sample of every channel) when audio is emitted.
 - `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error. The count starts again only after a connection that delivered data: a server that accepts the connection and then sends nothing counts as a failed attempt.
 - `retry_backoff` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000).
 
@@ -125,7 +125,7 @@ input:
     audio_processing_interval: 500
 ```
 
-Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. Audio events carry raw signed 16-bit PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec (LPCM, or G.711 expanded to PCM), with `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
+Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. Audio events carry raw linear PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec: LPCM keeps the stream's sample size (16 bits in practice, 24 or 8 bits are handled too), and G.711 is expanded to 16-bit PCM. They have `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
 
 ## Sinks
 
@@ -218,7 +218,7 @@ Sends processed data via WebSocket connection.
 - `max_retries` (int): Reconnection attempts after the connection is lost: 0 = do not reconnect (default), -1 = keep trying
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
-With reconnection enabled, the sink reconnects as soon as it notices that the peer closed the connection, before writing the next message, and a message whose write fails is sent again on the new connection. A message written in the instant the connection drops, before the sink can know, can still be lost: WebSocket has no delivery acknowledgement. Without reconnection, every message after the connection is lost is logged and discarded.
+With reconnection enabled, the sink reconnects as soon as it notices that the peer closed the connection, before writing the next message, and a message whose write fails is sent again on the new connection. A message written in the instant the connection drops, before the sink can know, can still be lost: WebSocket has no delivery acknowledgement. Without reconnection, every message after the connection is lost is logged and discarded. Once the sink's input has ended (the application is stopping, or the stream is over) it stops trying to reconnect, even with `max_retries: -1`: a message that still cannot be delivered is logged and discarded, and the sink finishes.
 
 **Usage:**
 ```yaml
@@ -358,7 +358,15 @@ The spec is validated strictly: unknown keys are rejected at startup.
 
 Branch results are joined **by event**, not by arrival order: each event keeps its ID through every node (see [Events and correlation](#events-and-correlation)), so branches may use several `num_instances` or take different times without the results of different events being merged together. A result that arrives after its event was resolved (by `join_timeout_ms`, `max_pending`, or a `fail_fast` failure) is discarded, however late it is.
 
-Results of a branch that does not carry event IDs through (a WebSocket service node, whose replies are new messages) are matched by arrival order instead. That pairing stays correct after a timeout as long as the branch produces exactly one result per event, in order: the late result of a timed-out event is recognised as such and discarded.
+Results of a branch that does not carry event IDs through (a WebSocket service node, whose replies are new messages) are matched **by arrival order** instead. This is the intended behaviour of such branches, with these rules:
+
+- The branch is expected to produce one result per event, in order: its n-th result goes to the n-th event.
+- Matching stays correct when events are resolved out of order (a `fail_fast` failure on another branch), and when the branch reports a failure for an event: an error event keeps the event's ID, and the WebSocket node sends one when it cannot send a message.
+- A result for an event that is already resolved is discarded as late.
+- A result the branch never produces (the remote service did not answer, or the reply was lost with its connection) cannot be told apart from a late one. With `join_timeout_ms`, the result of an event that timed out more than one further join timeout ago is presumed lost, and the branch's next result goes to the next event. A late result is therefore recognised for up to twice `join_timeout_ms`, and a branch that lost a result is matched correctly again once it has been idle for that long. Without `join_timeout_ms` nothing is presumed lost.
+- **Accepted limitation:** if a reply is lost while events follow each other closely (within twice `join_timeout_ms`), the branch's later replies are joined with the event before their own until the branch has been idle for that long or reports a failure. The ensemble cannot detect this.
+
+Use `join_timeout_ms` with such a branch, and use it with services that answer every message exactly once, in order. When results must never be joined with the wrong event, call the service through a node that carries the event ID (an HTTP or OpenInference node) instead.
 
 With `on_error: partial`, failed branches are left out of a `concat` merge; in a `concat_template` merge they keep their position as an empty object. The merged event carries the header `X-Ensemble-Failed-Branches` listing the names of the branches that did not contribute (add it to the HTTP source's `response_headers` to return it to the caller).
 
@@ -490,7 +498,7 @@ spec:
     reset_timeout: 30        # seconds before one trial call is let through (default: 30)
 ```
 
-A call fails, for this purpose, when the service cannot be reached, times out, or answers with a status ≥ 500 (after the node's retries); a 4xx answer means the service is working. A call cut short by the request's own deadline (the HTTP source's `process_timeout`) also counts as a failure, since the service did not answer in time; a call abandoned because the caller went away counts neither way. While the circuit is open, events get an error with status 503 without the service being called. After `reset_timeout` one trial call is made: success closes the circuit, failure keeps it open for another period. The breaker belongs to the node and is shared by all its flows. Its state and the number of rejected events are available as [metrics](#metrics). The OpenInference node supports the same setting.
+A call fails, for this purpose, when the service cannot be reached, times out, or answers with a status ≥ 500 (after the node's retries); a 4xx answer means the service is working, and so does any answer received in time, even just as the deadline passes. A call cut short by the request's own deadline (the HTTP source's `process_timeout`) counts as a failure only if the call had a fair chance: at least the node's own `timeout`, or half of the request's `process_timeout`, whichever is less. A call that starts with little time left because earlier steps used it up counts neither way, so a slow step does not open the circuit of the steps after it. A call abandoned because the caller went away counts neither way either. An outcome counts only for the state the circuit was in when the call started: a slow call let through before the circuit opened cannot close it, or let a second trial call through, when it finally ends. While the circuit is open, events get an error with status 503 without the service being called. After `reset_timeout` one trial call is made: success closes the circuit, failure keeps it open for another period. The breaker belongs to the node and is shared by all its flows. Its state and the number of rejected events are available as [metrics](#metrics). The OpenInference node supports the same setting.
 
 #### OpenInference Node
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
@@ -540,6 +548,8 @@ Sends WebSocket messages.
 - `output_template` (string): Optional Go text template for output data
 - `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, -1 = unlimited (default: 0)
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
+
+When the connection fails, the node reconnects once, whichever of its reader and writer notices first. An input it cannot send (the input template fails, or the write fails even after reconnecting) becomes an error event for that input: status 500 for a template error, 502 for a failed send. Replies the service owed on a lost connection are lost with it.
 
 ## Template Processing
 
@@ -832,7 +842,7 @@ Each node answers an event with a new event (the response of its service, or an 
 
 The ID is also visible outside Service Graph, as the `X-Event-Id` header: it is sent with every request the HTTP node and the webhook sink make, it is the request `id` of OpenInference calls, and the HTTP source returns it to the caller with every response (in asynchronous mode, with the acknowledgement). A caller reporting a problem can quote it, and service logs can be matched with the Service Graph error log.
 
-A WebSocket service node is the exception to correlation: the messages it receives from the remote service are new events, not continuations of the ones it sent, because nothing in a WebSocket stream says which message answers which. An ensemble branch that contains a WebSocket node is therefore joined by arrival order.
+A WebSocket service node is the exception to correlation: the messages it receives from the remote service are new events, not continuations of the ones it sent, because nothing in a WebSocket stream says which message answers which. An ensemble branch that contains a WebSocket node is therefore joined by arrival order. This is by design: the node does not pair replies with requests, so it also works with services that answer a message several times or not at all (streaming speech recognition, for example). The consequences for ensembles are described under [Ensemble Node](#ensemble-node).
 
 Events are immutable: a node never modifies the event it receives, which may be shared by several ensemble branches.
 
@@ -1037,7 +1047,7 @@ The application stops gracefully on `SIGINT` or `SIGTERM`:
 2. Events already accepted are processed to the end and delivered: to the caller in request/reply mode, to the output sinks otherwise. WebSocket clients receive the results they are owed and then a "going away" close.
 3. The output and error sinks are flushed and closed, the connections to the services are closed, and the process exits with status 0.
 
-The whole stop is bounded by the `SHUTDOWN_TIMEOUT` environment variable (seconds, default 10): its clock starts at the signal, and each step - finishing requests, draining the flow, flushing the output and error sinks, flushing traces - gets only what remains. Events still being processed when it expires are lost and a warning is logged. Set it below your orchestrator's grace period (30 seconds by default on Kubernetes). A second signal terminates the process immediately.
+The whole stop is bounded by the `SHUTDOWN_TIMEOUT` environment variable (seconds, default 10): its clock starts at the signal, and each step - finishing requests, draining the flow, flushing the output and error sinks, flushing traces - gets only what remains. Events still being processed when it expires are lost and a warning is logged. While the application runs, an error sink that does not keep up slows the flows down; once the stop has begun, error events that cannot be handed to it are counted, logged as lost, and do not hold the stop. Set it below your orchestrator's grace period (30 seconds by default on Kubernetes). A second signal terminates the process immediately.
 
 The application also stops on its own when its source ends: a stream that finishes ends it with status 0; a stream source that exhausts `max_retries` ends it with an error (status 1), so a supervisor can restart it instead of it idling without input.
 

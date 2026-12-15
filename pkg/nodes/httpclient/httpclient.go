@@ -178,23 +178,31 @@ func (hc *HttpClient) process(msg streams.Event) (result streams.Event) {
 	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
 		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", hc.name, ctx.Err()), transportErrorStatus(ctx.Err()))
 	}
-	if !hc.breaker.Allow() {
+	ticket, allowed := hc.breaker.Allow()
+	if !allowed {
 		hc.metrics.BreakerRejected()
 		return streams.NewErrorEventFrom(msg,
 			fmt.Errorf("node %q: %w", hc.name, resilience.ErrOpen), http.StatusServiceUnavailable)
 	}
 	end := hc.metrics.Begin()
+	started := time.Now()
 	serviceFailed := false
 	defer func() {
 		if r := recover(); r != nil {
 			hc.logger.Error("Panic while processing an event", slog.Any("panic", r))
 			result = streams.NewErrorEventFrom(msg, fmt.Errorf("node %q failed unexpectedly: %v", hc.name, r),
 				http.StatusInternalServerError)
-			hc.breaker.Abandon()
+			hc.breaker.Abandon(ticket)
 			end(false)
 			return
 		}
-		hc.breaker.RecordOutcome(msg.GetContext(), serviceFailed)
+		hc.breaker.RecordOutcome(resilience.Call{
+			Ticket:         ticket,
+			Ctx:            msg.GetContext(),
+			Started:        started,
+			BudgetStart:    budgetStart(msg),
+			AttemptTimeout: time.Duration(hc.conf.Timeout) * time.Second,
+		}, serviceFailed)
 		end(!streams.IsError(result))
 	}()
 	result, serviceFailed = hc.call(msg)
@@ -306,6 +314,15 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 	util.AddResponseToSpan(childCtx, built.GetBody(), built.GetContentType())
 
 	return built, resp.StatusCode >= 500
+}
+
+// budgetStart is when the time budget of msg's deadline began: when the
+// event it continues entered the flow.
+func budgetStart(msg streams.Event) time.Time {
+	if origin := msg.GetOrigin(); origin != nil {
+		return origin.Timestamp
+	}
+	return time.Time{}
 }
 
 // transportErrorStatus maps a failed round trip (no response received) to the

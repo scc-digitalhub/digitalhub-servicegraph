@@ -417,6 +417,16 @@ func TestRTSPSourceProcessor_Validate(t *testing.T) {
 			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": -1},
 			wantErr: true,
 		},
+		{
+			name:    "audio chunk larger than the buffer",
+			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": 2048, "audio_max_size": 1024},
+			wantErr: true,
+		},
+		{
+			name:    "audio chunk as large as the buffer",
+			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": 1024, "audio_max_size": 1024},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -602,3 +612,52 @@ type nullSink struct{ done chan struct{} }
 
 func (s *nullSink) In() chan<- any   { return make(chan any) }
 func (s *nullSink) AwaitCompletion() {}
+
+// Stopping the source while it is still connecting to a server that does not
+// answer must not wait for the client's read timeout (about 10 s, nearly the
+// whole default stop budget).
+func TestStartAsync_StopsWhileConnecting(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, conn) // accepted, never answered
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+
+	src := NewRTSPSource(NewConfiguration("rtsp://"+ln.Addr().String()+"/stream", MediaTypeVideo))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- src.StartAsync(ctx, &givingUpFactory{}, &nullSink{done: make(chan struct{})})
+	}()
+	time.Sleep(300 * time.Millisecond) // inside DESCRIBE
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("the source took %v to stop", elapsed)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the source did not stop")
+	}
+}

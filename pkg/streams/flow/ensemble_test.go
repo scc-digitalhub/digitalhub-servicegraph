@@ -480,3 +480,122 @@ func TestEnsemble_PassedThroughErrorKeepsArrivalOrderMatching(t *testing.T) {
 	}
 	close(in)
 }
+
+// anonymous is a result that is not derived from its input (like a reply
+// received by a WebSocket node): it can only be matched by arrival order.
+func anonymous(body string) streams.Event {
+	ev, _ := streams.NewGenericEvent(context.Background(), []byte(body), "", "", map[string]string{"Content-Type": "text/plain"}, nil, 200)
+	return ev
+}
+
+// newManualEnsemble builds an ensemble of two manual branches: a (matched by
+// ID, its results derived by the test) and b (matched by arrival order).
+func newManualEnsemble(t *testing.T, spec map[string]any) (in chan any, a, b *manualBranch, joined streams.Flow) {
+	t.Helper()
+	parsed, err := flow.ParseEnsembleSpec(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in = make(chan any)
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, parsed.MergeFunction(), parsed, []string{"a", "b"})
+	a, b = newManualBranch(), newManualBranch()
+	joined = ens.Join(a.attach(ens.Branch(0)), b.attach(ens.Branch(1)))
+	return in, a, b, joined
+}
+
+// fail_fast resolves events out of order. The arrival-order branch's next
+// reply still belongs to the oldest event it has not answered; it used to be
+// discarded (as the reply owed to the failed event), and the failed event's
+// reply was then merged into the other one.
+func TestEnsemble_FailFastOutOfOrderKeepsArrivalOrderAligned(t *testing.T) {
+	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat"})
+	e1, e2 := textEvent("1"), textEvent("2")
+	in <- e1
+	in <- e2
+	a1, a2 := <-a.inputs, <-a.inputs
+	<-b.inputs
+	<-b.inputs
+
+	a.emit(streams.NewErrorEventFrom(a2, errors.New("unavailable"), 503)) // event 2 fails first
+	if r := expectResult(t, joined, time.Second); r.GetID() != e2.GetID() || r.GetStatus() != 503 {
+		t.Fatalf("expected event 2 to fail, got %d %s", r.GetStatus(), r.GetBody())
+	}
+	b.emit(anonymous("b1;")) // b answers event 1, then event 2
+	a.emit(mustDerive(a1, "a1;"))
+	if r := expectResult(t, joined, time.Second); r.GetID() != e1.GetID() || string(r.GetBody()) != "a1;b1;" {
+		t.Fatalf("event 1: got %q, want %q", r.GetBody(), "a1;b1;")
+	}
+	b.emit(anonymous("b2;")) // the reply for the failed event: discarded
+
+	e3 := textEvent("3")
+	in <- e3
+	a.emit(mustDerive(<-a.inputs, "a3;"))
+	<-b.inputs
+	b.emit(anonymous("b3;"))
+	if r := expectResult(t, joined, time.Second); r.GetID() != e3.GetID() || string(r.GetBody()) != "a3;b3;" {
+		t.Fatalf("event 3: got %q, want %q", r.GetBody(), "a3;b3;")
+	}
+	close(in)
+}
+
+// A reply the arrival-order branch never sends (lost, or the service did not
+// answer) must not cost every later event its reply. Once its event has
+// timed out and a further join timeout has passed, it is presumed lost. This
+// holds after a long outage too: the branch used to discard as many later
+// replies as there had been events during the outage.
+func TestEnsemble_ArrivalOrderBranchRecoversFromLostReplies(t *testing.T) {
+	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat", "join_timeout_ms": 50})
+
+	for _, outage := range []int{1, 20} {
+		for i := 0; i < outage; i++ { // b never answers these
+			ev := textEvent(fmt.Sprint("lost", i))
+			in <- ev
+			a.emit(mustDerive(<-a.inputs, "a;"))
+			<-b.inputs
+			if r := expectResult(t, joined, 2*time.Second); r.GetID() != ev.GetID() || r.GetStatus() != 504 {
+				t.Fatalf("expected the join timeout, got %d %s", r.GetStatus(), r.GetBody())
+			}
+		}
+		time.Sleep(120 * time.Millisecond) // more than twice the join timeout
+
+		for n := 0; n < 10; n++ {
+			ev := textEvent(fmt.Sprint(n))
+			in <- ev
+			a.emit(mustDerive(<-a.inputs, fmt.Sprint("a", n, ";")))
+			<-b.inputs
+			b.emit(anonymous(fmt.Sprint("b", n, ";")))
+			want := fmt.Sprint("a", n, ";b", n, ";")
+			if r := expectResult(t, joined, 2*time.Second); r.GetID() != ev.GetID() || string(r.GetBody()) != want {
+				t.Fatalf("after an outage of %d: event %d got %d %q, want %q", outage, n, r.GetStatus(), r.GetBody(), want)
+			}
+		}
+	}
+	close(in)
+}
+
+// An upstream error passes through both branches. When the branch matched by
+// ID delivers it first, fail_fast resolves the event; the arrival-order
+// branch's copy, arriving afterwards, must still move that branch past the
+// event. It used to leave it expecting one more reply, so the next real reply
+// was discarded.
+func TestEnsemble_LatePassedThroughErrorKeepsArrivalOrderAligned(t *testing.T) {
+	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat", "join_timeout_ms": 1000})
+
+	failed := streams.NewErrorEventFrom(textEvent("x"), errors.New("upstream failure"), 502)
+	in <- failed
+	a.emit(<-a.inputs) // passed through by a first
+	if r := expectResult(t, joined, time.Second); r.GetStatus() != 502 {
+		t.Fatalf("expected the upstream error, got %d", r.GetStatus())
+	}
+	b.emit(<-b.inputs) // and by b afterwards
+
+	ev := textEvent("2")
+	in <- ev
+	a.emit(mustDerive(<-a.inputs, "a2;"))
+	<-b.inputs
+	b.emit(anonymous("b2;"))
+	if r := expectResult(t, joined, time.Second); r.GetID() != ev.GetID() || string(r.GetBody()) != "a2;b2;" {
+		t.Fatalf("got %d %q, want %q", r.GetStatus(), r.GetBody(), "a2;b2;")
+	}
+	close(in)
+}

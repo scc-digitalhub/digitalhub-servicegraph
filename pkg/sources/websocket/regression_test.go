@@ -12,6 +12,7 @@ import (
 
 	"fmt"
 	"github.com/gorilla/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"time"
 )
@@ -134,5 +135,51 @@ func TestNoConnectionAdmittedWhileStopping(t *testing.T) {
 	s.closeConnections(time.Second)
 	if s.reserveSlot() {
 		t.Fatal("a connection was admitted after the shutdown started")
+	}
+}
+
+// stuckFlow takes one message and never finishes.
+type stuckFlow struct{}
+
+func (stuckFlow) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	go func() { <-source.Out() }()
+	return make(chan struct{}), nil
+}
+
+// When the stop budget runs out, the connection handlers finish with the
+// source. A handler waiting for a flow that does not finish used to outlive
+// the source by up to five seconds, while the application released the node
+// resources its flow was still using.
+func TestStop_HandlersFinishWithTheSource(t *testing.T) {
+	src := NewWSSource(NewConfiguration(0, 5))
+	src.Conf.Host = "127.0.0.1"
+	ctx, stop := context.WithCancel(context.Background())
+	runCtx := sources.WithDrainTimeout(ctx, 300*time.Millisecond)
+	result := make(chan error, 1)
+	go func() { result <- src.Start(runCtx, stuckFlow{}) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for src.Port() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws", src.Port()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.WriteMessage(websocket.TextMessage, []byte("never answered"))
+	time.Sleep(100 * time.Millisecond)
+
+	stop()
+	select {
+	case <-result:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the source did not stop")
+	}
+	handlers := make(chan struct{})
+	go func() { src.conns.Wait(); close(handlers) }()
+	select {
+	case <-handlers:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("a connection handler is still running after the source stopped")
 	}
 }

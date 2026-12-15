@@ -305,3 +305,34 @@ func TestResilience_CircuitBreakerOpensOnHangingService(t *testing.T) {
 	assert.Less(t, r.elapsed, 500*time.Millisecond)
 	assert.Equal(t, int32(2), calls.Load())
 }
+
+// A step that starts with only a sliver of the event's time left, because an
+// earlier step used up the rest, must not have its timeout blamed on its
+// service: in a sequence [slow, healthy] that used to open the healthy
+// service's circuit.
+func TestResilience_SlowEarlierStepDoesNotOpenTheNextCircuit(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "slow") {
+			time.Sleep(900 * time.Millisecond)
+		}
+		_, _ = w.Write(body)
+	}))
+	defer slow.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer healthy.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 1\nflow:\n  type: sequence\n  nodes:\n" +
+		httpNode("    - ", "slow", slow.URL, "") +
+		httpNode("    - ", "healthy", healthy.URL, "circuit_breaker:\n  failure_threshold: 2\n  reset_timeout: 60\n")
+	port := startYAML(t, y)
+
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, http.StatusGatewayTimeout, postTo(t, port, `{"slow":true}`, nil).status)
+	}
+	r := postTo(t, port, `{}`, nil)
+	assert.Equal(t, http.StatusOK, r.status, "the healthy service's circuit was opened: %s", r.body)
+}

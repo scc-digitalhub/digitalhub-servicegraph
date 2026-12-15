@@ -15,6 +15,21 @@ import (
 	"time"
 )
 
+// call lets one call through b and reports its outcome at once.
+func call(t *testing.T, b *Breaker, success bool) {
+	t.Helper()
+	ticket, ok := b.Allow()
+	if !ok {
+		t.Fatal("the call was rejected")
+	}
+	b.Record(ticket, success)
+}
+
+func allowed(b *Breaker) bool {
+	_, ok := b.Allow()
+	return ok
+}
+
 func TestBreaker_OpensAfterConsecutiveFailuresAndRecovers(t *testing.T) {
 	var states []State
 	b := NewBreaker(&BreakerConfig{FailureThreshold: 3, ResetTimeout: 10}, func(s State) { states = append(states, s) })
@@ -23,39 +38,33 @@ func TestBreaker_OpensAfterConsecutiveFailuresAndRecovers(t *testing.T) {
 
 	// Failures interrupted by a success do not add up.
 	for _, ok := range []bool{false, false, true, false, false} {
-		if !b.Allow() {
-			t.Fatal("a closed circuit must allow calls")
-		}
-		b.Record(ok)
+		call(t, b, ok)
 	}
 	if b.State() != Closed {
 		t.Fatal("the circuit opened although the failures were not consecutive")
 	}
-	b.Allow()
-	b.Record(false) // third consecutive failure
-	if b.State() != Open || b.Allow() {
+	call(t, b, false) // third consecutive failure
+	if b.State() != Open || allowed(b) {
 		t.Fatal("the circuit must be open and reject calls")
 	}
 
 	// After the reset timeout exactly one trial call is let through.
 	now = now.Add(11 * time.Second)
-	if !b.Allow() {
+	trial, ok := b.Allow()
+	if !ok {
 		t.Fatal("a trial call must be allowed after the reset timeout")
 	}
-	if b.Allow() {
+	if allowed(b) {
 		t.Fatal("only one trial call may be in progress")
 	}
-	b.Record(false) // the trial failed: open for another period
-	if b.State() != Open || b.Allow() {
+	b.Record(trial, false) // the trial failed: open for another period
+	if b.State() != Open || allowed(b) {
 		t.Fatal("a failed trial must leave the circuit open")
 	}
 
 	now = now.Add(11 * time.Second)
-	if !b.Allow() {
-		t.Fatal("a second trial must be allowed")
-	}
-	b.Record(true)
-	if b.State() != Closed || !b.Allow() {
+	call(t, b, true)
+	if b.State() != Closed || !allowed(b) {
 		t.Fatal("a successful trial must close the circuit")
 	}
 
@@ -75,32 +84,115 @@ func TestBreaker_AbandonedTrialAllowsAnother(t *testing.T) {
 	b := NewBreaker(&BreakerConfig{FailureThreshold: 1, ResetTimeout: 1}, nil)
 	now := time.Unix(1000, 0)
 	b.now = func() time.Time { return now }
-	b.Allow()
-	b.Record(false)
+	call(t, b, false)
 	now = now.Add(2 * time.Second)
-	if !b.Allow() {
+	trial, ok := b.Allow()
+	if !ok {
 		t.Fatal("trial expected")
 	}
-	b.Abandon()
-	if !b.Allow() {
+	b.Abandon(trial)
+	if !allowed(b) {
 		t.Fatal("after an abandoned trial another one must be allowed")
 	}
-	// Abandoning a call on a closed circuit changes nothing.
-	b.Record(true)
-	b.Allow()
-	b.Abandon()
+}
+
+// An abandoned call on a closed circuit changes nothing.
+func TestBreaker_AbandonOnClosedCircuit(t *testing.T) {
+	b := NewBreaker(&BreakerConfig{FailureThreshold: 1, ResetTimeout: 1}, nil)
+	ticket, _ := b.Allow()
+	b.Abandon(ticket)
 	if b.State() != Closed {
 		t.Fatal("an abandoned call must not open a closed circuit")
 	}
 }
 
+// Outcomes of calls let through before the last state change are ignored:
+// they describe the service as it was then.
+func TestBreaker_IgnoresOutcomesOfEarlierStates(t *testing.T) {
+	b := NewBreaker(&BreakerConfig{FailureThreshold: 1, ResetTimeout: 1}, nil)
+	now := time.Unix(1000, 0)
+	b.now = func() time.Time { return now }
+
+	slowOK, _ := b.Allow()   // still running when the circuit opens
+	slowGone, _ := b.Allow() // its caller will go away later
+	call(t, b, false)        // opens the circuit
+	b.Record(slowOK, true)
+	if b.State() != Open {
+		t.Fatal("a late success of an earlier call closed the circuit without a trial")
+	}
+
+	now = now.Add(2 * time.Second)
+	trial, ok := b.Allow()
+	if !ok {
+		t.Fatal("trial expected")
+	}
+	b.Abandon(slowGone)
+	if b.State() != HalfOpen || allowed(b) {
+		t.Fatal("a late abandonment of an earlier call let a second trial through")
+	}
+	b.Record(trial, true)
+	if b.State() != Closed {
+		t.Fatal("the trial's own success must close the circuit")
+	}
+}
+
+func TestBreaker_RecordOutcome(t *testing.T) {
+	expired := func(budget, left time.Duration) (context.Context, time.Time, time.Time) {
+		now := time.Now()
+		deadline := now.Add(-time.Millisecond)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		t.Cleanup(cancel)
+		return ctx, deadline.Add(-left), deadline.Add(-budget) // ctx, started, budget start
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tc := range []struct {
+		name          string
+		call          func() Call
+		serviceFailed bool
+		wantOpen      bool
+	}{
+		{"service failure", func() Call { return Call{Ctx: context.Background()} }, true, true},
+		{"success at the deadline", func() Call {
+			ctx, started, budget := expired(time.Second, time.Second)
+			return Call{Ctx: ctx, Started: started, BudgetStart: budget}
+		}, false, false},
+		{"caller went away", func() Call { return Call{Ctx: cancelled} }, true, false},
+		{"deadline with the whole budget", func() Call {
+			ctx, started, budget := expired(time.Second, time.Second)
+			return Call{Ctx: ctx, Started: started, BudgetStart: budget, AttemptTimeout: 30 * time.Second}
+		}, true, true},
+		{"deadline with the attempt timeout", func() Call {
+			ctx, started, budget := expired(time.Minute, 2*time.Second)
+			return Call{Ctx: ctx, Started: started, BudgetStart: budget, AttemptTimeout: time.Second}
+		}, true, true},
+		{"deadline with a sliver of the budget", func() Call {
+			ctx, started, budget := expired(time.Second, 10*time.Millisecond)
+			return Call{Ctx: ctx, Started: started, BudgetStart: budget, AttemptTimeout: 30 * time.Second}
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBreaker(&BreakerConfig{FailureThreshold: 1, ResetTimeout: 10}, nil)
+			c := tc.call()
+			c.Ticket, _ = b.Allow()
+			b.RecordOutcome(c, tc.serviceFailed)
+			if got := b.State() == Open; got != tc.wantOpen {
+				t.Fatalf("open = %v, want %v", got, tc.wantOpen)
+			}
+		})
+	}
+}
+
 func TestBreaker_NilAllowsEverything(t *testing.T) {
 	var b *Breaker
-	if !b.Allow() || b.State() != Closed {
+	ticket, ok := b.Allow()
+	if !ok || b.State() != Closed {
 		t.Fatal("no breaker means every call goes through")
 	}
-	b.Record(false)
-	b.Abandon()
+	b.Record(ticket, false)
+	b.Abandon(ticket)
+	b.RecordOutcome(Call{Ticket: ticket}, true)
 	if NewBreaker(nil, nil) != nil {
 		t.Fatal("no configuration means no breaker")
 	}

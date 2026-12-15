@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -537,5 +538,19 @@ func TestHandleHttp_ExtraResultsDoNotBlockTheFlow(t *testing.T) {
 	case <-factory.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the request's flow is still blocked after the reply was written")
+	}
+}
+
+// The largest max_input_size is accepted by validation; reading one byte
+// more than it used to wrap to a negative limit, and every body was read as
+// empty.
+func TestNewHTTPEvent_LargestInputLimit(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}`))
+	ev, err := NewHTTPEventAsync(context.Background(), r, math.MaxInt64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(ev.GetBody()); got != `{"a":1}` {
+		t.Fatalf("body = %q, want the request body", got)
 	}
 }

@@ -755,62 +755,64 @@ func ConvertElement(elem any, dataType string) ([]byte, error) {
 	if !ok {
 		return nil, mismatch("a number")
 	}
-	// integer checks that f is a whole number within [lo, hi]; a value out of
-	// range used to wrap silently (UINT8 300 became 44).
-	integer := func(lo, hi float64) error {
+	// integer checks that f is a whole number in [lo, end); a value out of
+	// range used to wrap silently (UINT8 300 became 44). The upper bound is
+	// exclusive because it must be exact in float64: math.MaxInt64 is not,
+	// it rounds to 2^63, which is out of range.
+	integer := func(lo, end float64) error {
 		if f != math.Trunc(f) || math.IsInf(f, 0) {
 			return fmt.Errorf("tensor: %v is not an integer, as data type %s requires", f, dataType)
 		}
-		if f < lo || f > hi {
+		if f < lo || f >= end {
 			return fmt.Errorf("tensor: %v is out of range for data type %s", f, dataType)
 		}
 		return nil
 	}
 	switch strings.ToUpper(dataType) {
 	case "UINT8":
-		if err := integer(0, math.MaxUint8); err != nil {
+		if err := integer(0, 1<<8); err != nil {
 			return nil, err
 		}
 		return []byte{byte(f)}, nil
 	case "INT8":
-		if err := integer(math.MinInt8, math.MaxInt8); err != nil {
+		if err := integer(math.MinInt8, 1<<7); err != nil {
 			return nil, err
 		}
 		return []byte{byte(int8(f))}, nil
 	case "UINT16":
-		if err := integer(0, math.MaxUint16); err != nil {
+		if err := integer(0, 1<<16); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint16(nil, uint16(f)), nil
 	case "INT16":
-		if err := integer(math.MinInt16, math.MaxInt16); err != nil {
+		if err := integer(math.MinInt16, 1<<15); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint16(nil, uint16(int16(f))), nil
 	case "UINT32":
-		if err := integer(0, math.MaxUint32); err != nil {
+		if err := integer(0, 1<<32); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint32(nil, uint32(f)), nil
 	case "INT32":
-		if err := integer(math.MinInt32, math.MaxInt32); err != nil {
+		if err := integer(math.MinInt32, 1<<31); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint32(nil, uint32(int32(f))), nil
 	case "UINT64":
 		// float64 holds integers exactly up to 2^53; larger JSON numbers
 		// have already lost precision when they were decoded.
-		if err := integer(0, 1<<64-1); err != nil {
+		if err := integer(0, 0x1p64); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint64(nil, uint64(f)), nil
 	case "INT64":
-		if err := integer(math.MinInt64, math.MaxInt64); err != nil {
+		if err := integer(-0x1p63, 0x1p63); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint64(nil, uint64(int64(f))), nil
 	case "FP16":
-		return binary.LittleEndian.AppendUint16(nil, float32ToFloat16(float32(f))), nil
+		return binary.LittleEndian.AppendUint16(nil, float64ToFloat16(f)), nil
 	case "FP32":
 		return binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(f))), nil
 	case "FP64":
@@ -819,17 +821,41 @@ func ConvertElement(elem any, dataType string) ([]byte, error) {
 	return nil, fmt.Errorf("tensor: unsupported data type %q", dataType)
 }
 
-// float32ToFloat16 converts a float32 to IEEE 754 half precision (binary16),
-// rounding to nearest even. Values beyond the half-precision range become
-// infinity; values below the smallest subnormal become (signed) zero.
+// float32ToFloat16 converts a float32 to IEEE 754 half precision (binary16);
+// see float64ToFloat16 (a float32 is exactly representable as a float64).
 func float32ToFloat16(f float32) uint16 {
-	bits := math.Float32bits(f)
-	sign := uint16((bits >> 16) & 0x8000)
-	exp := int((bits>>23)&0xFF) - 127 // unbiased exponent
-	mant := bits & 0x7FFFFF
+	return float64ToFloat16(float64(f))
+}
+
+// float64ToFloat16 converts a float64 to IEEE 754 half precision (binary16),
+// rounding to nearest even once. (Going through float32 first rounds twice,
+// which is off by one unit in the last place when the first rounding lands
+// exactly half-way between two half-precision values.) Values beyond the
+// half-precision range become infinity; values below the smallest subnormal
+// become (signed) zero.
+func float64ToFloat16(f float64) uint16 {
+	const mantBits = 52
+	bits := math.Float64bits(f)
+	sign := uint16((bits >> 48) & 0x8000)
+	exp := int((bits>>mantBits)&0x7FF) - 1023 // unbiased exponent
+	mant := bits & (1<<mantBits - 1)
+
+	// roundShift drops the low shift bits of m, rounding to nearest even.
+	roundShift := func(m uint64, shift uint) uint64 {
+		if shift >= 64 {
+			return 0
+		}
+		kept := m >> shift
+		rem := m & (1<<shift - 1)
+		halfway := uint64(1) << (shift - 1)
+		if rem > halfway || (rem == halfway && kept&1 == 1) {
+			kept++
+		}
+		return kept
+	}
 
 	switch {
-	case exp == 128: // Inf or NaN
+	case exp == 1024: // Inf or NaN
 		if mant != 0 {
 			return sign | 0x7E00 // quiet NaN
 		}
@@ -837,23 +863,15 @@ func float32ToFloat16(f float32) uint16 {
 	case exp > 15: // overflow -> Inf
 		return sign | 0x7C00
 	case exp >= -14: // normalized half
-		half := uint32(exp+15)<<10 | mant>>13
-		// round to nearest even on the 13 dropped bits; a carry correctly
-		// rolls into the exponent (and into Inf at the top of the range)
-		if rem := mant & 0x1FFF; rem > 0x1000 || (rem == 0x1000 && half&1 == 1) {
-			half++
-		}
+		// A carry out of the mantissa correctly rolls into the exponent (and
+		// into Inf at the top of the range).
+		half := uint64(exp+15)<<10 + roundShift(mant, mantBits-10)
 		return sign | uint16(half)
 	case exp >= -25: // subnormal half (exp == -25 can still round up to the smallest subnormal)
-		mant |= 0x800000 // restore the implicit leading 1
-		shift := uint(-exp - 1)
-		half := mant >> shift
-		rem := mant & (1<<shift - 1)
-		halfway := uint32(1) << (shift - 1)
-		if rem > halfway || (rem == halfway && half&1 == 1) {
-			half++
-		}
-		return sign | uint16(half)
+		// The value is mant * 2^(exp-52) with the implicit leading 1
+		// restored; in units of the smallest subnormal (2^-24) that is
+		// mant >> (28 - exp).
+		return sign | uint16(roundShift(mant|1<<mantBits, uint(mantBits-24-exp)))
 	default: // underflow -> signed zero
 		return sign
 	}

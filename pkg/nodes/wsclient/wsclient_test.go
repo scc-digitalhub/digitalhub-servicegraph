@@ -5,6 +5,7 @@
 package wsclient
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -245,5 +246,65 @@ func TestWebSocketClient_FinishesWhenInputEndsDuringReconnect(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the node did not finish after its input ended")
+	}
+}
+
+// When the connection drops, the read loop and the writer both notice; only
+// one of them may reconnect. Each used to dial its own connection and close
+// the other's, losing the replies in flight on it.
+func TestWebSocketClient_ReconnectsOnceWhenBothSidesSeeTheDrop(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	var sessions atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := sessions.Add(1)
+		if n > 1 {
+			time.Sleep(150 * time.Millisecond) // reconnecting takes a while
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := 1; ; i++ {
+			mt, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if n == 1 && i > 3 {
+				conn.UnderlyingConn().Close() // the first session breaks
+				return
+			}
+			if conn.WriteMessage(mt, msg) != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.TextMessage)
+	conf.MaxRetries = 5
+	conf.RetryBackoffMs = 50
+	client, err := NewWebSocketClient(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan struct{})
+	go func() {
+		defer close(received)
+		for range client.Out() {
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		client.In() <- fmt.Sprintf("m%d", i)
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(client.In())
+	select {
+	case <-received:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node did not finish")
+	}
+	if got := sessions.Load(); got != 2 {
+		t.Fatalf("expected one reconnection (2 sessions), got %d sessions", got)
 	}
 }

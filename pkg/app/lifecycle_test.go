@@ -23,7 +23,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/extension"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -399,6 +401,38 @@ func TestLifecycle_ShutdownTimeoutBoundsTheWholeStop(t *testing.T) {
 	assert.Less(t, time.Since(start), 2500*time.Millisecond, "the stop must take about SHUTDOWN_TIMEOUT (1 s)")
 }
 
+// Error events waiting for room in front of a stuck error sink must not hold
+// the stop: they used to block the closing of the error channel for ever.
+func TestLifecycle_StuckErrorSinkDoesNotHangTheStop(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "1")
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer failing.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 30\noutput:\n  kind: ignore\nerror:\n  kind: blocked\nflow:\n" +
+		httpNode("  ", "failing", failing.URL, "")
+	_, port, stop, result := runYAML(t, y)
+	// Far more error events than the error channel holds. Once it is full
+	// the flows wait for the error sink, so later requests are not even
+	// acknowledged: they are sent concurrently, and their answers ignored.
+	client := &http.Client{Timeout: 3 * time.Second}
+	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	for i := 0; i < 100; i++ {
+		go func() {
+			if resp, err := client.Post(url, "application/json", strings.NewReader(`{}`)); err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	time.Sleep(500 * time.Millisecond) // let the reports pile up
+
+	start := time.Now()
+	stop()
+	_ = waitResult(t, result, 10*time.Second)
+	assert.Less(t, time.Since(start), 2500*time.Millisecond, "the stop must take about SHUTDOWN_TIMEOUT (1 s)")
+}
+
 // An App can be run more than once; the second run used to answer every
 // request with 502 because the node resources released by the first run
 // were never built again.
@@ -426,10 +460,12 @@ func TestLifecycle_AppCanRunTwice(t *testing.T) {
 	}
 }
 
-// A stop requested while the App is still starting must not leave /ready
-// answering "ready".
-func TestLifecycle_NotReadyWhenStoppedDuringStartup(t *testing.T) {
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+// A flow requested after the run has released the node resources (a
+// connection completing as the application stops) is refused. It used to
+// build a new set of resources that nothing released, racing with the next
+// run's.
+func TestLifecycle_NoFlowAfterTheRunEnds(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
 	defer service.Close()
 	reader, _ := model.NewReader()
 	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, ""))))
@@ -439,9 +475,62 @@ func TestLifecycle_NotReadyWhenStoppedDuringStartup(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx, stop := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- a.RunWithContext(ctx) }()
+	require.Eventually(t, a.Ready, 5*time.Second, 10*time.Millisecond)
+	stop()
+	require.NoError(t, waitResult(t, result, 5*time.Second))
+
+	_, err = a.GenerateFlow(extension.NewChanSource(make(chan any)), extension.NewChanSink(make(chan any, 1)))
+	assert.Error(t, err, "a flow was built after the run ended")
+}
+
+// alwaysReadySource reports ready whatever happens, and takes a while to stop,
+// so that only the application can tell that it is stopping.
+type alwaysReadySource struct{}
+
+func (alwaysReadySource) Ready() bool { return true }
+func (alwaysReadySource) Start(ctx context.Context, _ sources.FlowFactory) error {
+	<-ctx.Done()
+	time.Sleep(300 * time.Millisecond)
+	return nil
+}
+func (s alwaysReadySource) StartAsync(ctx context.Context, f sources.FlowFactory, _ streams.Sink) error {
+	return s.Start(ctx, f)
+}
+
+type alwaysReadyProcessor struct{}
+
+func (alwaysReadyProcessor) Convert(model.InputSpec) (sources.Source, error) {
+	return alwaysReadySource{}, nil
+}
+func (alwaysReadyProcessor) Validate(model.InputSpec) error { return nil }
+
+func init() { sources.RegistrySingleton.Register("always-ready", alwaysReadyProcessor{}) }
+
+// A stop requested while the App is still starting must not leave /ready
+// answering "ready" while the source stops. (The source used here reports
+// ready throughout: it is the application that must know.)
+func TestLifecycle_NotReadyWhenStoppedDuringStartup(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer service.Close()
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader("input:\n  kind: always-ready\nflow:\n" + httpNode("  ", "svc", service.URL, "")))
+	require.NoError(t, err)
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+
+	// The stop is seen before the run is marked as running (which is
+	// otherwise a matter of goroutine scheduling).
+	testHookBeforeRunning = func() { time.Sleep(50 * time.Millisecond) }
+	t.Cleanup(func() { testHookBeforeRunning = nil })
+
+	ctx, stop := context.WithCancel(context.Background())
 	stop() // before the run starts
 	result := make(chan error, 1)
 	go func() { result <- a.RunWithContext(ctx) }()
+	require.Eventually(t, func() bool { return a.state.Load() == stateRunning }, 2*time.Second, time.Millisecond,
+		"the run did not start")
 	for i := 0; i < 50; i++ {
 		assert.False(t, a.Ready(), "ready while stopping")
 		time.Sleep(2 * time.Millisecond)
