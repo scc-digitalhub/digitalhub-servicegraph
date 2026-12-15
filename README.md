@@ -1618,15 +1618,15 @@ Service Graph includes a web-based visual designer for creating and configuring 
 
 ### Features
 
-- **Visual Graph Editor**: Drag-and-drop interface for designing service graphs
-- **Component Configuration**: Easy-to-use dialogs for configuring sources, sinks, and nodes
+- **Visual Graph Editor**: Design the flow on a canvas: nested sequences, ensembles, switches and foreach nodes, with the outputs and the error sink
+- **Component Configuration**: Dialogs for every source, sink and node kind, including expressions, retries, circuit breakers, queues and branch conditions
 - **YAML Import/Export**: Load existing configurations and export new ones
-- **Real-time Validation**: Instant feedback on configuration errors
-- **Support for All Components**: 
-  - Sources: HTTP, WebSocket, MJPEG
-  - Sinks: Stdout, File, Folder, Ignore, Webhook, WebSocket
-  - Nodes: HTTP, WebSocket, OpenInference
-  - Flow Types: Sequence, Ensemble, Switch
+- **Validation**: The start-up checks of the application (see [Validating a Configuration](#validating-a-configuration)), shown while you edit; expressions and templates are compiled only by the application
+- **Support for All Components**:
+  - Sources: HTTP, WebSocket, MJPEG, RTSP
+  - Sinks: Stdout, File, Folder, Ignore, Webhook, WebSocket, MJPEG; the `outputs` list with enabled flags
+  - Service nodes: HTTP, WebSocket, OpenInference, Transform, Media
+  - Flow types: Sequence, Ensemble, Switch, Foreach
 
 ### Getting Started
 
@@ -1649,12 +1649,13 @@ npm run dev
 
 ### Usage
 
-- **Create New Graph**: Use the left panel to configure input sources and the right panel for output sinks
-- **Add Nodes**: Click on the graph canvas to add and configure service nodes
+- **Create New Graph**: Use the left panel to configure the input source, the outputs and the error sink
+- **Add Nodes**: Select a container on the canvas and click "Add Node"
 - **Configure Components**: Click on any component to open its configuration dialog
+- **Check the Graph**: The status in the toolbar lists what the application would refuse
 - **Import YAML**: Click the "Import" button to load an existing configuration file
 - **Export YAML**: Click "Export" to download your graph as a YAML file
-- **View YAML**: Toggle the YAML view to see the generated configuration in real-time
+- **Edit YAML**: Toggle the YAML view to see and edit the configuration
 
 See the [Web Designer README](web/README.md) for detailed documentation.
 

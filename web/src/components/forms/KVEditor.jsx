@@ -9,7 +9,23 @@ import {
 import AddIcon    from '@mui/icons-material/Add'
 import DeleteIcon from '@mui/icons-material/Delete'
 
-function KVEditor({ label, value = {}, onChange, keyPlaceholder = 'key', valuePlaceholder = 'value' }) {
+// Reads the text of a typed value as the application reads key=value
+// parameters: a number, a boolean, else text. Only text that a number
+// displays as again is a number, so that "0." can be typed on the way to "0.5".
+function inferValue(text) {
+  const t = String(text).trim()
+  if (t !== '' && String(Number(t)) === t) return Number(t)
+  if (t === 'true' || t === 'false') return t === 'true'
+  return text
+}
+
+/**
+ * Editor of a map of strings.
+ *   typed: values are stored as numbers and booleans when they read as such
+ *   hint:  text shown under the entries
+ */
+function KVEditor({ label, value = {}, onChange, keyPlaceholder = 'key', valuePlaceholder = 'value',
+                    typed = false, hint, error }) {
   const entries = Object.entries(value || {})
 
   const handleKeyChange = (idx, newKey) => {
@@ -18,7 +34,8 @@ function KVEditor({ label, value = {}, onChange, keyPlaceholder = 'key', valuePl
   }
 
   const handleValueChange = (idx, newValue) => {
-    const newEntries = entries.map(([k, v], i) => [k, i === idx ? newValue : v])
+    const stored = typed ? inferValue(newValue) : newValue
+    const newEntries = entries.map(([k, v], i) => [k, i === idx ? stored : v])
     onChange(Object.fromEntries(newEntries))
   }
 
@@ -56,7 +73,7 @@ function KVEditor({ label, value = {}, onChange, keyPlaceholder = 'key', valuePl
                 onChange={(e) => handleKeyChange(idx, e.target.value)}
                 sx={{ flex: 1 }} />
               <Typography variant="body2" color="text.disabled">:</Typography>
-              <TextField size="small" value={v} placeholder={valuePlaceholder}
+              <TextField size="small" value={v === null || v === undefined ? '' : String(v)} placeholder={valuePlaceholder}
                 onChange={(e) => handleValueChange(idx, e.target.value)}
                 sx={{ flex: 1 }} />
               <IconButton size="small" color="error" onClick={() => handleRemove(idx)} title="Remove">
@@ -65,6 +82,11 @@ function KVEditor({ label, value = {}, onChange, keyPlaceholder = 'key', valuePl
             </Box>
           ))}
         </Box>
+      )}
+      {(error || hint) && (
+        <Typography variant="caption" color={error ? 'error' : 'text.secondary'} display="block" sx={{ mt: 0.5, pl: 0.5 }}>
+          {error || hint}
+        </Typography>
       )}
       <Divider sx={{ mt: 1 }} />
     </Box>

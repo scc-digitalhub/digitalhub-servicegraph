@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import {
   AppBar, Toolbar, Typography, Box, Button, Chip, Stack,
-  Alert, Tooltip, Divider,
+  Alert, Divider, Popover,
 } from '@mui/material'
 import UploadFileIcon from '@mui/icons-material/UploadFile'
 import DownloadIcon   from '@mui/icons-material/Download'
@@ -13,21 +13,62 @@ import CodeIcon       from '@mui/icons-material/Code'
 import RestartAltIcon from '@mui/icons-material/RestartAlt'
 import RefreshIcon    from '@mui/icons-material/Refresh'
 import CheckIcon      from '@mui/icons-material/Check'
+import ErrorIcon      from '@mui/icons-material/ErrorOutline'
+import WarningIcon    from '@mui/icons-material/WarningAmber'
+import CheckCircleIcon from '@mui/icons-material/CheckCircleOutline'
 import GraphCanvas from './components/GraphCanvas'
 import ConfigDialog from './components/ConfigDialog'
 import SourcePanel from './components/SourcePanel'
 import SinkPanel from './components/SinkPanel'
+import SettingsPanel from './components/SettingsPanel'
 import { useGraphStore } from './store/graphStore'
 import yaml from 'js-yaml'
-import { validateGraph } from './validate'
+import { validateGraph, checkGraphShape, formatIssues } from './validate'
 import './App.css'
+
+/**
+ * Status of the graph as the application would see it at start-up. The
+ * designer lets you work on an incomplete graph; this says what is left.
+ */
+function ValidationStatus({ issues }) {
+  const [anchor, setAnchor] = useState(null)
+  const errors = issues.filter(i => i.severity === 'error')
+  const warnings = issues.filter(i => i.severity === 'warning')
+  const chip = errors.length
+    ? { label: `${errors.length} error${errors.length > 1 ? 's' : ''}`, color: 'error', icon: <ErrorIcon /> }
+    : warnings.length
+      ? { label: `${warnings.length} warning${warnings.length > 1 ? 's' : ''}`, color: 'warning', icon: <WarningIcon /> }
+      : { label: 'Valid', color: 'success', icon: <CheckCircleIcon /> }
+  return (<>
+    <Chip size="small" {...chip} onClick={issues.length ? (e) => setAnchor(e.currentTarget) : undefined}
+      sx={{ bgcolor: 'background.paper', fontWeight: 600 }} variant="outlined" />
+    <Popover open={!!anchor} anchorEl={anchor} onClose={() => setAnchor(null)}
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+      transformOrigin={{ vertical: 'top', horizontal: 'right' }}>
+      <Box sx={{ p: 1.5, maxWidth: 520, maxHeight: 400, overflowY: 'auto' }}>
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1 }}>
+          The application would refuse to start with the errors below.
+        </Typography>
+        {issues.map((i, idx) => (
+          <Alert key={idx} severity={i.severity} sx={{ py: 0, mb: 0.5 }}>
+            <Typography variant="caption">
+              {i.path && <strong>{i.path}: </strong>}{i.message}
+            </Typography>
+          </Alert>
+        ))}
+      </Box>
+    </Popover>
+  </>)
+}
 
 function App() {
   const { graph, exportGraph, importGraph, reset } = useGraphStore()
+  const issues = useMemo(() => validateGraph(graph), [graph])
   const [showYaml, setShowYaml]   = useState(false)
   const [yamlText, setYamlText]   = useState('')
   const [yamlError, setYamlError] = useState(null)
   const [yamlDirty, setYamlDirty] = useState(false)
+  const [yamlIssues, setYamlIssues] = useState([])
   const yamlDirtyRef = useRef(false)
 
   useEffect(() => {
@@ -42,31 +83,28 @@ function App() {
     setYamlText(text); setYamlDirty(true); yamlDirtyRef.current = true
     try {
       const parsed = yaml.load(text)
-      const graphErrors = validateGraph(parsed)
-      if (graphErrors.length > 0)
-        setYamlError(graphErrors.map(e => `${e.path ? e.path + ': ' : ''}${e.message}`).join('\n'))
-      else
-        setYamlError(null)
-    } catch (err) { setYamlError(err.message) }
+      const shape = checkGraphShape(parsed)
+      setYamlError(shape.length ? formatIssues(shape) : null)
+      setYamlIssues(shape.length ? [] : validateGraph(parsed))
+    } catch (err) { setYamlError(err.message); setYamlIssues([]) }
   }
 
   const handleApply = () => {
     try {
       const parsed = yaml.load(yamlText)
-      if (!parsed || typeof parsed !== 'object') throw new Error('YAML must represent an object')
-      const graphErrors = validateGraph(parsed)
-      if (graphErrors.length > 0) {
-        setYamlError(graphErrors.map(e => `${e.path ? e.path + ': ' : ''}${e.message}`).join('\n'))
+      const shape = checkGraphShape(parsed)
+      if (shape.length > 0) {
+        setYamlError(formatIssues(shape))
         return
       }
       importGraph(parsed)
-      setYamlDirty(false); yamlDirtyRef.current = false; setYamlError(null)
+      setYamlDirty(false); yamlDirtyRef.current = false; setYamlError(null); setYamlIssues([])
     } catch (err) { setYamlError(err.message) }
   }
 
   const handleRefresh = () => {
     setYamlText(yaml.dump(graph, { indent: 2 }))
-    setYamlDirty(false); yamlDirtyRef.current = false; setYamlError(null)
+    setYamlDirty(false); yamlDirtyRef.current = false; setYamlError(null); setYamlIssues([])
   }
 
   const handleExport = () => {
@@ -86,9 +124,9 @@ function App() {
     reader.onload = (ev) => {
       try {
         const parsed = yaml.load(ev.target.result)
-        const graphErrors = validateGraph(parsed)
-        if (graphErrors.length > 0) {
-          alert('Invalid YAML:\n' + graphErrors.map(e => `${e.path ? e.path + ': ' : ''}${e.message}`).join('\n'))
+        const shape = checkGraphShape(parsed)
+        if (shape.length > 0) {
+          alert('Not a service graph:\n' + formatIssues(shape))
           return
         }
         importGraph(parsed)
@@ -106,6 +144,8 @@ function App() {
           <Typography variant="h6" sx={{ fontWeight: 700, flexGrow: 1 }}>
             Service Graph Designer
           </Typography>
+
+          <ValidationStatus issues={issues} />
 
           <Button component="label" variant="outlined" color="inherit" size="small"
             startIcon={<UploadFileIcon fontSize="small" />}>
@@ -143,6 +183,8 @@ function App() {
           <SourcePanel />
           <Divider />
           <SinkPanel />
+          <Divider />
+          <SettingsPanel />
         </Box>
 
         {/* Main canvas / YAML editor */}
@@ -173,6 +215,13 @@ function App() {
               {yamlError && (
                 <Alert severity="error" sx={{ borderRadius: 0, py: 0.5 }}>
                   <Typography variant="caption" sx={{ fontFamily: 'monospace', whiteSpace: 'pre-wrap' }}>{yamlError}</Typography>
+                </Alert>
+              )}
+              {!yamlError && yamlDirty && yamlIssues.length > 0 && (
+                <Alert severity={yamlIssues.some(i => i.severity === 'error') ? 'warning' : 'info'} sx={{ borderRadius: 0, py: 0.5 }}>
+                  <Typography variant="caption" sx={{ fontFamily: 'monospace', whiteSpace: 'pre-wrap' }}>
+                    {'Can be applied; the application would report:\n' + formatIssues(yamlIssues)}
+                  </Typography>
                 </Alert>
               )}
 

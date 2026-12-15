@@ -10,13 +10,12 @@ A visual web-based editor for creating and configuring DigitalHub Service Graphs
 
 ## Features
 
-- **Visual Graph Editor**: Interactive drag-and-drop interface using React Flow
-- **Configuration Dialogs**: Easy-to-use forms for configuring sources, nodes, and sinks
-- **Input Sources**: Configure HTTP, WebSocket, and MJPEG sources
-- **Output Sinks**: Configure stdout, file, folder, webhook, and WebSocket sinks
-- **Service Nodes**: Configure HTTP, WebSocket, and OpenInference service nodes
+- **Visual Graph Editor**: Interactive canvas using React Flow; containers show their children, sinks and the error sink are drawn below the flow
+- **Configuration Dialogs**: Forms for every source, sink and node kind, with the settings and defaults of the application
+- **Validation as you edit**: The rules the application applies at start-up (`servicegraph --validate`), shown in each dialog and in the toolbar status
+- **Multiple outputs**: The `outputs` list, with an enabled switch per sink
 - **Import/Export**: Load and save configurations as YAML files
-- **YAML Preview**: View the generated YAML configuration in real-time
+- **YAML Editor**: Edit the configuration as YAML and apply it to the canvas
 
 ## Getting Started
 
@@ -55,80 +54,43 @@ The built files will be in the `dist` directory.
 
 ### Creating a Service Graph
 
-1. **Configure Input Source**
-   - Select the source type (HTTP, WebSocket, MJPEG) from the left panel
-   - Click "Configure" to set specific parameters
-   - The input node will appear at the top of the graph
+1. **Configure the input source**
+   - Select the source type in the left panel and click "Configure" to set its settings
+   - `mjpeg` and `rtsp` produce a stream and need an output: they have no request/reply mode
 
-2. **Add Service Nodes**
-   - Click on nodes in the graph to configure them
-   - Set the service kind (http, websocket, openinference)
-   - Configure service-specific parameters like URLs, methods, headers
+2. **Add nodes**
+   - Click "Add Node" to add a node to the selected container (click a container to select it)
+   - Click a node to configure it; use "Add Child Node" on a container, and the arrows to reorder siblings
+   - Branches of a switch get a condition: an expression (`when`) or a JSONPath `condition`; a branch without one is the default
 
-3. **Configure Output Sink**
-   - In the right panel, click "Add Output" if no output exists
-   - Select the sink type
-   - Click "Configure" to set parameters like file paths, URLs, etc.
+3. **Add outputs**
+   - Without an output, the source replies to its caller with the result (request/reply mode)
+   - Pick a sink type under "Outputs" and click "Add". Every enabled output receives every event; a disabled one can be enabled at run time with `outputs.<kind>.enabled=true`
+   - A graph with the legacy single `output` keeps it; the list button moves it into `outputs`
 
-4. **Export Configuration**
-   - Click "Export" to download the YAML configuration
-   - Click "View YAML" to see the configuration in real-time
+4. **Check the status**
+   - The chip in the toolbar says whether the application would accept the graph; click it to list what is missing
 
-5. **Import Configuration**
-   - Click "Import" to load an existing YAML file
-   - The graph will be updated to reflect the imported configuration
+5. **Export, import, edit as YAML**
+   - "Export" downloads the YAML configuration, "Import" loads one
+   - "Edit YAML" shows the configuration; edits are applied with "Apply"
+   - A file that is not valid yet is still loaded, so it can be fixed in the designer; only YAML that is not a service graph at all (no `input` or `flow`) is refused
 
 ### Available Components
 
-#### Input Sources
-- **http**: HTTP server endpoint
-  - `port`: Server port (default: 8080)
-  - `path`: Optional URL path
+The settings of every component are described in the [main README](../README.md).
 
-- **websocket**: WebSocket server
-  - `port`: Server port
-  - `path`: WebSocket path
-  - `msg_type`: Message type (text/binary)
+| Component | Kinds |
+|-----------|-------|
+| Input sources | `http`, `websocket`, `mjpeg`, `rtsp` |
+| Flow nodes | `sequence`, `ensemble` (merge `concat`, `expr` or `concat_template`), `switch`, `foreach`, `service` |
+| Service nodes | `http`, `websocket`, `openinference`, `transform`, `media` |
+| Output sinks | `stdout`, `file`, `folder`, `ignore`, `webhook`, `websocket`, `mjpeg` |
+| Error sink | `errorlog` (default), or any of the sinks above except `mjpeg` |
 
-- **mjpeg**: MJPEG stream source
-  - `url`: Stream URL
-  - `boundary`: Optional boundary string
+Graph-wide: a queue can be set on any node, and the expression cost limit (`expressions.cost_limit`) in the left panel.
 
-#### Service Nodes
-- **http**: HTTP client for making requests
-  - `url`: Target URL
-  - `method`: HTTP method (GET, POST, PUT, etc.)
-  - `headers`: Request headers
-  - `timeout`: Request timeout
-
-- **websocket**: WebSocket client
-  - `url`: WebSocket URL
-  - `msg_type`: Message type (text/binary)
-
-- **openinference**: OpenInference Protocol v2 client
-  - `address`: Server address
-  - `model_name`: Model name
-  - `model_version`: Optional model version
-  - `timeout`: Request timeout
-
-#### Output Sinks
-- **stdout**: Print to console
-- **file**: Write to a single file
-  - `file_name`: Output file path
-
-- **folder**: Write to multiple files with pattern
-  - `folder_path`: Output folder
-  - `filename_pattern`: Pattern with placeholders ({counter}, {timestamp}, etc.)
-
-- **ignore**: Discard output
-- **webhook**: Send to HTTP endpoint
-  - `url`: Webhook URL
-  - `method`: HTTP method
-  - `headers`: Request headers
-
-- **websocket**: WebSocket client output
-  - `url`: WebSocket URL
-  - `msg_type`: Message type
+Expressions, templates and JSONPath conditions are checked for presence only: the application compiles them. To check a configuration completely, run `servicegraph --validate <file>`.
 
 ## Development
 
@@ -140,14 +102,20 @@ web/
 │   ├── components/
 │   │   ├── GraphCanvas.jsx       # Main graph visualization
 │   │   ├── SourcePanel.jsx       # Input source configuration
-│   │   ├── SinkPanel.jsx         # Output sink configuration
+│   │   ├── SinkPanel.jsx         # Outputs and error sink
+│   │   ├── SettingsPanel.jsx     # Graph-wide settings (expressions)
 │   │   ├── ConfigDialog.jsx      # Configuration modal
 │   │   └── forms/
 │   │       ├── InputConfigForm.jsx
 │   │       ├── OutputConfigForm.jsx
-│   │       └── NodeConfigForm.jsx
+│   │       ├── NodeConfigForm.jsx      # Node type, branch condition, queue, ensemble, foreach
+│   │       ├── ServiceConfigForms.jsx  # http, websocket, openinference, transform, media
+│   │       ├── ForwardHeadersField.jsx
+│   │       ├── KVEditor.jsx
+│   │       └── fields.jsx              # Shared form fields
 │   ├── store/
-│   │   └── graphStore.js         # Zustand state management
+│   │   └── graphStore.js         # Zustand state management, component kinds and defaults
+│   ├── validate.js               # Validation: the start-up rules of the application
 │   ├── App.jsx                   # Main app component
 │   ├── App.css                   # App styles
 │   ├── main.jsx                  # Entry point
