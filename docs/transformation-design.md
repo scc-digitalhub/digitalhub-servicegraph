@@ -314,7 +314,7 @@ Anything the catalog and CEL cannot express is a service node, as today: a Digit
 | CEL ergonomics | Strict numeric types and errors on missing fields surprise authors. | Cross-type comparison and optional types are enabled; documentation leads with both traps; error messages name the expression. |
 | Is CEL plus the catalog enough? | Unknown until real pipelines are migrated. | Phase 1 and phase 3 each end by rewriting existing examples. Any transformation that still needs a Python service is recorded; a recurring pattern becomes a catalog operation or a custom function, and only a class of them justifies Starlark or WASM. |
 | `transform` and `media` as `type: service` | The name "service" no longer fits a node that calls nothing. | Open. Either accept it, or add node types when the hardening list's "expose operators as YAML node types" item is done. |
-| Resampler and (later) log-mel correctness | Subtle numeric differences change model accuracy. | Reference vectors generated with the Python libraries are checked in as test data. |
+| Resampler and (later) log-mel correctness | Subtle numeric differences change model accuracy. | The resampler was compared once with `scipy.signal.resample_poly` and gave the same samples (see phase 4). The reference data is not kept in the repository: a change to the resampler needs the comparison done again. |
 
 ## Roadmap
 
@@ -473,12 +473,12 @@ Implemented on 15 December 2026, apart from the last item. The code is in `pkg/n
 - [x] `resize` with the four modes and three interpolations. (M)
 - [x] `to_tensor` and `from_tensor`: dtypes, layouts, channel order, scale, mean and std, batching a list of images. (M)
 - [x] `blur`, `pixelate`, `draw_boxes`. (M)
-- [x] Parity tests against reference images and tensors produced by Pillow, OpenCV and torchvision, checked in as test data with the script that generates them (`pkg/nodes/media/testdata`). Results below. (M)
+- [x] Comparison with reference images and tensors produced by Pillow, OpenCV and torchvision. Results below. The reference files and the script that generated them were removed from the repository after the comparison (25 image, audio and tensor files and a Python script, about 0.5 MB): the results are recorded here, and the unit tests of the node check its own behaviour, not its agreement with those libraries. (M)
 - [x] `label_replacement`: `pipeline-media.yaml`, without the crop service. `video-anonymization`: `anonymization-pipeline-media.yaml`, with the blurring in the graph; the service gained a `/faces` endpoint that returns the face boxes. Both run against their services; results below. The READMEs describe them. The Compose files are unchanged: the other pipelines of the examples still use every service. (M)
 - [x] README: "Media Node" section with the operation reference. (S)
 - [ ] `object_detection_workflow` with the media node. Not done: its crop service also writes the crops to files, which is the point of that example and which the media node does not do.
 
-Parity with the Python libraries, on a 96×64 test picture with gradients, hard edges and noise (largest and mean difference per pixel value, out of 255; `pkg/nodes/media/parity_test.go`):
+Parity with the Python libraries, on a 96×64 test picture with gradients, hard edges and noise (largest and mean difference per pixel value, out of 255), measured on 15 December 2026 with Pillow 12.3.0, OpenCV 5.1.0, torchvision 0.20.1 and SciPy 1.15.3:
 
 | Operation | Reference | Largest | Mean |
 |---|---|---|---|
@@ -511,7 +511,7 @@ Done when the `asr` example, with go2rtc reconfigured to serve G.711 at 8 kHz in
 Implemented on 15 December 2026.
 
 - [x] `pcm`: sample format conversion and mono mix-down. (S)
-- [x] `resample`: polyphase windowed-sinc; tests against the output of `scipy.signal.resample_poly`, checked in as test data. Largest difference over four conversions (8 kHz and 48 kHz and 44.1 kHz to 16 kHz, 8 kHz to 48 kHz): none at 32-bit float precision. (M)
+- [x] `resample`: polyphase windowed-sinc; compared with the output of `scipy.signal.resample_poly` (the reference data is not kept in the repository). Largest difference over four conversions (8 kHz and 48 kHz and 44.1 kHz to 16 kHz, 8 kHz to 48 kHz): none at 32-bit float precision. (M)
 - [x] `pad_or_trim`, `wav`. (S)
 - [x] `vad`: level threshold with a minimum amount of speech; a node with it is refused at start-up in a graph that replies to its caller and in an ensemble branch. (S)
 - [x] `to_tensor` for audio. (S)
