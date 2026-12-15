@@ -75,7 +75,7 @@ func (s *RTSPSource) StartAsync(ctx context.Context, factory sources.FlowFactory
 
 	// The flow is built first: a failure is returned instead of surfacing
 	// when the first event arrives.
-	flowDone, err := factory.GenerateFlow(extension.NewChanSource(input), sink)
+	flowDone, err := factory.GenerateFlow(ctx, extension.NewChanSource(input), sink)
 	if err != nil {
 		return fmt.Errorf("rtsp source: %w", err)
 	}

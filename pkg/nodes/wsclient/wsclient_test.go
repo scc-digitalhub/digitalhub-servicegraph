@@ -5,6 +5,7 @@
 package wsclient
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -385,7 +386,7 @@ func TestWebSocketFactory_CloseAbortsReconnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := factory.NewFlow()
+	node, err := factory.NewFlow(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

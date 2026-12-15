@@ -155,7 +155,7 @@ type factory struct {
 	metrics *metrics.Node
 }
 
-func (f *factory) NewFlow() (streams.Flow, error) {
+func (f *factory) NewFlow(ctx context.Context) (streams.Flow, error) {
 	oic := newFlow(*f.conf, f.shared)
 	oic.name, oic.breaker, oic.metrics = f.name, f.breaker, f.metrics
 	// Start processing stream elements

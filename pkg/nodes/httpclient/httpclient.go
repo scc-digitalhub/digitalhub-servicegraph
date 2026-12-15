@@ -99,7 +99,7 @@ type factory struct {
 	metrics   *metrics.Node
 }
 
-func (f *factory) NewFlow() (streams.Flow, error) {
+func (f *factory) NewFlow(ctx context.Context) (streams.Flow, error) {
 	return newHttpClient(*f.conf, f.client, f.breaker, f.metrics, f.name), nil
 }
 

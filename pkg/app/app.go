@@ -5,10 +5,12 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -32,25 +34,14 @@ type sharedResources struct {
 
 type App struct {
 	sources.FlowFactory
-	graph   *model.Graph
-	errorCh chan any // fan-in channel that receives error events from all flows
-	source  sources.Source
+	graph  *model.Graph
+	source sources.Source
 
-	// errMu guards errorCh against being closed (at shutdown) while a flow is
-	// still reporting an error event. errStop is closed as soon as the stop
-	// begins (releaseErrorReports): from then on a report that finds no room
-	// on the channel gives up at once, so that flows blocked on an error
-	// sink that does not keep up can drain. errDropped counts those reports,
-	// errQueued the reports put on the channel, errHanded those the
-	// forwarder handed to the error sink: what was queued but not handed is
-	// lost too when the error sink does not finish.
-	errMu       sync.RWMutex
-	errorClosed bool
-	errStop     chan struct{}
-	errStopped  atomic.Bool
-	errDropped  atomic.Int64
-	errQueued   atomic.Int64
-	errHanded   atomic.Int64
+	// errPath is the current (or last) run's path from the flows to the
+	// error sink. errMu guards it, and its channel against being closed
+	// while a flow is still reporting an error event.
+	errMu   sync.RWMutex
+	errPath *errorPath
 
 	// srcMu guards source, which is set by RunWithContext and read by
 	// SourcePort from other goroutines.
@@ -94,74 +85,148 @@ func (a *App) stopping() bool {
 	return false
 }
 
+// errorPath carries the error events of one run from the flows to the error
+// sink. Each run has its own, so that a forwarder left behind by a run
+// (its error sink never finished) cannot touch the next run's counts.
+type errorPath struct {
+	ch chan any
+	// closed is set, under App.errMu, when ch is closed.
+	closed bool
+	// stop is closed (release) when reports that find ch full must stop
+	// waiting for room: see watchErrorSink.
+	stop    chan struct{}
+	stopped atomic.Bool
+	// dropped counts the reports given up (stop closed, or ch already
+	// closed), queued those put on ch, handed those the forwarder handed to
+	// the error sink: what was queued but not handed is lost too when the
+	// error sink does not finish.
+	dropped, queued, handed atomic.Int64
+	// progress is the time (Unix nanoseconds) of the last sign that the
+	// error sink keeps up: an event handed to it, or ch found with room.
+	progress atomic.Int64
+}
+
+// errorChannelSize is how many error events can wait for the error sink.
+const errorChannelSize = 64
+
+func newErrorPath() *errorPath {
+	p := &errorPath{ch: make(chan any, errorChannelSize), stop: make(chan struct{})}
+	p.progress.Store(time.Now().UnixNano())
+	return p
+}
+
+// release makes reports that find the channel full give up instead of
+// waiting for room.
+func (p *errorPath) release() {
+	if p.stopped.CompareAndSwap(false, true) {
+		close(p.stop)
+	}
+}
+
+// lost returns how many error events were reported but not handed to the
+// error sink.
+func (p *errorPath) lost() int64 {
+	return p.dropped.Load() + p.queued.Load() - p.handed.Load()
+}
+
 // reportError counts an error event and hands a copy to the error sink. It is
 // safe to call from any flow goroutine, including after shutdown has closed
-// the error channel (the event is then only counted).
+// the error channel (the event is then counted as lost).
 func (a *App) reportError(e any) {
 	metricEventsErr.Add(1)
 	metrics.EventsError.Inc()
 	a.errMu.RLock()
 	defer a.errMu.RUnlock()
-	if a.errorCh == nil || a.errorClosed {
+	p := a.errPath
+	if p == nil {
 		return
 	}
-	// While the application runs, a slow error sink slows the flows down
-	// (back-pressure); once the stop has begun, it can no longer hold them.
+	if p.closed {
+		p.dropped.Add(1)
+		return
+	}
+	// A slow error sink slows the flows down (back-pressure), until the
+	// path is released during the stop (see watchErrorSink).
 	select {
-	case a.errorCh <- e:
-		a.errQueued.Add(1)
+	case p.ch <- e:
+		p.queued.Add(1)
 		return
 	default:
 	}
 	select {
-	case a.errorCh <- e:
-		a.errQueued.Add(1)
-	case <-a.errStop:
-		a.errDropped.Add(1)
+	case p.ch <- e:
+		p.queued.Add(1)
+	case <-p.stop:
+		p.dropped.Add(1)
 	}
 }
 
-// releaseErrorReports makes reports that find the error channel full give up
-// instead of waiting (see reportError). It is called when the stop begins.
-func (a *App) releaseErrorReports() {
-	a.errMu.RLock()
-	stop := a.errStop
-	a.errMu.RUnlock()
-	if stop != nil && a.errStopped.CompareAndSwap(false, true) {
-		close(stop)
-	}
-}
-
-// errorsLost returns how many error events were reported but not handed to
-// the error sink: dropped during the stop, or still queued when the error
-// sink stopped taking them.
+// errorsLost returns how many error events of the current (or last) run were
+// reported but not handed to the error sink: dropped during the stop, still
+// queued when the error sink stopped taking them, or reported after the run.
 func (a *App) errorsLost() int64 {
-	return a.errDropped.Load() + a.errQueued.Load() - a.errHanded.Load()
+	a.errMu.RLock()
+	defer a.errMu.RUnlock()
+	if a.errPath == nil {
+		return 0
+	}
+	return a.errPath.lost()
 }
 
-// openErrors creates the error fan-in channel for a run.
-func (a *App) openErrors() chan any {
+// openErrors creates the error path of a run.
+func (a *App) openErrors() *errorPath {
+	p := newErrorPath()
 	a.errMu.Lock()
 	defer a.errMu.Unlock()
-	a.errorCh = make(chan any, 64)
-	a.errStop = make(chan struct{})
-	a.errorClosed = false
-	a.errStopped.Store(false)
-	a.errDropped.Store(0)
-	a.errQueued.Store(0)
-	a.errHanded.Store(0)
-	return a.errorCh
+	a.errPath = p
+	return p
 }
 
-// closeErrors closes the error fan-in channel exactly once. Reports still
-// waiting for room on it are released first (see reportError).
-func (a *App) closeErrors() {
-	a.releaseErrorReports()
+// closeErrors closes the run's error channel. Reports still waiting for room
+// on it are released first (see reportError).
+func (a *App) closeErrors(p *errorPath) {
+	p.release()
 	a.errMu.Lock()
 	defer a.errMu.Unlock()
-	if a.errorCh != nil && !a.errorClosed {
-		a.errorClosed = true
-		close(a.errorCh)
+	if !p.closed {
+		p.closed = true
+		close(p.ch)
+	}
+}
+
+// errorSinkStall is how long, during the stop, the error sink may make no
+// progress with reports waiting before they are given up.
+const errorSinkStall = time.Second
+
+// watchErrorSink runs during the stop. Error reports keep waiting for the
+// error sink while it makes progress, so a merely slow sink loses nothing;
+// they are given up (release) when it has made no progress for
+// errorSinkStall with reports waiting, or when only a quarter of the stop
+// budget is left, so that the flows can still drain.
+func watchErrorSink(runCtx context.Context, p *errorPath, done <-chan struct{}) {
+	reserve := sources.DrainTimeout(runCtx) / 4
+	deadline := sources.DrainDeadline(runCtx)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-p.stop:
+			return
+		case <-ticker.C:
+		}
+		if len(p.ch) < cap(p.ch) {
+			p.progress.Store(time.Now().UnixNano()) // nobody is waiting for room
+		}
+		stalled := time.Since(time.Unix(0, p.progress.Load())) >= errorSinkStall
+		if stalled || time.Until(deadline) <= reserve {
+			if stalled {
+				slog.Warn("The error sink makes no progress; error events that find no room for it are dropped from now on")
+			}
+			p.release()
+			return
+		}
 	}
 }
 

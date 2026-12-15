@@ -58,7 +58,15 @@ type WebSocketClient struct {
 // backoff according to conf.MaxRetries / conf.RetryBackoffMs.
 // Returns an error if the initial connection cannot be established.
 func NewWebSocketClient(conf Configuration) (*WebSocketClient, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+	return newWebSocketClient(context.Background(), context.Background(), conf)
+}
+
+// newWebSocketClient creates a session that lasts until the node's input
+// ends or life ends (the node's factory aborts it). The first connection
+// attempt also gives up when create ends: the request the flow is built for
+// has timed out, or the application is stopping.
+func newWebSocketClient(life, create context.Context, conf Configuration) (*WebSocketClient, error) {
+	ctx, cancel := context.WithCancel(life)
 
 	logger := slog.Default().With(slog.Group("connector",
 		slog.String("name", "websocket"),
@@ -66,7 +74,11 @@ func NewWebSocketClient(conf Configuration) (*WebSocketClient, error) {
 		slog.String("url", conf.URL)))
 
 	initialBackoff := time.Duration(conf.RetryBackoffMs) * time.Millisecond
-	conn, err := dialWithBackoff(ctx, logger, &conf, conf.MaxRetries, initialBackoff)
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	stopWatching := context.AfterFunc(create, dialCancel)
+	conn, err := dialWithBackoff(dialCtx, logger, &conf, conf.MaxRetries, initialBackoff)
+	stopWatching()
+	dialCancel()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("websocket: failed to connect to %s: %w", conf.URL, err)
@@ -103,9 +115,12 @@ func dialWithBackoff(ctx context.Context, logger *slog.Logger, conf *Configurati
 	header := conf.dialHeader()
 
 	for attempt := 1; ; attempt++ {
-		conn, _, err := ws.DefaultDialer.DialContext(ctx, url, header)
+		conn, err := util.DialWebSocket(ctx, nil, url, header)
 		if err == nil {
 			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		// Check retry limit: 0 = single attempt only (no retry).
 		if maxRetries == 0 || (maxRetries > 0 && attempt > maxRetries) {
@@ -143,12 +158,12 @@ func (wsc *WebSocketClient) reconnect(failed *ws.Conn) error {
 		return err
 	}
 	wsc.mu.Lock()
-	if wsc.closing.Load() {
-		// The input ended while dialling: the session is over, and stream
-		// will not see this connection to close it.
+	if wsc.closing.Load() || wsc.ctx.Err() != nil {
+		// The input ended, or the session was aborted, while dialling: the
+		// session is over, and nothing else will close this connection.
 		wsc.mu.Unlock()
 		_ = conn.Close()
-		return errors.New("the node's input has ended")
+		return errors.New("the session is over")
 	}
 	old := wsc.connection
 	wsc.connection = conn
@@ -397,25 +412,32 @@ func (c *WSProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &wsFactory{conf: conf, live: map[*WebSocketClient]struct{}{}}, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	return &wsFactory{conf: conf, ctx: ctx, cancel: cancel, live: map[*WebSocketClient]struct{}{}}, nil
 }
 
-// wsFactory creates the sessions (flows) of one WebSocket node.
+// wsFactory creates the sessions (flows) of one WebSocket node. Every
+// session lives under ctx, so that Abort also stops a session still making
+// its first connection.
 type wsFactory struct {
 	conf   *Configuration
+	ctx    context.Context
+	cancel context.CancelFunc
 	mu     sync.Mutex
 	live   map[*WebSocketClient]struct{}
 	closed bool
 }
 
-func (f *wsFactory) NewFlow() (streams.Flow, error) {
+var _ nodes.Aborter = (*wsFactory)(nil)
+
+func (f *wsFactory) NewFlow(ctx context.Context) (streams.Flow, error) {
 	f.mu.Lock()
 	closed := f.closed
 	f.mu.Unlock()
 	if closed {
 		return nil, errors.New("websocket node: the application has stopped")
 	}
-	client, err := NewWebSocketClient(*f.conf)
+	client, err := newWebSocketClient(f.ctx, ctx, *f.conf)
 	if err != nil {
 		return nil, err
 	}
@@ -436,8 +458,9 @@ func (f *wsFactory) NewFlow() (streams.Flow, error) {
 	return client, nil
 }
 
-// Close aborts the sessions still open.
-func (f *wsFactory) Close() error {
+// Abort ends the sessions still open, including those still making their
+// first connection, and refuses new ones.
+func (f *wsFactory) Abort() {
 	f.mu.Lock()
 	f.closed = true
 	live := make([]*WebSocketClient, 0, len(f.live))
@@ -445,9 +468,15 @@ func (f *wsFactory) Close() error {
 		live = append(live, client)
 	}
 	f.mu.Unlock()
+	f.cancel()
 	for _, client := range live {
 		client.abort()
 	}
+}
+
+// Close aborts the sessions still open (see Abort).
+func (f *wsFactory) Close() error {
+	f.Abort()
 	return nil
 }
 

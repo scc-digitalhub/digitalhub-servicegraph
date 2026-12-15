@@ -46,26 +46,26 @@ func passThrough(source streams.Source, sink streams.Sink, delay time.Duration) 
 
 type fakeFactory struct{}
 
-func (f *fakeFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (f *fakeFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	return passThrough(source, sink, 0)
 }
 
 type echoFactory struct{}
 
-func (e *echoFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (e *echoFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	return passThrough(source, sink, 0)
 }
 
 type slowFactory struct{}
 
-func (s *slowFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (s *slowFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	return passThrough(source, sink, 200*time.Millisecond)
 }
 
 // failingFactory cannot build a flow.
 type failingFactory struct{}
 
-func (failingFactory) GenerateFlow(streams.Source, streams.Sink) (<-chan struct{}, error) {
+func (failingFactory) GenerateFlow(context.Context, streams.Source, streams.Sink) (<-chan struct{}, error) {
 	return nil, errors.New("node \"asr\" could not connect")
 }
 
@@ -286,7 +286,7 @@ func TestHandleHttpAsync_Ack(t *testing.T) {
 	// Avoid StartAsync (it starts a real HTTP server). Instead set up input and run flow.
 	src.factory = &echoFactory{}
 	src.input = make(chan any)
-	if _, err := src.factory.GenerateFlow(ext.NewChanSource(src.input), sink); err != nil {
+	if _, err := src.factory.GenerateFlow(context.Background(), ext.NewChanSource(src.input), sink); err != nil {
 		t.Fatal(err)
 	}
 
@@ -509,7 +509,7 @@ type multiFactory struct {
 	done    chan struct{}
 }
 
-func (f *multiFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (f *multiFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	go func() {
 		defer close(f.done)
 		for v := range source.Out() {

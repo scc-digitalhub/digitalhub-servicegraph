@@ -495,7 +495,7 @@ func TestLifecycle_NoFlowAfterTheRunEnds(t *testing.T) {
 	stop()
 	require.NoError(t, waitResult(t, result, 5*time.Second))
 
-	_, err = a.GenerateFlow(extension.NewChanSource(make(chan any)), extension.NewChanSink(make(chan any, 1)))
+	_, err = a.GenerateFlow(context.Background(), extension.NewChanSource(make(chan any)), extension.NewChanSink(make(chan any, 1)))
 	assert.Error(t, err, "a flow was built after the run ended")
 }
 
@@ -550,4 +550,154 @@ func TestLifecycle_NotReadyWhenStoppedDuringStartup(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	_ = waitResult(t, result, 5*time.Second)
+}
+
+// abortOnlySink takes everything and completes only when it is aborted, like
+// a WebSocket sink reconnecting to a peer that is gone.
+type abortOnlySink struct {
+	in      chan any
+	aborted chan struct{}
+	once    sync.Once
+}
+
+func (s *abortOnlySink) In() chan<- any { return s.in }
+func (s *abortOnlySink) AwaitCompletion() {
+	for range s.in {
+	}
+	<-s.aborted
+}
+func (s *abortOnlySink) Abort() { s.once.Do(func() { close(s.aborted) }) }
+
+var lastAbortOnlySink atomic.Pointer[abortOnlySink]
+
+type abortOnlyProcessor struct{}
+
+func (abortOnlyProcessor) Convert(model.OutputSpec) (streams.Sink, error) {
+	s := &abortOnlySink{in: make(chan any), aborted: make(chan struct{})}
+	lastAbortOnlySink.Store(s)
+	return s, nil
+}
+func (abortOnlyProcessor) Validate(model.OutputSpec) error { return nil }
+
+func init() { sinks.RegistrySingleton.Register("abort-only", abortOnlyProcessor{}) }
+
+// The asynchronous WebSocket source waited for its output sink without a
+// limit, and the application aborted the sinks only after the source had
+// returned: a sink that was reconnecting kept the application running until
+// a second signal.
+func TestLifecycle_WebSocketSourceStopsWhileItsSinkIsStuck(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "1")
+	y := "input:\n  kind: websocket\n  spec:\n    port: 0\noutput:\n  kind: abort-only\nflow:\n" + httpNode("  ", "svc", "http://127.0.0.1:1/", "")
+	_, _, stop, result := runYAML(t, y)
+
+	start := time.Now()
+	stop()
+	_ = waitResult(t, result, 10*time.Second)
+	assert.Less(t, time.Since(start), 2500*time.Millisecond, "the stop must take about SHUTDOWN_TIMEOUT (1 s)")
+	select {
+	case <-lastAbortOnlySink.Load().aborted:
+	default:
+		t.Error("the output sink was not aborted")
+	}
+}
+
+// A WebSocket node with max_retries: -1 whose service is down keeps trying
+// to make its first connection. Asynchronous HTTP builds its flow at
+// start-up, so the stop signal used to be ignored; the connection attempt
+// now ends with the run's context.
+func TestLifecycle_StopsWhileANodeIsMakingItsFirstConnection(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "2")
+	down := "ws://" + unusedAddr(t) + "/ws"
+	wsNode := "  type: service\n  name: session\n  config:\n    kind: websocket\n    spec:\n      url: " + down + "\n      msg_type: 1\n      max_retries: -1\n      retry_backoff_ms: 50\n"
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader("input:\n  kind: http\n  spec:\n    port: 0\n    host: 127.0.0.1\noutput:\n  kind: ignore\nflow:\n" + wsNode))
+	require.NoError(t, err)
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- a.RunWithContext(ctx) }()
+	time.Sleep(300 * time.Millisecond) // still connecting
+
+	start := time.Now()
+	stop()
+	_ = waitResult(t, result, 10*time.Second)
+	assert.Less(t, time.Since(start), time.Second, "the stop waited for the node's first connection")
+}
+
+// In request/reply mode the same node made every request hang while the
+// service was down; the request now gets 504 when process_timeout expires.
+func TestLifecycle_RequestGetsTimeoutWhileANodeCannotConnect(t *testing.T) {
+	down := "ws://" + unusedAddr(t) + "/ws"
+	wsNode := "  type: service\n  name: session\n  config:\n    kind: websocket\n    spec:\n      url: " + down + "\n      msg_type: 1\n      max_retries: -1\n      retry_backoff_ms: 50\n"
+	port := startYAML(t, "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 1\nflow:\n"+wsNode)
+	r := postTo(t, port, `{}`, nil)
+	assert.Equal(t, http.StatusGatewayTimeout, r.status, r.body)
+	assert.Less(t, r.elapsed, 3*time.Second)
+}
+
+// slowSink takes 20 ms per event: slow, but it keeps up.
+type slowSink struct {
+	in   chan any
+	done chan struct{}
+	got  atomic.Int64
+}
+
+func (s *slowSink) In() chan<- any   { return s.in }
+func (s *slowSink) AwaitCompletion() { <-s.done }
+
+var lastSlowSink atomic.Pointer[slowSink]
+
+type slowSinkProcessor struct{}
+
+func (slowSinkProcessor) Convert(model.OutputSpec) (streams.Sink, error) {
+	s := &slowSink{in: make(chan any), done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for range s.in {
+			time.Sleep(20 * time.Millisecond)
+			s.got.Add(1)
+		}
+	}()
+	lastSlowSink.Store(s)
+	return s, nil
+}
+func (slowSinkProcessor) Validate(model.OutputSpec) error { return nil }
+
+func init() { sinks.RegistrySingleton.Register("slow", slowSinkProcessor{}) }
+
+// An error sink that is slow but keeps up loses nothing during the stop when
+// the budget allows: error reports used to be dropped as soon as the stop
+// began and the channel was full (120 of 200 in the review's test).
+func TestLifecycle_SlowErrorSinkLosesNothingDuringTheStop(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "10")
+	var failed atomic.Int64
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failed.Add(1)
+		w.WriteHeader(http.StatusUnprocessableEntity) // an error event, not retried
+	}))
+	defer service.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 30\noutput:\n  kind: ignore\nerror:\n  kind: slow\nflow:\n" +
+		httpNode("  ", "svc", service.URL, "")
+	a, port, stop, result := runYAML(t, y)
+	client := &http.Client{Timeout: 10 * time.Second}
+	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	var sent sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		sent.Add(1)
+		go func() {
+			defer sent.Done()
+			if resp, err := client.Post(url, "application/json", strings.NewReader(`{}`)); err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	time.Sleep(300 * time.Millisecond) // the error channel is full
+
+	stop()
+	require.NoError(t, waitResult(t, result, 15*time.Second))
+	sent.Wait()
+	assert.Zero(t, a.errorsLost(), "error events were dropped although the error sink kept up")
+	assert.Equal(t, failed.Load(), lastSlowSink.Load().got.Load())
 }

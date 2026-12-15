@@ -51,6 +51,9 @@ type WSSource struct {
 	// stop waiting for their flows and finish at once, so none outlives the
 	// source (and keeps using node resources the application then releases).
 	forced chan struct{}
+	// runCtx is the context the source runs with: building a connection's
+	// flow gives up when it ends (see sources.FlowFactory).
+	runCtx context.Context
 }
 
 // Upgrader is used to upgrade HTTP connections to WebSocket connections.
@@ -84,6 +87,7 @@ func (s *WSSource) serve(ctx context.Context, factory sources.FlowFactory) error
 	s.connections = make(map[*websocket.Conn]bool)
 	s.mutex = &sync.Mutex{}
 	s.forced = make(chan struct{})
+	s.runCtx = ctx
 
 	// Per-instance mux and server (avoid http.DefaultServeMux which causes
 	// duplicate-handler panics when WSSource is instantiated more than once).
@@ -211,8 +215,8 @@ func (s *WSSource) Start(ctx context.Context, factory sources.FlowFactory) error
 
 // StartAsync serves connections in asynchronous mode: every connection has a
 // flow of its own, and all of them write to sink. The sink is closed, and its
-// completion awaited, once the source has stopped and every connection has
-// drained.
+// completion awaited (within the stop budget), once the source has stopped
+// and every connection has drained.
 func (s *WSSource) StartAsync(ctx context.Context, factory sources.FlowFactory, sink streams.Sink) error {
 	s.sink = &sink
 	err := s.serve(ctx, factory)
@@ -222,8 +226,9 @@ func (s *WSSource) StartAsync(ctx context.Context, factory sources.FlowFactory, 
 		s.logger.Warn("Not closing the output sink: some connections did not drain")
 		return err
 	}
-	close(sink.In())
-	sink.AwaitCompletion()
+	// Bounded by the stop budget: a sink still trying to deliver (a
+	// WebSocket sink reconnecting) is aborted when it is spent.
+	sources.AwaitSink(ctx, sink, s.logger)
 	return err
 }
 
@@ -319,7 +324,7 @@ func (s *WSSource) handleConnection(conn *websocket.Conn) {
 		close(outputDone)
 	}
 
-	flowDone, err := s.factory.GenerateFlow(extension.NewChanSource(input), sink)
+	flowDone, err := s.factory.GenerateFlow(s.runCtx, extension.NewChanSource(input), sink)
 	if err != nil {
 		// The flow could not be built (for example a node could not reach
 		// its service): tell the client and close the connection.

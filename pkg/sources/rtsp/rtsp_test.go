@@ -598,7 +598,7 @@ func TestStartAsync_GivesUpOnServerThatDeliversNothing(t *testing.T) {
 // givingUpFactory's flow discards its input and completes when it closes.
 type givingUpFactory struct{}
 
-func (givingUpFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (givingUpFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

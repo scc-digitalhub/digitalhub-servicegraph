@@ -108,7 +108,7 @@ func TestMaxMessageSize(t *testing.T) {
 // echoFlow answers every message with its body.
 type echoFlow struct{}
 
-func (echoFlow) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (echoFlow) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -141,7 +141,7 @@ func TestNoConnectionAdmittedWhileStopping(t *testing.T) {
 // stuckFlow takes one message and never finishes.
 type stuckFlow struct{}
 
-func (stuckFlow) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (stuckFlow) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	go func() { <-source.Out() }()
 	return make(chan struct{}), nil
 }

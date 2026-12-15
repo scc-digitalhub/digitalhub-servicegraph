@@ -110,6 +110,80 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 	return nil
 }
 
+// branchName is how an ensemble names its branch i in logs, metrics and the
+// failed-branches header: the node's name, or its index.
+func branchName(node *model.Node, i int) string {
+	if node.Name != "" {
+		return node.Name
+	}
+	return strconv.Itoa(i)
+}
+
+// containsWebSocketNode reports whether node is, or contains, a WebSocket
+// service node: its results are new events that do not carry the event ID,
+// so an ensemble branch containing one is matched by arrival order.
+func containsWebSocketNode(node *model.Node) bool {
+	if node.Type == model.Service {
+		return node.Config.Kind == "websocket"
+	}
+	for i := range node.Nodes {
+		if containsWebSocketNode(&node.Nodes[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnArrivalOrder logs, once per run, every ensemble branch matched by
+// arrival order in a flow that lives long: there a single lost reply puts the
+// branch out of step for the rest of the flow (see flow.Ensemble). In HTTP
+// request/reply mode every request has a flow of its own, which starts in
+// step.
+func (a *App) warnArrivalOrder(longLived bool) {
+	if !longLived {
+		return
+	}
+	a.prepMu.Lock()
+	res := a.shared
+	a.prepMu.Unlock()
+	if res == nil {
+		return
+	}
+	var walk func(node *model.Node)
+	walk = func(node *model.Node) {
+		if node.Type == model.Ensemble {
+			for i := range node.Nodes {
+				branch := &node.Nodes[i]
+				if containsWebSocketNode(branch) {
+					slog.Warn("An ensemble branch contains a WebSocket node, so its results are joined by arrival order: "+
+						"in this long-lived flow, a reply the service never sends puts the branch one event out of step for the rest of the flow "+
+						"(watch servicegraph_ensemble_unanswered_total)",
+						slog.String("ensemble", res.labels[node]), slog.String("branch", branchName(branch, i)))
+				}
+			}
+		}
+		for i := range node.Nodes {
+			walk(&node.Nodes[i])
+		}
+	}
+	walk(a.graph.Flow)
+}
+
+// abortShared aborts the node factories that support it (see nodes.Aborter):
+// connections still being made or re-made give up.
+func (a *App) abortShared() {
+	a.prepMu.Lock()
+	defer a.prepMu.Unlock()
+	if a.shared == nil {
+		return
+	}
+	for _, factory := range a.shared.factories {
+		if aborter, ok := factory.(nodes.Aborter); ok {
+			aborter.Abort()
+		}
+	}
+}
+
 // releaseShared closes the node factories. It is called when the run ends,
 // after every flow has finished (or the stop budget has run out).
 func (a *App) releaseShared() {
@@ -145,14 +219,14 @@ type instance struct {
 // the only step of building a flow that can fail (a node may need a resource
 // of its own, such as a WebSocket session); the flows created so far are
 // recorded in created so the caller can release them.
-func (a *App) instantiate(res *sharedResources, node *model.Node, created *[]streams.Flow) (*instance, error) {
+func (a *App) instantiate(ctx context.Context, res *sharedResources, node *model.Node, created *[]streams.Flow) (*instance, error) {
 	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node]}
 	if node.Type == model.Service {
 		factory, ok := res.factories[node]
 		if !ok {
 			return nil, fmt.Errorf("node %q (%s) was not prepared", node.Name, node.Config.Kind)
 		}
-		f, err := factory.NewFlow()
+		f, err := factory.NewFlow(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
 		}
@@ -164,7 +238,7 @@ func (a *App) instantiate(res *sharedResources, node *model.Node, created *[]str
 		return nil, fmt.Errorf("unsupported node type: %s", node.Type)
 	}
 	for i := range node.Nodes {
-		child, err := a.instantiate(res, &node.Nodes[i], created)
+		child, err := a.instantiate(ctx, res, &node.Nodes[i], created)
 		if err != nil {
 			return nil, err
 		}
@@ -217,6 +291,11 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 		ensemble := flow.NewEnsemble(outlet, len(inst.children), spec.MergeFunction(), spec, names)
 		ensembleLabel := inst.label
 		ensemble.OnUnanswered(func(branch string) { metrics.EnsembleUnanswered(ensembleLabel, branch) })
+		for i, child := range inst.children {
+			if containsWebSocketNode(child.node) {
+				ensemble.MarkArrivalOrder(i)
+			}
+		}
 		branches := make([]streams.Flow, len(inst.children))
 		for i, child := range inst.children {
 			branches[i] = a.wire(ensemble.Branch(i), child)
@@ -316,7 +395,7 @@ func (a *App) noteDrop(label string, policy flow.OverflowPolicy) {
 // events of source through the graph into sink and starts it. Flows are cheap:
 // the connections of the nodes belong to the node factories and are shared by
 // all the flows of the application.
-func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (a *App) GenerateFlow(ctx context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	res, err := a.prepare(false)
 	if err != nil {
 		return nil, err
@@ -325,7 +404,7 @@ func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan str
 	// Create every node's flow before wiring anything, so a failure leaves
 	// nothing half-connected.
 	var created []streams.Flow
-	inst, err := a.instantiate(res, a.graph.Flow, &created)
+	inst, err := a.instantiate(ctx, res, a.graph.Flow, &created)
 	if err != nil {
 		release(created)
 		return nil, fmt.Errorf("failed to build processing flow: %w", err)
@@ -587,24 +666,26 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.warnArrivalOrder(async || a.graph.Input.Kind != "http")
 
 	// Forward error events from the fan-in channel to the error sink. It is
 	// closed, and the error sink flushed, once the source has stopped and its
 	// flows have drained.
-	errorCh := a.openErrors()
+	errPath := a.openErrors()
 	var errFlushed sync.WaitGroup
 	errFlushed.Add(1)
 	go func() {
 		defer errFlushed.Done()
-		for e := range errorCh {
+		for e := range errPath.ch {
 			errSink.In() <- e
-			a.errHanded.Add(1)
+			errPath.handed.Add(1)
+			errPath.progress.Store(time.Now().UnixNano())
 		}
 		close(errSink.In())
 		errSink.AwaitCompletion()
 	}()
 	defer func() {
-		a.closeErrors()
+		a.closeErrors(errPath)
 		// Bounded by what remains of the stop budget: an error sink that
 		// cannot deliver must not hold the process past its grace period.
 		flushed := make(chan struct{})
@@ -618,7 +699,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 			slog.Warn("The error sink did not finish in time; error events still being delivered are lost")
 			abortSink(errSink)
 		}
-		if lost := a.errorsLost(); lost > 0 {
+		if lost := errPath.lost(); lost > 0 {
 			slog.Warn("Error events were counted but not delivered to the error sink",
 				slog.Int64("events", lost))
 		}
@@ -637,11 +718,26 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		case <-ctx.Done():
 			// Start the stop budget's clock now, and stop reporting ready
 			// even if the run has not reached the running state yet.
-			sources.DrainDeadline(runCtx)
+			deadline := sources.DrainDeadline(runCtx)
 			a.stopRequested.Store(true)
-			// Flows blocked on a full error channel must be able to drain.
-			a.releaseErrorReports()
 			a.state.CompareAndSwap(stateRunning, stateStopping)
+			// Error reports waiting for a stalled error sink are given up,
+			// so that the flows can drain.
+			go watchErrorSink(runCtx, errPath, running)
+			// When the stop budget is spent, whatever is still trying to
+			// deliver or to connect gives up, whether or not the source
+			// has returned: a source may be waiting for its sink, or for a
+			// node making its first connection.
+			select {
+			case <-time.After(time.Until(deadline)):
+				slog.Warn("The stop budget is spent; aborting the sinks and node connections still in progress")
+				if sink != nil {
+					abortSink(sink)
+				}
+				abortSink(errSink)
+				a.abortShared()
+			case <-running:
+			}
 		case <-running:
 		}
 	}()

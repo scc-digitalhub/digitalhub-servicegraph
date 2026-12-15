@@ -20,7 +20,7 @@ import (
 
 type testFactory struct{}
 
-func (f *testFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+func (f *testFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

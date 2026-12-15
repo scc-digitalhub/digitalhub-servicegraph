@@ -181,6 +181,14 @@ type Ensemble struct {
 	seq     uint64
 	next    []uint64
 	inOrder []bool // branch i has delivered a result matched by arrival order
+	// arrival[i] is set (MarkArrivalOrder) when branch i is known not to
+	// carry event IDs through, whether or not it has delivered anything.
+	arrival []bool
+	// filled[i] holds the sequence numbers, not yet reached by next[i], of
+	// the elements whose slot a result carrying their ID has filled: the
+	// branch's other results skip them, even once the element has dropped
+	// out of the history window.
+	filled  []map[uint64]struct{}
 	bySeq   map[uint64]*group
 	history []*group
 
@@ -243,6 +251,8 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 		correlating: make([]bool, n),
 		next:        make([]uint64, n),
 		inOrder:     make([]bool, n),
+		arrival:     make([]bool, n),
+		filled:      make([]map[uint64]struct{}, n),
 		bySeq:       map[uint64]*group{},
 		logger:      slog.Default().With(slog.String("node", "ensemble")),
 	}
@@ -271,6 +281,13 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 // called before Join.
 func (e *Ensemble) OnUnanswered(fn func(branch string)) {
 	e.onUnanswered = fn
+}
+
+// MarkArrivalOrder declares that the results of branch i do not carry event
+// IDs (it contains a WebSocket node): its unanswered elements are reported
+// even before it has delivered anything. It must be called before Join.
+func (e *Ensemble) MarkArrivalOrder(i int) {
+	e.arrival[i] = true
 }
 
 // Branch returns the stream feeding branch i.
@@ -447,6 +464,7 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 			e.correlating[i] = e.correlating[i] || preservesIDs
 			for _, g := range waiting {
 				if !g.have[i] {
+					e.fill(i, g.seq)
 					return g, false
 				}
 			}
@@ -459,6 +477,7 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 			if g := e.slot(entry.seq); g != nil && g.id == id {
 				g.have[i] = true
 			}
+			e.fill(i, entry.seq)
 			return nil, true // late result for a resolved event
 		}
 		if e.correlating[i] || ev.GetOrigin() != nil {
@@ -476,6 +495,11 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 func (e *Ensemble) matchInOrder(i int) (g *group, stale bool) {
 	e.inOrder[i] = true
 	for e.next[i] < e.seq {
+		if _, ok := e.filled[i][e.next[i]]; ok {
+			delete(e.filled[i], e.next[i])
+			e.next[i]++
+			continue
+		}
 		g := e.slot(e.next[i])
 		if g != nil && g.have[i] {
 			e.next[i]++
@@ -488,6 +512,22 @@ func (e *Ensemble) matchInOrder(i int) (g *group, stale bool) {
 		return g, false
 	}
 	return nil, false
+}
+
+// fill records that the slot of element seq has been filled, for branch i,
+// by a result carrying the element's ID (see matchInOrder). Branches that
+// carry IDs through, and slots the branch is already past, need no record;
+// the records are bounded by the history window.
+func (e *Ensemble) fill(i int, seq uint64) {
+	if e.correlating[i] || seq < e.next[i] {
+		return
+	}
+	if e.filled[i] == nil {
+		e.filled[i] = map[uint64]struct{}{}
+	}
+	if len(e.filled[i]) < len(e.history) {
+		e.filled[i][seq] = struct{}{}
+	}
 }
 
 // slot returns the element with sequence number seq, waiting or recently
@@ -507,7 +547,7 @@ func (e *Ensemble) slot(seq uint64) *group {
 // evictionLogInterval.
 func (e *Ensemble) noteUnanswered(g *group) {
 	for i := range g.have {
-		if g.have[i] || !e.inOrder[i] || e.correlating[i] {
+		if g.have[i] || !(e.inOrder[i] || e.arrival[i]) || e.correlating[i] {
 			continue
 		}
 		e.unanswered++

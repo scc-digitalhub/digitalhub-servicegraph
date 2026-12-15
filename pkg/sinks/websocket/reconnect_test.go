@@ -193,3 +193,44 @@ func TestWebSocketSink_DeliversTheLastMessageAfterReconnecting(t *testing.T) {
 		t.Fatal("the last message was not delivered")
 	}
 }
+
+// A peer that stops reading makes writes block once the buffers are full.
+// Abort releases the sink (it closes the connection); it used to only stop
+// reconnecting, and the blocked write held the sink for ever.
+func TestWebSocketSink_AbortReleasesABlockedWrite(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		<-release // never reads
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.BinaryMessage)
+	sink, err := NewWebSocketSink(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 1<<20)
+	go func() {
+		for i := 0; i < 64; i++ { // far more than the socket buffers hold
+			sink.In() <- payload
+		}
+		close(sink.In())
+	}()
+	time.Sleep(500 * time.Millisecond) // a write is now blocked
+
+	sink.Abort()
+	done := make(chan struct{})
+	go func() { sink.AwaitCompletion(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the sink did not finish after it was aborted")
+	}
+}

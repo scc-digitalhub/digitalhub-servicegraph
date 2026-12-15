@@ -193,12 +193,17 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 
 	// Build the flow for this request. A ReplySink also receives error
 	// events, so a failure is reported to the caller.
-	if _, err := s.factory.GenerateFlow(
+	if _, err := s.factory.GenerateFlow(ctx,
 		extension.NewChanSource(inputChan),
 		extension.NewReplySink(outputChan),
 	); err != nil {
 		s.logger.Error("Could not build the processing flow", slog.Any("error", err))
-		writeError(w, http.StatusBadGateway, "The pipeline could not be started: "+err.Error())
+		status := http.StatusBadGateway
+		if ctx.Err() != nil {
+			// A node could not open its session within process_timeout.
+			status = http.StatusGatewayTimeout
+		}
+		writeError(w, status, "The pipeline could not be started: "+err.Error())
 		return
 	}
 	// When the handler returns the request is over: closing the input lets
@@ -326,7 +331,7 @@ func (s *HTTPSource) StartAsync(ctx context.Context, factory sources.FlowFactory
 	// instead of surfacing at the first request.
 	input := make(chan any)
 	s.input = input
-	flowDone, err := factory.GenerateFlow(extension.NewChanSource(input), sink)
+	flowDone, err := factory.GenerateFlow(ctx, extension.NewChanSource(input), sink)
 	if err != nil {
 		return fmt.Errorf("http source: %w", err)
 	}

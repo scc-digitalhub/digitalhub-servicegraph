@@ -25,7 +25,12 @@ type FlowFactory interface {
 	//
 	// An error means the flow could not be built (for example a node could
 	// not connect to its service); nothing is left running in that case.
-	GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error)
+	//
+	// ctx bounds building the flow, not running it: a node that opens a
+	// session of its own (a WebSocket node) stops trying to connect when ctx
+	// ends - the request it is built for has timed out, or the application
+	// is stopping. The flow itself runs until source is closed.
+	GenerateFlow(ctx context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error)
 }
 
 // Source is an entry point of the graph.
@@ -138,6 +143,43 @@ func WaitDrained(done <-chan struct{}, timeout time.Duration, logger *slog.Logge
 		}
 		logger.Warn("Flow did not drain in time; events still being processed are lost",
 			slog.Duration("timeout", timeout))
+		return false
+	}
+}
+
+// abortGrace is how long a sink has to finish once it has been aborted.
+const abortGrace = time.Second
+
+// AwaitSink closes sink's input and waits for it to complete, for at most
+// what remains of the stop budget. A sink that has not completed by then is
+// aborted if it supports it (streams.Aborter) and given abortGrace more.
+// It reports whether the sink completed.
+func AwaitSink(ctx context.Context, sink streams.Sink, logger *slog.Logger) bool {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	close(sink.In())
+	done := make(chan struct{})
+	go func() {
+		sink.AwaitCompletion()
+		close(done)
+	}()
+	timer := time.NewTimer(DrainRemaining(ctx))
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+	}
+	logger.Warn("The output sink did not finish in time; aborting what it is still delivering")
+	if aborter, ok := sink.(streams.Aborter); ok {
+		aborter.Abort()
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(abortGrace):
+		logger.Warn("The output sink did not finish after it was aborted")
 		return false
 	}
 }

@@ -310,6 +310,30 @@ Not related to the review:
 
 - [x] `TestThrottler_WithDiscard` (stream library) failed about 1 time in 20 under the race detector. Not a timing problem: in `Discard` mode the throttler hands elements to a one-place buffer without blocking, so which elements after the first survive depends on scheduling, and the test expected exactly `a, b`. It now checks what the throttler guarantees (first element `a`, at most two per interval and four in all, input order kept, output closed), with a 100 ms interval instead of 20 ms; `TestThrottler_WithBackpressure` uses 50 ms instead of 10 ms. Both pass 100 runs out of 100, and 50 out of 50 while other tests load the machine.
 
+## Fourth pull request review (15 December 2026)
+
+Findings of the review of commit `a43905d`. Every test listed was also run against `a43905d` and failed there, except where noted.
+
+Blocking:
+
+- [x] The asynchronous WebSocket source waited for its output sink without a limit, and the application aborted the sinks only after the source had returned: with a WebSocket sink reconnecting (`max_retries: -1`) the application never stopped. The source now waits within the stop budget and then aborts the sink (`sources.AwaitSink`). Independently, the application now has a watchdog: when the stop budget is spent it aborts the output and error sinks and the node factories that support it (`nodes.Aborter`), whether or not the source has returned. Test: `TestLifecycle_WebSocketSourceStopsWhileItsSinkIsStuck`.
+
+Should fix:
+
+- [x] A WebSocket node's first connection could not be interrupted: with `max_retries: -1` and the service down, asynchronous HTTP never started serving and ignored the stop signal, and in request/reply mode every request hung. Building a flow now takes a context (`FlowFactory.GenerateFlow(ctx, ...)`, `nodes.Factory.NewFlow(ctx)`): the request's (`process_timeout`) in request/reply mode, the run's otherwise. The node's sessions also live under its factory's context, so aborting the factory stops a first connection too. A request whose flow cannot be built in time gets 504. Tests: `TestLifecycle_StopsWhileANodeIsMakingItsFirstConnection`, `TestLifecycle_RequestGetsTimeoutWhileANodeCannotConnect`.
+- [x] During a stop, error events were dropped as soon as the error channel was full, even for an error sink that was only slow (119 of 200 in the test). They now keep waiting while the error sink makes progress, and are dropped only when it has made none for a second, or when a quarter of the budget is left. Test: `TestLifecycle_SlowErrorSinkLosesNothingDuringTheStop`; `TestLifecycle_StuckErrorSinkDoesNotHoldTheFlows` still passes.
+- [x] `servicegraph_ensemble_unanswered_total` missed a branch that never answers. The application now marks ensemble branches that contain a WebSocket node, and they are counted from the first event. Test: `TestEnsemble_MarkedBranchThatNeverAnswersIsReported` (new API; not run against `a43905d`). Wrong joins in steady traffic cannot be counted: the README now says so plainly, and the application logs a warning at start-up for every ensemble branch with a WebSocket node in a long-lived flow.
+- [x] README: after a lost reply in steady traffic, later events are joined at once with the next event's reply (they do not wait for `max_pending`). Corrected.
+
+Minor:
+
+- [x] A slot filled by an ID-carrying result and then dropped out of the history window counted as owing a reply. Filled slots ahead of the branch's position are now remembered separately (bounded by the window). Test: `TestEnsemble_FilledSlotIsRememberedBeyondTheWindow` (the review's case: lag of 1100 events, error at the 50th).
+- [x] Abort and factory `Close` did not interrupt a WebSocket handshake in progress (gorilla waits for its 45 s handshake timeout once TCP is connected). `util.DialWebSocket` closes the raw connection when the context ends; the sink and the node use it. A reconnection that completes after the node was aborted now closes its connection. Test: `TestDialWebSocket_GivesUpDuringTheHandshake` (new function).
+- [x] The WebSocket sink had no write deadline: a peer that stops reading blocked it for ever, and Abort could not release it. Writes now time out after 10 s, and Abort closes the connection. Test: `TestWebSocketSink_AbortReleasesABlockedWrite`.
+- [x] Error forwarder: each run now has its own error path, so a forwarder left behind by a run cannot change the next run's counts; reports that arrive after the run are counted as lost.
+- [x] `TestThrottler_WithDiscard` could not tell a throttler that lets too few events through. `TestThrottler_DiscardModeAppliesTheQuota` checks the quota exactly (discard mode with room for the whole input); it passes on `a43905d` too, as the throttler is unchanged.
+- [x] README: a stream source held back by an output that cannot deliver does not notice that its stream has ended, so the application keeps running until it is asked to stop. Documented.
+
 ## Phase 5 — Security and expressiveness
 
 Scheduled by demand.

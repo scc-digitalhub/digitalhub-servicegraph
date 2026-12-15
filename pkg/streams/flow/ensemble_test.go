@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -684,4 +685,99 @@ func TestEnsemble_LatePassedThroughErrorKeepsArrivalOrderAligned(t *testing.T) {
 		t.Fatalf("got %d %q, want %q", r.GetStatus(), r.GetBody(), "a2;b2;")
 	}
 	close(in)
+}
+
+// A branch known to be matched by arrival order (it contains a WebSocket
+// node) is reported for every event it leaves unanswered, even if it has
+// never answered at all; it used to be reported only after its first result.
+func TestEnsemble_MarkedBranchThatNeverAnswersIsReported(t *testing.T) {
+	parsed, err := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat", "join_timeout_ms": 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan any)
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, parsed.MergeFunction(), parsed, []string{"a", "b"})
+	var mu sync.Mutex
+	var unanswered []string
+	ens.OnUnanswered(func(branch string) { mu.Lock(); unanswered = append(unanswered, branch); mu.Unlock() })
+	ens.MarkArrivalOrder(1)
+	a, b := newManualBranch(), newManualBranch()
+	joined := ens.Join(a.attach(ens.Branch(0)), b.attach(ens.Branch(1)))
+
+	for n := 0; n < 10; n++ {
+		in <- textEvent(fmt.Sprint(n))
+		a.emit(mustDerive(<-a.inputs, "a;"))
+		<-b.inputs // b never answers
+		if r := expectResult(t, joined, 2*time.Second); r.GetStatus() != 504 {
+			t.Fatalf("event %d: expected the join timeout, got %d", n, r.GetStatus())
+		}
+	}
+	close(in)
+	close(a.out.In())
+	close(b.out.In())
+	for range joined.Out() {
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unanswered) != 10 {
+		t.Errorf("unanswered reports: got %d, want 10", len(unanswered))
+	}
+}
+
+// A slot filled by a result carrying its event's ID stays filled after the
+// event has dropped out of the ensemble's memory: a branch lagging further
+// behind than that window used to count it as still owing a reply, and was
+// one event off from then on.
+func TestEnsemble_FilledSlotIsRememberedBeyondTheWindow(t *testing.T) {
+	// max_pending 10 gives the smallest window (1024 events).
+	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat", "max_pending": 10})
+	results := make(chan streams.Event, 4096)
+	go func() {
+		for v := range joined.Out() {
+			results <- v.(streams.Event)
+		}
+		close(results)
+	}()
+
+	const lag = 1100
+	for n := 0; n < lag; n++ {
+		if n == 49 {
+			in <- streams.NewErrorEventFrom(textEvent("x"), errors.New("upstream failure"), 502)
+			a.emit(<-a.inputs)
+			b.emit(<-b.inputs) // passed on at once, ahead of every reply b owes
+			continue
+		}
+		in <- textEvent(fmt.Sprint(n))
+		a.emit(mustDerive(<-a.inputs, fmt.Sprint("a", n, ";")))
+		<-b.inputs // b's replies come much later
+	}
+	// Most of these are for events already resolved (and forgotten); the
+	// last ones are for the events still waiting.
+	for n := 0; n < lag; n++ {
+		if n != 49 {
+			b.emit(anonymous(fmt.Sprint("b", n, ";")))
+		}
+	}
+
+	ev := textEvent("next")
+	in <- ev
+	a.emit(mustDerive(<-a.inputs, "anext;"))
+	<-b.inputs
+	b.emit(anonymous("bnext;"))
+	close(in)
+	close(a.out.In())
+	close(b.out.In())
+	for r := range results {
+		if r.GetID() == ev.GetID() {
+			if string(r.GetBody()) != "anext;bnext;" {
+				t.Fatalf("the next event got %d %q, want %q", r.GetStatus(), r.GetBody(), "anext;bnext;")
+			}
+			return
+		}
+		var an, bn int
+		if k, _ := fmt.Sscanf(string(r.GetBody()), "a%d;b%d;", &an, &bn); k == 2 && an != bn {
+			t.Fatalf("a reply was joined with the wrong event: %q", r.GetBody())
+		}
+	}
+	t.Fatal("no result for the next event")
 }

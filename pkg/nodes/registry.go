@@ -5,6 +5,7 @@
 package nodes
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -39,10 +40,21 @@ type Factory interface {
 	// NewFlow creates a running flow for the node. It fails only when the
 	// flow needs a resource of its own that cannot be obtained, such as a
 	// WebSocket session.
-	NewFlow() (streams.Flow, error)
+	//
+	// ctx bounds creating the flow (for instance opening the flow's own
+	// session), not running it.
+	NewFlow(ctx context.Context) (streams.Flow, error)
 	// Close releases the shared resources. It is called once, after every
 	// flow of the node has finished.
 	Close() error
+}
+
+// Aborter is an optional capability of a Factory. Abort ends at once what
+// the factory's flows are still waiting for (a connection being made or
+// re-made), and refuses new flows: it is called when the application's stop
+// budget is spent. Close is still called afterwards.
+type Aborter interface {
+	Abort()
 }
 
 // FactoryProvider is implemented by node plugins that share resources between
@@ -81,8 +93,10 @@ type converterFactory struct {
 	spec      *model.NodeConfig
 }
 
-func (f *converterFactory) NewFlow() (streams.Flow, error) { return f.converter.Convert(f.spec) }
-func (f *converterFactory) Close() error                   { return nil }
+func (f *converterFactory) NewFlow(ctx context.Context) (streams.Flow, error) {
+	return f.converter.Convert(f.spec)
+}
+func (f *converterFactory) Close() error { return nil }
 
 type Validator interface {
 	// Validate checks the node configuration for correctness without building

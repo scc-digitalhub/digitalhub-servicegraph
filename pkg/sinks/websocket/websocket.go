@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	ws "github.com/gorilla/websocket"
@@ -20,8 +21,11 @@ import (
 
 // Sink represents a WebSocket sink connector.
 type WebSocketSink struct {
-	conf       Configuration
-	dialer     *ws.Dialer
+	conf   Configuration
+	dialer *ws.Dialer
+	// connection is replaced by process (connect); connMu guards it against
+	// Abort, which closes it from another goroutine.
+	connMu     sync.Mutex
 	connection *ws.Conn
 	// lost is closed by the connection's reader when the connection ends
 	// (the peer closed it or it broke).
@@ -29,8 +33,8 @@ type WebSocketSink struct {
 	in   chan any
 	// ctx ends when the sink is aborted (Abort, called when the
 	// application's stop budget is spent): from then on it does not wait to
-	// reconnect (a dial or backoff in progress is interrupted), so it
-	// finishes even when the peer is gone for good.
+	// reconnect (a dial, its handshake included, or a backoff in progress is
+	// interrupted), so it finishes even when the peer is gone for good.
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -85,12 +89,14 @@ func (s *WebSocketSink) connect() error {
 	if err != nil {
 		return fmt.Errorf("invalid url: %w", err)
 	}
-	conn, _, err := s.dialer.DialContext(s.ctx, target, s.conf.dialHeader())
+	conn, err := util.DialWebSocket(s.ctx, s.dialer, target, s.conf.dialHeader())
 	if err != nil {
 		return err
 	}
 	lost := make(chan struct{})
+	s.connMu.Lock()
 	s.connection, s.lost = conn, lost
+	s.connMu.Unlock()
 	go func() {
 		defer close(lost)
 		for {
@@ -148,7 +154,7 @@ func (s *WebSocketSink) write(payload []byte) error {
 		}
 	default:
 	}
-	err := s.connection.WriteMessage(s.conf.MsgType, payload)
+	err := s.writeMessage(payload)
 	if err == nil || s.conf.MaxRetries == 0 {
 		return err
 	}
@@ -156,6 +162,18 @@ func (s *WebSocketSink) write(payload []byte) error {
 	if reconnectErr := s.reconnect(); reconnectErr != nil {
 		return reconnectErr
 	}
+	return s.writeMessage(payload)
+}
+
+// writeTimeout bounds one write: a peer that stops reading cannot hold the
+// sink for ever (the write fails, and the sink reconnects if configured).
+const writeTimeout = 10 * time.Second
+
+func (s *WebSocketSink) writeMessage(payload []byte) error {
+	if s.ctx.Err() != nil {
+		return errors.New("the sink was aborted")
+	}
+	_ = s.connection.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return s.connection.WriteMessage(s.conf.MsgType, payload)
 }
 
@@ -195,11 +213,18 @@ func (s *WebSocketSink) In() chan<- any {
 	return s.in
 }
 
-// Abort makes the sink give up reconnecting: the message being delivered and
-// those still to come are discarded (and logged) while the connection is
-// down. With max_retries: -1 reconnection otherwise goes on until Abort.
+// Abort makes the sink give up: reconnection stops, the connection is closed
+// (which also releases a write blocked on a peer that does not read), and
+// the message being delivered and those still to come are discarded and
+// logged. With max_retries: -1 reconnection otherwise goes on until Abort.
 func (s *WebSocketSink) Abort() {
 	s.cancel()
+	s.connMu.Lock()
+	conn := s.connection
+	s.connMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 // AwaitCompletion blocks until the Sink connector has completed

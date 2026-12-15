@@ -97,6 +97,34 @@ func TestThrottler_WithDiscard(t *testing.T) {
 	}
 }
 
+// In discard mode with room for the whole input nothing is discarded, so the
+// quota alone decides: exactly two elements per interval, in order. (The
+// test above cannot tell a throttler that lets too few through.)
+func TestThrottler_DiscardModeAppliesTheQuota(t *testing.T) {
+	in := make(chan any, 7)
+	out := make(chan any, 7)
+
+	interval := 50 * time.Millisecond
+	source := ext.NewChanSource(in)
+	throttler := flow.NewThrottler(2, interval, 7, flow.Discard)
+	sink := ext.NewChanSink(out)
+
+	go writeValues(in)
+
+	go func() {
+		source.
+			Via(throttler).
+			To(sink)
+	}()
+
+	assert.Equal(t, []any{"a", "b"}, readValues(interval/2, out))
+	assert.Equal(t, []any{"c", "d"}, readValues(interval, out))
+	assert.Equal(t, []any{"e", "f"}, readValues(interval, out))
+	assert.Equal(t, []any{"g"}, readValues(interval, out))
+	var empty []any
+	assert.Equal(t, empty, readValues(interval, out))
+}
+
 func TestThrottler_NonPositiveElements(t *testing.T) {
 	assert.Panics(t, func() {
 		flow.NewThrottler(0, time.Second, 1, flow.Discard)
