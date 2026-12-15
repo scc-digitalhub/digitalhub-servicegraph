@@ -1346,6 +1346,8 @@ go run main.go <config.yaml> [key=value ...]
 ./servicegraph <config.yaml> [key=value ...]
 ```
 
+Add `--validate` to check the configuration, with the parameters applied, without running it (see [Validating a Configuration](#validating-a-configuration)).
+
 ### Examples
 
 **Override the HTTP source port:**
@@ -1452,6 +1454,49 @@ failed to validate input spec: json: unknown field "retry_backoff_ms"
 ```
 
 This applies to every source, sink, and service-node configuration.
+
+## Validating a Configuration
+
+With `--validate` the application checks a configuration and exits, without running the graph:
+
+```bash
+./servicegraph --validate <config.yaml> [key=value ...]
+```
+
+```text
+examples/label_replacement/pipeline-media.yaml: valid
+  source: http, results to stdout
+  flow:   sequence(transform, http, media, http)
+```
+
+The configuration is read exactly as it is when the application starts: [environment variables](#environment-variable-interpolation) are expanded and the [runtime parameters](#runtime-parameters) given on the command line are applied, so what is checked is what would run. The checks are those of start-up:
+
+- the kinds and settings of the source, the nodes and the sinks (unknown kinds and settings, missing or invalid values);
+- the structure of the flow (the children each node type needs, unique node names, queues, what an ensemble or a foreach may contain);
+- every [expression](#expressions) and template, which are compiled, and the operations of every [media node](#media-node).
+
+Nothing is started: no port is opened, no service or stream is contacted, and no file is written. A valid configuration can therefore still fail where it runs, for example when a port is in use or a service cannot be reached. Field names inside message bodies are not checked either, as they are only known at run time.
+
+| Result | Standard output | Standard error | Exit status |
+|---|---|---|---|
+| Valid | `<file>: valid` and a short description of the graph | — | 0 |
+| Invalid, or the file cannot be read | — | `<file>: invalid: <reason>` | 1 |
+
+The reason is the message the application would stop with at start-up. For a node with a `name`, it says which node it is about:
+
+```text
+pipeline.yaml: invalid: node "relabel": transform node has invalid expr: invalid expression: ERROR: <input>:1:38: Syntax error: missing ')' at '<EOF>'
+ | merge(body, {"label": body.breeds[0]}
+ | .....................................^
+```
+
+The flag may be given before or after the file. Warnings the application logs at start-up (a timeout shorter than another, say) are also logged during validation, on standard error. To check a configuration in CI or before a deployment:
+
+```bash
+./servicegraph --validate deploy/pipeline.yaml input.port=8080 || exit 1
+# with the image:
+docker run --rm -v "$PWD/deploy:/config:ro" ghcr.io/scc-digitalhub/digitalhub-servicegraph --validate /config/pipeline.yaml
+```
 
 ## Operations
 

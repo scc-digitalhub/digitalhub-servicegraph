@@ -516,13 +516,20 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 			}
 		}
 	default:
-		// validate node config
+		// validate node config. The error says which node it is about, when
+		// the node has a name.
+		named := func(err error) error {
+			if node.Name == "" {
+				return err
+			}
+			return fmt.Errorf("node %q: %w", node.Name, err)
+		}
 		nodeValidator, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {
-			return err
+			return named(err)
 		}
 		if err := nodeValidator.Validate(&node.Config); err != nil {
-			return err
+			return named(err)
 		}
 
 		for i := range node.Nodes {
