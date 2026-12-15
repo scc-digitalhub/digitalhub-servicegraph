@@ -205,6 +205,13 @@ Not upgraded:
 - [ ] GitHub Actions versions and the Python packages of the example services were left as they are.
 - [ ] No vulnerability scan (`govulncheck`) was run on the Go dependencies.
 
+## Defects found while documenting the examples (15 December 2026)
+
+- [x] A number or boolean given for a text field was rejected (`cannot unmarshal number into ... of type string`). This broke key=value overrides of query parameters (`object-detection.params.threshold=0.8`, typed as a number by the command line) and YAML written without quotes (`params: {top_k: 3}`). Configuration decoding (`util.Convert`) now turns such values into text where the target field is text; text for a number is still an error, and unknown fields are still rejected.
+- [x] Numeric parameters of an OpenInference node never reached the model: YAML numbers are decoded as floating-point and only Go `int` was handled, so `blur_factor: 75` in the `pipeline` example was dropped without a word. Whole numbers are now sent as integer parameters, fractional numbers as text (the protocol version used has no floating-point parameter), and other values are rejected at start-up. The REST protocol now carries boolean and integer parameters too; it used to send strings only.
+
+Regression tests: `pkg/app/params_test.go` (an HTTP service and a gRPC inference server receiving the values), `pkg/util/util_test.go`, `pkg/nodes/openinferenceclient/defaults_test.go`.
+
 ## Phase 5 — Security and expressiveness
 
 Scheduled by demand.

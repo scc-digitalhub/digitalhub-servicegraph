@@ -23,27 +23,68 @@ The detector image is configured for CPU-only PyTorch wheels, so Docker should n
 
 ## Run
 
-From this folder:
+1. Start the three services, from this folder:
 
-```sh
-docker compose up --build
+   ```sh
+   cd examples/label_replacement
+   docker compose up --build
+   ```
+
+   The first build takes a while (the detector and classifier images are about 1.5 GB and 0.8 GB). The classifier downloads its model from Hugging Face when it starts. The services are ready when they answer:
+
+   ```sh
+   curl http://localhost:8081/health
+   curl http://localhost:8082/health
+   curl http://localhost:8083/health
+   ```
+
+2. In another terminal, from the repository root, run the pipeline (see [Building Service Graph](../README.md#building-service-graph)):
+
+   ```sh
+   ./servicegraph examples/label_replacement/pipeline.yaml
+   ```
+
+3. Send the sample image:
+
+   ```sh
+   curl -X POST -H "Content-Type: image/jpeg" \
+     --data-binary @examples/label_replacement/dogs.jpg http://localhost:8080/
+   ```
+
+## What to expect
+
+`curl` prints `ack`: the pipeline has an `output` section, so the request is acknowledged and the result goes to the terminal where Service Graph runs. A second or two later it prints the classifier's response (shortened here):
+
+```
+Event Status: 200
+Event Body: {
+  "status": "success",
+  "count": 4,
+  "replaced_detections": [
+    {"index": 0, "original_label": "person", "label": "collie",            "classification_score": 0.28, "score": 0.89, "box": {...}},
+    {"index": 1, "original_label": "dog",    "label": "shetland_sheepdog", "classification_score": 0.98, "score": 0.72, "box": {...}},
+    {"index": 2, "original_label": "dog",    "label": "shetland_sheepdog", "classification_score": 0.98, "score": 0.55, "box": {...}},
+    {"index": 3, "original_label": "cow",    "label": "border_collie",     "classification_score": 0.92, "score": 0.53, "box": {...}}
+  ],
+  "results": [...],
+  "annotated_image": {"filename": "annotated_20261214_173720_781.jpg", "path": "images/annotated_20261214_173720_781.jpg", "width": 1280, "height": 853}
+}
 ```
 
-In another terminal from repository root:
+- `count`: number of classified detections. In `dogs.jpg` the detector finds four objects: two dogs, a person, and a third dog it labels as a cow.
+- `replaced_detections`: the detector's boxes, each with its original label (`original_label`), the breed that replaced it (`label`) and both scores.
+- `results`: the classifier's raw output for each crop, with the top 3 breeds.
+- `annotated_image`: the original image with the relabelled boxes drawn on it, saved in `examples/label_replacement/images/`.
+
+The classifier only knows dog breeds, so every detection gets a breed, the person included; its low `classification_score` (0.28 against 0.98) shows it. Filtering on that score, or on `original_label`, is left to whoever consumes the result.
+
+## Stop and clean up
+
+Press Ctrl-C in Service Graph's terminal and in the Compose terminal, then, in this folder:
 
 ```sh
-go run main.go examples/label_replacement/pipeline.yaml
+docker compose down
+rm -rf images
 ```
 
-Then send a request:
-
-```sh
-curl -X POST -H "Content-Type: image/jpeg" --data-binary @examples/label_replacement/dogs.jpg http://localhost:8080/
-```
-
-## Expected output fields
-
-- `count`: number of classified detections.
-- `results`: raw classifier outputs for each cropped detection.
-- `replaced_detections`: original boxes with labels replaced by breed predictions.
-- `annotated_image`: saved annotated image metadata including filename and path.
+If port 8081 is taken on your machine, change the mapping of `object-detection` in `docker-compose.yml` (for example `"18081:8081"`) and start Service Graph with `object-detection.url=http://localhost:18081/detect`. If port 8080 is taken, add `input.port=18080`.
