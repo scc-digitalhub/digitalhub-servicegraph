@@ -14,6 +14,7 @@ import (
 	"sync"
 	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
@@ -236,8 +237,8 @@ func Flatten[T any](parallelism int) streams.Flow {
 }
 
 // MergeFunctionFromSpec builds the ensemble merge function described by spec
-// ("merge_mode" and, for "concat_template", "template"). It returns nil when
-// the merge mode is missing or unknown.
+// ("merge_mode" and, for "concat_template", "template"; for "expr", "expr").
+// It returns nil when the merge mode is missing or unknown.
 //
 // The returned function fails fast: if any branch produced an error event
 // (status >= 400) that event is returned as the merge result, so a failed
@@ -265,9 +266,28 @@ func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
 			}
 			return result
 		}
+	case "expr":
+		source, _ := spec["expr"].(string)
+		// Compile once; a compile error is reported on every merge
+		// (validation rejects invalid expressions at startup, so this is a
+		// safety net).
+		program, compileErr := expr.CompileMerge(source)
+		if compileErr != nil {
+			merge = func(values []any) streams.Event {
+				return streams.NewErrorEvent(contextOf(values), compileErr, 500)
+			}
+		} else {
+			merge = exprMerge(program)
+		}
 	default:
 		return nil
 	}
+	return failFastMerge(merge)
+}
+
+// failFastMerge wraps a merge function so that an error event among the
+// branch results is returned as the result of the merge.
+func failFastMerge(merge func([]any) streams.Event) func([]any) streams.Event {
 	return func(values []any) streams.Event {
 		for _, v := range values {
 			if streams.IsError(v) {
@@ -275,6 +295,21 @@ func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
 			}
 		}
 		return merge(values)
+	}
+}
+
+// exprMerge returns the merge function of the "expr" merge mode: the merged
+// body is the result of program over the branch results (see
+// expr.MergeVars). An expression that fails makes the merge an error event
+// (see expr.Status).
+func exprMerge(program *expr.Program) func([]any) streams.Event {
+	return func(values []any) streams.Event {
+		ctx := contextOf(values)
+		body, contentType, err := program.EvalBody(ctx, expr.MergeVars(values))
+		if err != nil {
+			return streams.NewErrorEvent(ctx, fmt.Errorf("ensemble merge failed: %w", err), expr.Status(err))
+		}
+		return newMergedEvent(ctx, body, contentType)
 	}
 }
 

@@ -106,3 +106,31 @@ func SetHeader(headers map[string]string, name, value string) {
 	}
 	headers[name] = value
 }
+
+// GetHeader returns the value of the named header, ignoring the case of the
+// name, and "" when the map does not have it.
+func GetHeader(headers map[string]string, name string) string {
+	if value, ok := headers[name]; ok {
+		return value
+	}
+	for existing, value := range headers {
+		if strings.EqualFold(existing, name) {
+			return value
+		}
+	}
+	return ""
+}
+
+// HasHeader reports whether the map has the named header, ignoring the case
+// of the name.
+func HasHeader(headers map[string]string, name string) bool {
+	if _, ok := headers[name]; ok {
+		return true
+	}
+	for existing := range headers {
+		if strings.EqualFold(existing, name) {
+			return true
+		}
+	}
+	return false
+}

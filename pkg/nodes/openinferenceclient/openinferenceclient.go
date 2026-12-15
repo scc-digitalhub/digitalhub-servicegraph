@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
@@ -377,7 +378,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 		// Build inference request from input
 		request, err := oic.buildInferRequest(msg)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), mappingErrorStatus(err)), false
 		}
 
 		// Build REST JSON request according to Open Inference REST spec
@@ -490,9 +491,9 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 		response := convertRESTResponseToProto(&restResp)
 
 		// Process response, forwarding the actual HTTP status code.
-		result, err := oic.processResponse(rootContext, response, restStatusCode)
+		result, err := oic.processResponseFor(msg, rootContext, response, restStatusCode)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), mappingErrorStatus(err)), false
 		}
 		// The result continues the processing of msg: same ID and origin.
 		return streams.Inherit(result, msg), false
@@ -505,7 +506,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 	// Build inference request from input
 	request, err := oic.buildInferRequest(msg)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), 500), false
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), mappingErrorStatus(err)), false
 	}
 
 	oic.getLogger().Debug("Sending gRPC inference request",
@@ -556,13 +557,47 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 	)
 
 	// Process response
-	result, err = oic.processResponse(rootContext, response, 200)
+	result, err = oic.processResponseFor(msg, rootContext, response, 200)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), 500), false
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), mappingErrorStatus(err)), false
 	}
 
 	// The result continues the processing of msg: same ID and origin.
 	return streams.Inherit(result, msg), false
+}
+
+// mappingErrorStatus returns the status of the error event for a request that
+// could not be built, or a response that could not be processed: the status
+// of a failed expression (see expr.Status), and 500 for anything else.
+func mappingErrorStatus(err error) int {
+	var exprErr *expr.Error
+	if errors.As(err, &exprErr) {
+		return expr.Status(err)
+	}
+	return http.StatusInternalServerError
+}
+
+// tensorFromExpr evaluates the expression of an input tensor over msg and
+// returns the raw contents of the tensor and its number of elements. Bytes
+// are the contents as they are; a flat list of values, or a single value, is
+// converted according to the data type of the tensor.
+func tensorFromExpr(program *expr.Program, msg streams.Event, spec TensorSpec) ([]byte, int64, error) {
+	value, err := program.Eval(msg.GetContext(), expr.EventVars(msg))
+	if err != nil {
+		return nil, 0, err
+	}
+	if raw, ok := value.([]byte); ok {
+		return raw, computeElementCount(spec.DataType, len(raw)), nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, 0, fmt.Errorf("the result cannot be encoded: %w", err)
+	}
+	data, length, err := util.ConvertTensorData(encoded, spec.DataType)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to convert tensor data: %w", err)
+	}
+	return data, length, nil
 }
 
 // buildInferRequest builds a ModelInferRequest from the input event
@@ -570,13 +605,28 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 	oic.getLogger().Debug("Building inference request",
 		slog.Int("input_tensor_count", len(oic.conf.InputTensorSpec)),
 		slog.Bool("has_templates", len(oic.conf.inputTemplateObjMap) > 0),
+		slog.Bool("has_expressions", len(oic.conf.inputExprMap) > 0),
 	)
-	// Process input through template if specified
+	// Process input through expressions or templates if specified
 	mapData := make(map[string][]byte)
 	mapLen := make(map[string]int64)
 	// convert each single tensor
-	if len(oic.conf.inputTemplateObjMap) > 0 {
+	if len(oic.conf.inputTemplateObjMap) > 0 || len(oic.conf.inputExprMap) > 0 {
 		for _, tensorSpec := range oic.conf.InputTensorSpec {
+			if program := oic.conf.inputExprMap[tensorSpec.Name]; program != nil {
+				data, length, err := tensorFromExpr(program, msg, tensorSpec)
+				if err != nil {
+					return nil, fmt.Errorf("input expression '%s': %w", tensorSpec.Name, err)
+				}
+				oic.getLogger().Debug("Processed tensor via expression",
+					slog.String("tensor_name", tensorSpec.Name),
+					slog.String("datatype", tensorSpec.DataType),
+					slog.Int64("element_count", length),
+				)
+				mapData[tensorSpec.Name] = data
+				mapLen[tensorSpec.Name] = length
+				continue
+			}
 			if oic.conf.inputTemplateObjMap[tensorSpec.Name] != nil {
 				// data is a json representation of the input tensors, generated by applying the template to the input event
 				strBody := string(msg.GetBody())
@@ -606,7 +656,7 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 				mapLen[tensorSpec.Name] = length
 			}
 		}
-		// no templates: consider a single tensor using raw body as input
+		// no templates or expressions: consider a single tensor using raw body as input
 	} else {
 		// No templates: use raw body. Determine element count based on datatype
 		if len(oic.conf.InputTensorSpec) == 0 {
@@ -1018,6 +1068,13 @@ func convertToInterfaceSlice(v any) []interface{} {
 
 // processResponse processes the inference response
 func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *pb.ModelInferResponse, statusCode int) (streams.Event, error) {
+	return oic.processResponseFor(nil, ctx, response, statusCode)
+}
+
+// processResponseFor processes the inference response to the request made
+// for msg (nil when the response is processed on its own). msg gives the
+// output expression the origin of the event.
+func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx context.Context, response *pb.ModelInferResponse, statusCode int) (streams.Event, error) {
 	oic.getLogger().Debug("Processing inference response",
 		slog.String("model_name", response.ModelName),
 		slog.String("model_version", response.ModelVersion),
@@ -1066,8 +1123,33 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 		return nil, fmt.Errorf("failed to marshal response: %w", err)
 	}
 
-	// Apply output template if specified
+	// Apply the output expression or template if specified
 	var finalData []byte
+	if oic.conf.outputExpr != nil {
+		// The expression sees the response document as the JSON body of an
+		// event of this flow.
+		document, err := streams.NewGenericEventBuilder(ctx).
+			WithBody(responseJSON).
+			AddHeader("Content-Type", expr.ContentTypeJSON).
+			WithStatus(statusCode).
+			Build()
+		if err != nil {
+			return nil, err
+		}
+		var responseEvent streams.Event = document
+		if msg != nil {
+			responseEvent = streams.Inherit(document, msg)
+		}
+		body, contentType, err := oic.conf.outputExpr.EvalEvent(responseEvent)
+		if err != nil {
+			return nil, fmt.Errorf("output_expr: %w", err)
+		}
+		builder := streams.NewGenericEventBuilder(ctx).WithBody(body).WithStatus(statusCode)
+		if contentType != "" {
+			builder.AddHeader("Content-Type", contentType)
+		}
+		return builder.Build()
+	}
 	if oic.conf.outputTemplateObj != nil {
 		oic.getLogger().Debug("Applying output template", slog.Int("response_json_bytes", len(responseJSON)))
 		finalData, err = util.ConvertBody(responseJSON, oic.conf.outputTemplateObj)

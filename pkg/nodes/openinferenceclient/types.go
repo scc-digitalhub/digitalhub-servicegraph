@@ -7,9 +7,11 @@ package openinferenceclient
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
@@ -54,9 +56,22 @@ type Configuration struct {
 	InputTemplates []InputTemplateSpec `json:"input_templates,omitempty"`
 	OutputTemplate string              `json:"output_template,omitempty"`
 
+	// InputExprs are CEL expressions over the incoming event, one per input
+	// tensor, that produce the data of the tensor: bytes (the raw contents of
+	// the tensor), or a flat list of values or a single value, as for an
+	// input template. OutputExpr is a CEL expression over the response (the
+	// JSON document the node would otherwise produce) that produces the body
+	// of the resulting event. See package expr. Each is an alternative to
+	// the corresponding template.
+	InputExprs []InputExprSpec `json:"input_exprs,omitempty"`
+	OutputExpr string          `json:"output_expr,omitempty"`
+
 	// Internal template objects (compiled from specs)
 	inputTemplateObjMap map[string]*template.Template
 	outputTemplateObj   *template.Template
+	// Compiled expressions.
+	inputExprMap map[string]*expr.Program
+	outputExpr   *expr.Program
 }
 
 // TensorSpec defines a single tensor specification
@@ -70,6 +85,14 @@ type TensorSpec struct {
 	// DataField specifies the field name in the input event to use for this tensor's data
 	// If not specified, the entire input body is used
 	DataField string `json:"data_field,omitempty"`
+}
+
+// InputExprSpec is the expression producing the data of one input tensor.
+type InputExprSpec struct {
+	// Name of the input tensor (as in input_tensor_spec).
+	Name string `json:"name"`
+	// Expr is the CEL expression.
+	Expr string `json:"expr"`
 }
 
 type InputTemplateSpec struct {
@@ -187,7 +210,47 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if err := conf.setOutputTemplate(conf.OutputTemplate); err != nil {
 		return nil, err
 	}
+	if err := conf.compileExpressions(); err != nil {
+		return nil, err
+	}
 	return conf, nil
+}
+
+// compileExpressions validates and compiles input_exprs and output_expr.
+func (conf *Configuration) compileExpressions() error {
+	if len(conf.InputExprs) > 0 {
+		conf.inputExprMap = make(map[string]*expr.Program, len(conf.InputExprs))
+	}
+	for _, spec := range conf.InputExprs {
+		if spec.Name == "" {
+			return errors.New("input expression spec requires a name")
+		}
+		if !slices.ContainsFunc(conf.InputTensorSpec, func(t TensorSpec) bool { return t.Name == spec.Name }) {
+			return fmt.Errorf("input expression %q does not name a tensor of input_tensor_spec", spec.Name)
+		}
+		if _, dup := conf.inputExprMap[spec.Name]; dup {
+			return fmt.Errorf("input tensor %q has more than one expression", spec.Name)
+		}
+		if slices.ContainsFunc(conf.InputTemplates, func(t InputTemplateSpec) bool { return t.Name == spec.Name }) {
+			return fmt.Errorf("input tensor %q has both a template and an expression: set one", spec.Name)
+		}
+		program, err := expr.Compile(spec.Expr)
+		if err != nil {
+			return fmt.Errorf("input expression %q: %w", spec.Name, err)
+		}
+		conf.inputExprMap[spec.Name] = program
+	}
+	if conf.OutputExpr != "" {
+		if conf.OutputTemplate != "" {
+			return errors.New("openinference node has both output_template and output_expr: set one")
+		}
+		program, err := expr.Compile(conf.OutputExpr)
+		if err != nil {
+			return fmt.Errorf("openinference node has invalid output_expr: %w", err)
+		}
+		conf.outputExpr = program
+	}
+	return nil
 }
 
 // resolveShape returns the tensor shape to send for elementCount elements.

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	ws "github.com/gorilla/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -289,12 +290,25 @@ func (wsc *WebSocketClient) forward(element any) {
 	// An element that cannot be sent becomes an error event for it: the
 	// failure is reported like any node's, and an ensemble joining this
 	// node's results by arrival order learns that no reply will come for it.
-	body, err := util.ConvertBody(element, wsc.conf.inTemplateObj)
-	if err != nil {
-		wsc.logger.Error("error processing input template", slog.Any("error", err))
-		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
-			fmt.Errorf("websocket node: input template: %w", err), http.StatusInternalServerError)
-		return
+	var body []byte
+	if wsc.conf.inExpr != nil {
+		in := streams.NewEventFrom(streams.ExtractContext(element), element)
+		var err error
+		body, _, err = wsc.conf.inExpr.EvalEvent(in)
+		if err != nil {
+			wsc.logger.Error("error evaluating input expression", slog.Any("error", err))
+			wsc.out <- streams.NewErrorEventFrom(in, fmt.Errorf("websocket node: input_expr: %w", err), expr.Status(err))
+			return
+		}
+	} else {
+		var err error
+		body, err = util.ConvertBody(element, wsc.conf.inTemplateObj)
+		if err != nil {
+			wsc.logger.Error("error processing input template", slog.Any("error", err))
+			wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
+				fmt.Errorf("websocket node: input template: %w", err), http.StatusInternalServerError)
+			return
+		}
 	}
 	if err := wsc.forwardMessage(streams.NewEventFrom(wsc.ctx, body)); err != nil {
 		wsc.logger.Error("Failed to forward message", slog.Any("error", err))
@@ -352,13 +366,34 @@ func (wsc *WebSocketClient) sink() {
 			wsc.logger.Info("Received WebSocket CloseMessage")
 			return
 		}
+		// The message is a new event with a context of its own: wsc.ctx ends
+		// with the session, and the event must outlive it downstream.
+		if wsc.conf.outExpr != nil {
+			// A message has no content type: the expression sees JSON when
+			// the message is a JSON object or array, and text or bytes
+			// otherwise (see expr.DecodeBody).
+			body, contentType, err := wsc.conf.outExpr.EvalEvent(streams.NewEventFrom(context.Background(), payload))
+			if err != nil {
+				wsc.logger.Error("error evaluating output expression", slog.Any("error", err))
+				continue
+			}
+			var headers map[string]string
+			if contentType != "" {
+				headers = map[string]string{"Content-Type": contentType}
+			}
+			event, err := streams.NewGenericEvent(context.Background(), body, "", "", headers, nil, http.StatusOK)
+			if err != nil {
+				wsc.logger.Error("error creating the event of a message", slog.Any("error", err))
+				continue
+			}
+			wsc.out <- event
+			continue
+		}
 		payloadObj, err := util.ConvertBody(payload, wsc.conf.outTemplateObj)
 		if err != nil {
 			wsc.logger.Error("error processing output template", slog.Any("error", err))
 			continue
 		}
-		// The message is a new event with a context of its own: wsc.ctx ends
-		// with the session, and the event must outlive it downstream.
 		wsc.out <- streams.NewEventFrom(context.Background(), payloadObj)
 	}
 }

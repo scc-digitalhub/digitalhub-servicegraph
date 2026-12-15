@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
@@ -23,10 +24,14 @@ import (
 )
 
 // sharedResources is what the flows of a run share: the factory of every
-// service node, the parsed spec of every ensemble and the label of every node.
+// service node, the parsed spec of every ensemble, the compiled conditions of
+// the switch branches and the label of every node.
 type sharedResources struct {
 	factories map[*model.Node]nodes.Factory
 	ensembles map[*model.Node]*flow.EnsembleSpec
+	// whens holds the compiled "when" condition of every switch branch that
+	// has one.
+	whens map[*model.Node]*expr.Program
 	// labels names every node in logs and metrics: its own name, or a
 	// generated one ("http-2") for an unnamed node.
 	labels map[*model.Node]string
@@ -339,7 +344,27 @@ func validateGraph(graph *model.Graph) error {
 	if err := validateNodeNamesUnique(graph.Flow); err != nil {
 		return err
 	}
+	// The cost limit must be in place before the expressions of the graph
+	// are compiled, which validating the nodes does.
+	if err := applyExpressionSettings(graph); err != nil {
+		return err
+	}
 	return validateNode(graph.Flow)
+}
+
+// applyExpressionSettings validates the graph's expression settings and makes
+// them those of the expressions compiled from now on. The settings are
+// process-wide (see expr.SetCostLimit): a process runs one graph.
+func applyExpressionSettings(graph *model.Graph) error {
+	var limit int64
+	if graph.Expressions != nil {
+		limit = graph.Expressions.CostLimit
+	}
+	if limit < 0 {
+		return fmt.Errorf("expressions.cost_limit must not be negative")
+	}
+	expr.SetCostLimit(uint64(limit))
+	return nil
 }
 
 // validateNodeNamesUnique checks that every named node in the flow tree has a
@@ -406,8 +431,16 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 		}
 		defaults := 0
 		for i := range node.Nodes {
-			if node.Nodes[i].Condition == "" {
+			branch := &node.Nodes[i]
+			switch {
+			case branch.Condition != "" && branch.When != "":
+				return fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Name, branchName(branch, i))
+			case branch.Condition == "" && branch.When == "":
 				defaults++
+			case branch.When != "":
+				if _, err := expr.CompileCondition(branch.When); err != nil {
+					return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Name, branchName(branch, i), err)
+				}
 			}
 		}
 		if defaults > 1 {

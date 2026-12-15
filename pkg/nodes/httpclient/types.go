@@ -14,6 +14,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
@@ -32,6 +33,12 @@ type Configuration struct {
 	NumInstances   int               `json:"num_instances,omitempty"`
 	InputTemplate  string            `json:"input_template,omitempty"`
 	OutputTemplate string            `json:"output_template,omitempty"`
+	// InputExpr is a CEL expression over the incoming event that produces
+	// the request body; OutputExpr is one over the service's response that
+	// produces the body of the resulting event (see package expr). Each is
+	// an alternative to the corresponding template.
+	InputExpr  string `json:"input_expr,omitempty"`
+	OutputExpr string `json:"output_expr,omitempty"`
 	// ForwardHeaders selects which headers of the original request are sent
 	// to the service (see util.HeaderForwarding). Omitted: all. An empty
 	// list: none. A list: exactly those names ("*" for all).
@@ -59,6 +66,8 @@ type Configuration struct {
 	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
 	inTemplateObj  *template.Template
 	outTemplateObj *template.Template
+	inExpr         *expr.Program
+	outExpr        *expr.Program
 	// targetURL is URL with the configured Params appended as query parameters.
 	targetURL string
 	// forwarding is the compiled ForwardHeaders policy.
@@ -162,6 +171,26 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 			return nil, errors.New("httpclient node has invalid output_template: " + err.Error())
 		}
 		conf.outTemplateObj = tmpl
+	}
+	if conf.InputExpr != "" {
+		if conf.InputTemplate != "" {
+			return nil, errors.New("httpclient node has both input_template and input_expr: set one")
+		}
+		program, err := expr.Compile(conf.InputExpr)
+		if err != nil {
+			return nil, fmt.Errorf("httpclient node has invalid input_expr: %w", err)
+		}
+		conf.inExpr = program
+	}
+	if conf.OutputExpr != "" {
+		if conf.OutputTemplate != "" {
+			return nil, errors.New("httpclient node has both output_template and output_expr: set one")
+		}
+		program, err := expr.Compile(conf.OutputExpr)
+		if err != nil {
+			return nil, fmt.Errorf("httpclient node has invalid output_expr: %w", err)
+		}
+		conf.outExpr = program
 	}
 	return conf, nil
 }

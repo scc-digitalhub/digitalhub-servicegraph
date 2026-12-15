@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    read_timeout: 10
+
+# The same graph as pipeline.yaml, with CEL expressions in place of the
+# templates (see "Expressions" in the main README).
+flow:
+  type: "sequence"
+  name: "object-detection-workflow"
+  nodes:
+    - type: "service"
+      name: "object-detection"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8081/detect"
+          method: "POST"
+          headers:
+            Content-Type: "image/jpeg"
+          num_instances: 2
+
+    - type: "service"
+      name: "image-cropper"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8082/crop"
+          method: "POST"
+          headers:
+            Content-Type: "application/json"
+          num_instances: 2
+          input_expr: |
+            {
+              "image_b64": body.image_b64,
+              "boxes": body.detections
+            }
+          output_expr: |
+            {
+              "status": body.status,
+              "count": body.count,
+              "original_image_b64": body.original_image_b64,
+              "detections": body.classification_metadata,
+              "crops_b64": body.classification_inputs.map(c, c.image_b64)
+            }
+
+    - type: "service"
+      name: "dog-breed-classifier"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8083/predict"
+          method: "POST"
+          headers:
+            Content-Type: "application/json"
+          params:
+            top_k: "3"
+          num_instances: 2
+          input_expr: |
+            {
+              "images_b64": body.crops_b64,
+              "detections": body.detections,
+              "original_image_b64": body.original_image_b64
+            }
+
+output:
+  kind: "stdout"
+
+error:
+  kind: "errorlog"

@@ -51,6 +51,16 @@ The detector image is configured for CPU-only PyTorch wheels, so Docker should n
      --data-binary @examples/label_replacement/dogs.jpg http://localhost:8080/
    ```
 
+### Expressions instead of templates
+
+`pipeline-expr.yaml` is the same graph with the templates replaced by [expressions](../../README.md#expressions). Run it in place of `pipeline.yaml` in step 2:
+
+```sh
+./servicegraph examples/label_replacement/pipeline-expr.yaml
+```
+
+The services receive and return the same data with either file.
+
 ## What to expect
 
 `curl` prints `ack`: the pipeline has an `output` section, so the request is acknowledged and the result goes to the terminal where Service Graph runs. A second or two later it prints the classifier's response (shortened here):

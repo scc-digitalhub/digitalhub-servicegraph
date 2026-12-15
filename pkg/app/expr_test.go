@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package app
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	_ "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/transform"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// jsonService answers every request with the given JSON document.
+func jsonService(body string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+}
+
+// echoService answers every request with the body it received.
+func echoService(calls *atomic.Int32) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		w.Header().Set("Content-Type", r.Header.Get("Content-Type"))
+		_, _ = io.Copy(w, r.Body)
+	}))
+}
+
+// whenBranch renders a switch child: an HTTP node with a "when" expression.
+func whenBranch(name, url, when string) string {
+	node := httpNode("  - ", name, url, "")
+	return strings.Replace(node, "    name: "+name+"\n", "    name: "+name+"\n    when: '"+when+"'\n", 1)
+}
+
+func transformNode(indent, name, extra string) string {
+	pad := strings.Repeat(" ", len(indent))
+	out := fmt.Sprintf("%stype: service\n%sname: %s\n%sconfig:\n%s  kind: transform\n%s  spec:\n", indent, pad, name, pad, pad, pad)
+	for _, line := range strings.Split(strings.TrimRight(extra, "\n"), "\n") {
+		out += pad + "    " + line + "\n"
+	}
+	return out
+}
+
+var jsonHeader = map[string]string{"Content-Type": "application/json"}
+
+// A switch branch can state its condition as a CEL expression, next to
+// branches that use JSONPath and a default branch.
+func TestSwitch_WhenRoutesEvents(t *testing.T) {
+	cats := namedService("cats", nil)
+	defer cats.Close()
+	big := namedService("big", nil)
+	defer big.Close()
+	dogs := namedService("dogs", nil)
+	defer dogs.Close()
+	fallback := namedService("fallback", nil)
+	defer fallback.Close()
+
+	flowYAML := "  type: switch\n  name: by-kind\n  nodes:\n" +
+		whenBranch("cats", cats.URL, `has(body.kind) && body.kind == "cat"`) +
+		whenBranch("big", big.URL, `body.?weight.orValue(0) > 50 || headers[?"x-size"].orValue("") == "big"`) +
+		switchBranch("dogs", dogs.URL, `$.kind == "dog"`) +
+		switchBranch("fallback", fallback.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	for _, tc := range []struct {
+		body    string
+		headers map[string]string
+		want    string
+	}{
+		{`{"kind": "cat"}`, jsonHeader, "cats"},
+		{`{"kind": "cat", "weight": 80}`, jsonHeader, "cats"}, // the first matching branch wins
+		{`{"kind": "cow", "weight": 80}`, jsonHeader, "big"},
+		{`{"kind": "bird"}`, map[string]string{"Content-Type": "application/json", "X-Size": "big"}, "big"},
+		{`{"kind": "dog"}`, jsonHeader, "dogs"},
+		{`{"kind": "bird"}`, jsonHeader, "fallback"},
+		{`{"kind": "cat"}`, nil, "cats"}, // JSON sent without saying so
+	} {
+		r := postTo(t, port, tc.body, tc.headers)
+		assert.Equal(t, http.StatusOK, r.status, tc.body)
+		assert.Equal(t, tc.want, r.body, tc.body)
+	}
+}
+
+// A "when" that cannot be evaluated fails the event: it is not sent to the
+// default branch by mistake.
+func TestSwitch_WhenFailureIsUnprocessable(t *testing.T) {
+	var calls atomic.Int32
+	cats := namedService("cats", &calls)
+	defer cats.Close()
+	fallback := namedService("fallback", &calls)
+	defer fallback.Close()
+
+	flowYAML := "  type: switch\n  name: by-kind\n  nodes:\n" +
+		whenBranch("cats", cats.URL, `body.kind == "cat"`) +
+		switchBranch("fallback", fallback.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{"type": "cat"}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, `switch \"by-kind\": branch \"cats\": when`)
+	assert.Contains(t, r.body, "no such key: kind")
+	assert.Zero(t, calls.Load(), "no branch may process the event")
+
+	r = postTo(t, port, `{"kind": "cat"}`, jsonHeader)
+	assert.Equal(t, http.StatusOK, r.status)
+	assert.Equal(t, "cats", r.body)
+}
+
+func TestSwitch_WhenIsValidatedAtStartup(t *testing.T) {
+	service := func(condition, when string) model.Node {
+		return model.Node{Type: model.Service, Name: "b", Condition: condition, When: when,
+			Config: model.NodeConfig{Kind: "http", Spec: map[string]any{"url": "http://example.com"}}}
+	}
+	for _, tc := range []struct{ want, condition, when string }{
+		{"has both a condition and a when", `$.a == 1`, `body.a == 1`},
+		{"has an invalid when", "", `body.`},
+		{"a condition must produce a boolean", "", `body.a + "x" + "y" == "" ? 1 : 2`},
+	} {
+		node := model.Node{Type: model.Switch, Name: "s", Nodes: []model.Node{service(tc.condition, tc.when), service("", "")}}
+		err := validateNode(&node)
+		require.Error(t, err, tc.want)
+		assert.Contains(t, err.Error(), tc.want)
+	}
+
+	node := model.Node{Type: model.Switch, Nodes: []model.Node{service("", `body.a == 1`), service(`$.a == 2`, ""), service("", "")}}
+	assert.NoError(t, validateNode(&node))
+	node = model.Node{Type: model.Switch, Nodes: []model.Node{service("", `body.a == 1`), service("", ""), service("", "")}}
+	err := validateNode(&node)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at most one branch without a condition")
+}
+
+// The results of the branches of an ensemble can be merged by an expression.
+func TestEnsemble_ExprMerge(t *testing.T) {
+	first := jsonService(`{"label": "dog", "score": 0.9}`)
+	defer first.Close()
+	second := jsonService(`{"label": "cat", "score": 0.6}`)
+	defer second.Close()
+
+	flowYAML := "  type: ensemble\n  name: vote\n  config:\n    spec:\n      merge_mode: expr\n" +
+		"      expr: |\n" +
+		"        {\"labels\": results.map(r, r.label),\n" +
+		"         \"best\": results.sortBy(r, r.score)[size(results) - 1].label,\n" +
+		"         \"mean\": avg(results.map(r, r.score)),\n" +
+		"         \"tenant\": origin.headers[\"x-tenant\"]}\n" +
+		"  nodes:\n" + httpNode("  - ", "a", first.URL, "") + httpNode("  - ", "b", second.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{}`, map[string]string{"Content-Type": "application/json", "X-Tenant": "acme"})
+	require.Equal(t, http.StatusOK, r.status, r.body)
+	assert.JSONEq(t, `{"labels": ["dog", "cat"], "best": "dog", "mean": 0.75, "tenant": "acme"}`, r.body)
+	assert.Equal(t, "application/json", r.header.Get("Content-Type"))
+}
+
+// With the partial policy the result of a failed branch is null.
+func TestEnsemble_ExprMergeOfPartialResults(t *testing.T) {
+	ok := jsonService(`{"label": "dog"}`)
+	defer ok.Close()
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+
+	flowYAML := "  type: ensemble\n  config:\n    spec:\n      merge_mode: expr\n      on_error: partial\n" +
+		"      expr: 'results.map(r, r == null ? \"none\" : r.label)'\n" +
+		"  nodes:\n" + httpNode("  - ", "a", failing.URL, "retry_on: []\n") + httpNode("  - ", "b", ok.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{}`, jsonHeader)
+	require.Equal(t, http.StatusOK, r.status, r.body)
+	assert.JSONEq(t, `["none", "dog"]`, r.body)
+}
+
+func TestEnsemble_ExprMergeFailureIsUnprocessable(t *testing.T) {
+	first := jsonService(`{"label": "dog"}`)
+	defer first.Close()
+	second := jsonService(`{"name": "cat"}`)
+	defer second.Close()
+
+	flowYAML := "  type: ensemble\n  config:\n    spec:\n      merge_mode: expr\n      expr: 'results.map(r, r.label)'\n" +
+		"  nodes:\n" + httpNode("  - ", "a", first.URL, "") + httpNode("  - ", "b", second.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, "ensemble merge failed")
+	assert.Contains(t, r.body, "no such key: label")
+}
+
+func TestEnsemble_ExprIsValidatedAtStartup(t *testing.T) {
+	branches := []model.Node{
+		{Type: model.Service, Config: model.NodeConfig{Kind: "http", Spec: map[string]any{"url": "http://example.com"}}},
+		{Type: model.Service, Config: model.NodeConfig{Kind: "http", Spec: map[string]any{"url": "http://example.com"}}},
+	}
+	for want, spec := range map[string]map[string]any{
+		"must have expr": {"merge_mode": "expr"},
+		"invalid expr":   {"merge_mode": "expr", "expr": `results.`},
+		"undeclared":     {"merge_mode": "expr", "expr": `body.x`},
+		"unknown field":  {"merge_mode": "concat", "expression": `results`},
+	} {
+		node := model.Node{Type: model.Ensemble, Nodes: branches, Config: model.NodeConfig{Spec: spec}}
+		err := validateNode(&node)
+		require.Error(t, err, want)
+		assert.Contains(t, err.Error(), want)
+	}
+	node := model.Node{Type: model.Ensemble, Nodes: branches, Config: model.NodeConfig{Spec: map[string]any{"merge_mode": "expr", "expr": `results`}}}
+	assert.NoError(t, validateNode(&node))
+}
+
+// A transform node reshapes the event between two services, and the HTTP
+// node maps its request and its response with expressions.
+func TestTransformAndNodeExpressionsInASequence(t *testing.T) {
+	detector := jsonService(`{"detections": [{"label": "dog", "score": 0.9, "bbox": [1, 2, 3, 4]}, {"label": "cat", "score": 0.3, "bbox": [5, 6, 7, 8]}]}`)
+	defer detector.Close()
+	var cropCalls atomic.Int32
+	cropper := echoService(&cropCalls)
+	defer cropper.Close()
+
+	flowYAML := "  type: sequence\n  nodes:\n" +
+		httpNode("  - ", "detect", detector.URL, "") +
+		transformNode("  - ", "confident",
+			"expr: |\n  with(body, \"detections\", body.detections.filter(d, d.score > 0.5))\nheaders:\n  X-Detections: 'size(body.detections)'\n") +
+		httpNode("  - ", "crop", cropper.URL,
+			"input_expr: '{\"boxes\": body.detections.map(d, d.bbox), \"k\": int(origin.fields.top_k)}'\n"+
+				"output_expr: '{\"crops\": size(body.boxes), \"k\": body.k, \"content_type\": content_type}'\n")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/?top_k=3", port), strings.NewReader(`{}`))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	assert.JSONEq(t, `{"crops": 1, "k": 3, "content_type": "application/json"}`, string(body))
+	assert.EqualValues(t, 1, cropCalls.Load())
+}
+
+// A failed expression is reported to the caller as 422, and the nodes after
+// it are not called.
+func TestExpressionFailureSkipsTheRestOfTheSequence(t *testing.T) {
+	var calls atomic.Int32
+	after := echoService(&calls)
+	defer after.Close()
+
+	flowYAML := "  type: sequence\n  nodes:\n" +
+		transformNode("  - ", "pick", "expr: 'body.detections[0].label'\n") +
+		httpNode("  - ", "after", after.URL, "")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{"detections": []}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, `node \"pick\": expr`)
+	assert.Zero(t, calls.Load())
+
+	r = postTo(t, port, `{"detections": [{"label": "dog"}]}`, jsonHeader)
+	assert.Equal(t, http.StatusOK, r.status)
+	assert.Equal(t, "dog", r.body)
+}
+
+// The cost limit of the graph stops an expression that does too much work.
+func TestExpressions_CostLimitFromTheGraph(t *testing.T) {
+	t.Cleanup(func() { expr.SetCostLimit(0) })
+	graph := "expressions:\n  cost_limit: 500\n" + syncGraph("  type: sequence\n  nodes:\n"+
+		transformNode("  - ", "count", "expr: 'lists.range(int(body.n)).map(i, i * 2).size()'\n"))
+	port := startYAML(t, graph)
+
+	r := postTo(t, port, `{"n": 10}`, jsonHeader)
+	assert.Equal(t, http.StatusOK, r.status, r.body)
+	assert.Equal(t, "10", r.body)
+
+	r = postTo(t, port, `{"n": 100000}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, "the cost limit of 500 was exceeded")
+}
+
+func TestExpressions_CostLimitMustNotBeNegative(t *testing.T) {
+	t.Cleanup(func() { expr.SetCostLimit(0) })
+	reader, err := model.NewReader()
+	require.NoError(t, err)
+	graph, err := reader.ReadYAML(strings.NewReader("expressions:\n  cost_limit: -1\n" +
+		syncGraph("  type: sequence\n  nodes:\n"+transformNode("  - ", "t", "expr: 'body'\n"))))
+	require.NoError(t, err)
+	_, err = NewApp(*graph)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cost_limit must not be negative")
+}

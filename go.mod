@@ -7,6 +7,7 @@ module github.com/scc-digitalhub/digitalhub-servicegraph
 go 1.26.0
 
 require (
+	cel.dev/cel-go v0.33.4
 	github.com/bluenviron/gortsplib/v5 v5.7.1
 	github.com/gorilla/websocket v1.5.3
 	github.com/ohler55/ojg v1.28.10
@@ -25,6 +26,8 @@ require (
 )
 
 require (
+	cel.dev/expr v0.25.3 // indirect
+	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bluenviron/mediacommon/v2 v2.10.1 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
@@ -66,6 +69,7 @@ require (
 	go.opentelemetry.io/proto/slim/otlp v1.12.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
+	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect

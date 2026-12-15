@@ -14,6 +14,7 @@ import (
 
 	ws "github.com/gorilla/websocket"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
@@ -27,6 +28,12 @@ type Configuration struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	InputTemplate  string            `json:"input_template,omitempty"`
 	OutputTemplate string            `json:"output_template,omitempty"`
+	// InputExpr is a CEL expression over the incoming event that produces
+	// the message to send; OutputExpr is one over a received message that
+	// produces the body of the resulting event (see package expr). Each is
+	// an alternative to the corresponding template.
+	InputExpr  string `json:"input_expr,omitempty"`
+	OutputExpr string `json:"output_expr,omitempty"`
 	// MaxRetries is the number of reconnection attempts after a connection
 	// failure. 0 = no reconnect (default), -1 = unlimited reconnects.
 	MaxRetries int `json:"max_retries,omitempty"`
@@ -35,6 +42,8 @@ type Configuration struct {
 	RetryBackoffMs int `json:"retry_backoff_ms,omitempty"`
 	inTemplateObj  *template.Template
 	outTemplateObj *template.Template
+	inExpr         *expr.Program
+	outExpr        *expr.Program
 }
 
 func NewConfiguration(url string, params, headers map[string]string, msgType int) *Configuration {
@@ -97,6 +106,26 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 			return nil, fmt.Errorf("wsclient node has invalid output_template: %w", err)
 		}
 		conf.OutputTemplate, conf.outTemplateObj = parsed.OutputTemplate, tmpl
+	}
+	if parsed.InputExpr != "" {
+		if parsed.InputTemplate != "" {
+			return nil, fmt.Errorf("wsclient node has both input_template and input_expr: set one")
+		}
+		program, err := expr.Compile(parsed.InputExpr)
+		if err != nil {
+			return nil, fmt.Errorf("wsclient node has invalid input_expr: %w", err)
+		}
+		conf.InputExpr, conf.inExpr = parsed.InputExpr, program
+	}
+	if parsed.OutputExpr != "" {
+		if parsed.OutputTemplate != "" {
+			return nil, fmt.Errorf("wsclient node has both output_template and output_expr: set one")
+		}
+		program, err := expr.Compile(parsed.OutputExpr)
+		if err != nil {
+			return nil, fmt.Errorf("wsclient node has invalid output_expr: %w", err)
+		}
+		conf.OutputExpr, conf.outExpr = parsed.OutputExpr, program
 	}
 	return conf, nil
 }

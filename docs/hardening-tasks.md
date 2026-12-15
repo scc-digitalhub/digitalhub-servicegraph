@@ -212,6 +212,12 @@ Not upgraded:
 
 Regression tests: `pkg/app/params_test.go` (an HTTP service and a gRPC inference server receiving the values), `pkg/util/util_test.go`, `pkg/nodes/openinferenceclient/defaults_test.go`.
 
+## Defect found while adding expressions (15 December 2026)
+
+- [x] The `label_replacement` and `object_detection_workflow` pipelines failed for an image with exactly one detection. Their templates collected the crops with a wildcard (`jp "$.classification_inputs[*].image_b64"`), and `jp` returns a single match as a bare value: the classifier received a string where it takes a list and answered 500. With no detection the same template produced `null`. Both templates now build the list with `range`, so it is a list for any number of crops. The `jp` function itself is unchanged.
+
+Regression tests: `pkg/app/examples_expr_test.go`. The fixed `label_replacement` pipeline was also run against its services, with four detections and with one.
+
 ## Pull request review fixes (15 December 2026)
 
 Findings of the review of the hardening branch. Each fix has a regression test (or, where noted, a check against real software); for most of them the test was also run against the code before the fix and failed.

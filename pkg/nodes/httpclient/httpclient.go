@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
@@ -229,15 +230,31 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		return streams.NewErrorEventFrom(msg, err, 500), false
 	}
 
-	// process request body template if specified
+	// The request body: the result of the input expression, of the input
+	// template, or the body of the event as it is.
 	var requestBody []byte
-	if req.GetBody() != nil {
+	requestHeaders := req.GetHeaders()
+	switch {
+	case hc.conf.inExpr != nil:
+		var contentType string
+		requestBody, contentType, err = hc.conf.inExpr.EvalEvent(msg)
+		if err != nil {
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: input_expr: %w", hc.name, err), expr.Status(err)), false
+		}
+		// The expression decides what the body is, unless the node's
+		// configuration says otherwise.
+		if contentType != "" && !util.HasHeader(hc.conf.Headers, "Content-Type") {
+			util.SetHeader(requestHeaders, "Content-Type", contentType)
+		}
+	case req.GetBody() != nil:
 		requestBody, err = util.ConvertBody(req.GetBody(), hc.conf.inTemplateObj)
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, err, 500), false
 		}
+	}
+	if requestBody != nil {
 		// add request body to span
-		util.AddRequestToSpan(childCtx, requestBody, req.GetContentType())
+		util.AddRequestToSpan(childCtx, requestBody, util.GetHeader(requestHeaders, "Content-Type"))
 	}
 
 	retryOn := hc.conf.RetryOn
@@ -260,7 +277,7 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		if err != nil {
 			return nil, err
 		}
-		for header, value := range req.GetHeaders() {
+		for header, value := range requestHeaders {
 			httpReq.Header.Set(header, value)
 		}
 		return httpReq, nil
@@ -279,25 +296,43 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		return streams.NewErrorEventFrom(msg, lastErr, transportErrorStatus(lastErr)), true
 	}
 
+	headers := make(map[string]string)
+	for key, values := range resp.Header {
+		headers[key] = strings.Join(values, ", ")
+	}
+	// The body may be rewritten by the output expression or template (and is
+	// fully buffered either way), so the upstream framing headers no longer
+	// apply.
+	delete(headers, "Content-Length")
+	delete(headers, "Transfer-Encoding")
+
 	body := resp.Body
-	if resp.StatusCode < 400 {
-		// The output template describes the shape of a successful response;
-		// error responses are passed on untouched so the upstream status and
-		// error payload reach the caller / error sink.
+	// The output expression or template describes the shape of a successful
+	// response; error responses are passed on untouched so the upstream
+	// status and error payload reach the caller / error sink.
+	switch {
+	case resp.StatusCode >= 400:
+	case hc.conf.outExpr != nil:
+		// The expression sees the response as an event of this flow: the
+		// service's body, headers and status, and the origin of msg.
+		response, err := streams.Derive(msg).WithBody(resp.Body).WithHeaders(headers).WithStatus(resp.StatusCode).Build()
+		if err != nil {
+			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
+		}
+		var contentType string
+		body, contentType, err = hc.conf.outExpr.EvalEvent(response)
+		if err != nil {
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: output_expr: %w", hc.name, err), expr.Status(err)), false
+		}
+		if contentType != "" {
+			util.SetHeader(headers, "Content-Type", contentType)
+		}
+	default:
 		body, err = util.ConvertBody(resp.Body, hc.conf.outTemplateObj)
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
 		}
 	}
-
-	headers := make(map[string]string)
-	for key, values := range resp.Header {
-		headers[key] = strings.Join(values, ", ")
-	}
-	// The body may have been rewritten by the output template (and is fully
-	// buffered either way), so the upstream framing headers no longer apply.
-	delete(headers, "Content-Length")
-	delete(headers, "Transfer-Encoding")
 
 	// The result continues the processing of msg: same ID and origin.
 	built, err := streams.Derive(msg).

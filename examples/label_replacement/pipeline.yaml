@@ -44,7 +44,7 @@ flow:
               "count": {{ . | jp "$.count" | json }},
               "original_image_b64": {{ . | jp "$.original_image_b64" | json }},
               "detections": {{ . | jp "$.classification_metadata" | json }},
-              "crops_b64": {{ . | jp "$.classification_inputs[*].image_b64" | json }}
+              "crops_b64": [{{ range $i, $crop := jp "$.classification_inputs" . }}{{ if $i }}, {{ end }}{{ $crop.image_b64 | json }}{{ end }}]
             }
 
     - type: "service"

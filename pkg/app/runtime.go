@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ohler55/ojg/jp"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
@@ -61,7 +62,13 @@ func (a *App) prepare(startRun bool) (*sharedResources, error) {
 	res := &sharedResources{
 		factories: map[*model.Node]nodes.Factory{},
 		ensembles: map[*model.Node]*flow.EnsembleSpec{},
+		whens:     map[*model.Node]*expr.Program{},
 		labels:    map[*model.Node]string{},
+	}
+	// Expressions are compiled with the graph's cost limit. Validation set
+	// it too, but another App may have been created since.
+	if err := applyExpressionSettings(a.graph); err != nil {
+		return nil, err
 	}
 	a.dropMu.Lock()
 	a.drops = map[string]*dropLog{}
@@ -101,6 +108,18 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 			return err
 		}
 		res.ensembles[node] = spec
+	case model.Switch:
+		for i := range node.Nodes {
+			branch := &node.Nodes[i]
+			if branch.When == "" {
+				continue
+			}
+			program, err := expr.CompileCondition(branch.When)
+			if err != nil {
+				return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Name, branchName(branch, i), err)
+			}
+			res.whens[branch] = program
+		}
 	}
 	for i := range node.Nodes {
 		if err := res.prepareNode(&node.Nodes[i]); err != nil {
@@ -211,6 +230,7 @@ type instance struct {
 	node     *model.Node
 	label    string
 	spec     *flow.EnsembleSpec // ensembles only
+	when     *expr.Program      // switch branches with a "when" only
 	flow     streams.Flow
 	children []*instance
 }
@@ -220,7 +240,7 @@ type instance struct {
 // of its own, such as a WebSocket session); the flows created so far are
 // recorded in created so the caller can release them.
 func (a *App) instantiate(ctx context.Context, res *sharedResources, node *model.Node, created *[]streams.Flow) (*instance, error) {
-	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node]}
+	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node], when: res.whens[node]}
 	if node.Type == model.Service {
 		factory, ok := res.factories[node]
 		if !ok {
@@ -305,15 +325,20 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 	default: // model.Switch
 		// A branch without a condition is the default branch: it receives the
 		// events that match no condition.
+		// A branch has a JSONPath condition or a "when" expression.
 		n := len(inst.children)
 		conditions := make([]jp.Expr, n)
+		whens := make([]*expr.Program, n)
 		defaultBranch := -1
 		for i := range node.Nodes {
-			if node.Nodes[i].Condition == "" {
+			switch {
+			case inst.children[i].when != nil:
+				whens[i] = inst.children[i].when
+			case node.Nodes[i].Condition == "":
 				defaultBranch = i
-				continue
+			default:
+				conditions[i] = node.Nodes[i].ConditionExpression()
 			}
-			conditions[i] = node.Nodes[i].ConditionExpression()
 		}
 		switchName := node.Name
 		// Flow n is a bypass around the branches, for events no branch should
@@ -322,7 +347,32 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 			if streams.IsError(in) {
 				return n, in
 			}
+			// The variables of the "when" expressions are built at most
+			// once per event, so the body is decoded once whatever the
+			// number of branches.
+			var vars map[string]any
 			for i, condition := range conditions {
+				if when := whens[i]; when != nil {
+					ev, isEvent := in.(streams.Event)
+					if !isEvent {
+						continue
+					}
+					if vars == nil {
+						vars = expr.EventVars(ev)
+					}
+					matches, err := when.EvalBool(ev.GetContext(), vars)
+					if err != nil {
+						// An expression that cannot be evaluated is not a
+						// "no": the event is reported instead of being
+						// routed somewhere by mistake.
+						failure := fmt.Errorf("switch %q: branch %q: when: %w", switchName, branchName(&node.Nodes[i], i), err)
+						return n, streams.NewErrorEventFrom(ev, failure, expr.Status(err))
+					}
+					if matches {
+						return i, in
+					}
+					continue
+				}
 				if condition == nil {
 					continue
 				}

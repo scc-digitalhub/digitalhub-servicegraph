@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
@@ -43,10 +44,16 @@ const DefaultMaxPending = 1024
 
 // EnsembleSpec is the configuration of an ensemble node ("config.spec").
 type EnsembleSpec struct {
-	// MergeMode is "concat" or "concat_template".
+	// MergeMode is "concat", "concat_template" or "expr".
 	MergeMode string `json:"merge_mode"`
 	// Template is the Go text template used by "concat_template".
 	Template string `json:"template,omitempty"`
+	// Expr is the CEL expression used by "expr": it produces the merged body
+	// from "results", the list of the bodies of the branch results (see
+	// expr.MergeVars).
+	Expr string `json:"expr,omitempty"`
+	// mergeProgram is Expr, compiled.
+	mergeProgram *expr.Program
 	// OnError is the branch failure policy: "fail_fast" (default) or "partial".
 	OnError BranchErrorPolicy `json:"on_error,omitempty"`
 	// JoinTimeoutMs bounds how long the ensemble waits for all the branch
@@ -83,6 +90,15 @@ func ParseEnsembleSpec(spec map[string]any) (*EnsembleSpec, error) {
 		if _, err := BuildConcatTemplate(parsed.Template); err != nil {
 			return nil, fmt.Errorf("ensemble node has an invalid template: %w", err)
 		}
+	case "expr":
+		if _, ok := spec["expr"].(string); !ok {
+			return nil, errors.New("ensemble node with expr merge mode must have expr in config spec")
+		}
+		program, err := expr.CompileMerge(parsed.Expr)
+		if err != nil {
+			return nil, fmt.Errorf("ensemble node has an invalid expr: %w", err)
+		}
+		parsed.mergeProgram = program
 	default:
 		return nil, errors.New("ensemble node must have a valid merge mode")
 	}
@@ -107,7 +123,10 @@ func ParseEnsembleSpec(spec map[string]any) (*EnsembleSpec, error) {
 
 // MergeFunction returns the merge function for the spec's merge mode.
 func (s *EnsembleSpec) MergeFunction() func([]any) streams.Event {
-	return MergeFunctionFromSpec(map[string]any{"merge_mode": s.MergeMode, "template": s.Template})
+	if s.mergeProgram != nil {
+		return failFastMerge(exprMerge(s.mergeProgram))
+	}
+	return MergeFunctionFromSpec(map[string]any{"merge_mode": s.MergeMode, "template": s.Template, "expr": s.Expr})
 }
 
 // Ensemble sends every element of a stream to a fixed number of branches and

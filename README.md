@@ -347,8 +347,9 @@ Executes multiple child nodes in parallel and merges their outputs.
 - `nodes` ([]Node): Array of child nodes
 - `config`:
   -  `spec` (map[string]interface{}): Configuration options with
-     -  `merge_mode` (string): Merge mode ("concat" or "concat_template")
+     -  `merge_mode` (string): Merge mode ("concat", "concat_template" or "expr")
      -  `template` (string): Go text template in case of `concat_template`. It accepts the slice of maps as input, where each map represents the JSON-structured ouputs of the corresponding branches. The [custom template functions](#custom-template-functions) are available; output is not HTML-escaped.
+     -  `expr` (string): [Expression](#expressions) in case of `expr`. It produces the merged body from `results`, the list of the bodies of the branch results in branch order.
 
      -  `on_error` (string): What to do when a branch fails (produces an event with status ≥ 400) or produces no result: `fail_fast` (default) fails the ensemble with the error of the first failed branch, as soon as that branch reports it, without waiting for the others; `partial` merges the branches that succeeded and fails only if none did.
      -  `join_timeout_ms` (int): How long to wait for all branch results of one event; when it expires the missing branches count as failed (status 504 with `fail_fast`). Default: 0, no time limit.
@@ -370,9 +371,24 @@ Every event resolved without the result of such a branch (by `join_timeout_ms`, 
 
 Use `join_timeout_ms` with such a branch, and use it only with services that answer every message exactly once, in order. When results must never be joined with the wrong event, call the service through a node that carries the event ID (an HTTP or OpenInference node) instead.
 
-With `on_error: partial`, failed branches are left out of a `concat` merge; in a `concat_template` merge they keep their position as an empty object. The merged event carries the header `X-Ensemble-Failed-Branches` listing the names of the branches that did not contribute (add it to the HTTP source's `response_headers` to return it to the caller).
+With `on_error: partial`, failed branches are left out of a `concat` merge; in a `concat_template` merge they keep their position as an empty object, and in an `expr` merge as `null`. The merged event carries the header `X-Ensemble-Failed-Branches` listing the names of the branches that did not contribute (add it to the HTTP source's `response_headers` to return it to the caller).
 
-A merge that cannot be performed (for example a branch output that is not JSON in `concat_template` mode) is an error with status 500. See also [Error handling](#error-handling).
+A merge that cannot be performed (for example a branch output that is not JSON in `concat_template` mode) is an error with status 500; an `expr` merge whose expression fails is an error with status 422. See also [Error handling](#error-handling).
+
+```yaml
+- type: "ensemble"
+  name: "vote"
+  config:
+    spec:
+      merge_mode: "expr"
+      expr: |
+        {
+          "labels": results.map(r, r.label),
+          "mean_score": avg(results.map(r, r.score))
+        }
+  nodes:
+    # ... the branches
+```
 
 ### Switch Node
 Routes data to different child nodes based on conditions.
@@ -381,9 +397,12 @@ Routes data to different child nodes based on conditions.
 - `type`: "switch"
 - `name` (string): Optional node name
 - `nodes` ([]Node): Array of child nodes (the branches)
-  - Each node can have a `condition` (string): an expression over the JSON body of the event, for example `$.kind == "cat"`
+  - Each node can have a `condition` (string): a JSONPath expression over the JSON body of the event, for example `$.kind == "cat"`
+  - or a `when` (string): an [expression](#expressions) over the whole event that produces a boolean, for example `body.kind == "cat" && headers["x-tenant"] == "acme"`. A branch has a `condition` or a `when`, not both; the branches of one switch may mix them.
 
-An event is sent to the **first branch whose condition matches**. A branch without a `condition` is the **default branch**: it receives the events that match no condition (including events whose body is not JSON). At most one branch may be the default; its position in the list does not matter.
+An event is sent to the **first branch whose condition matches**. A branch with neither a `condition` nor a `when` is the **default branch**: it receives the events that match no condition (including, for `condition`, events whose body is not JSON). At most one branch may be the default; its position in the list does not matter.
+
+The two kinds of condition treat an event they cannot be evaluated on differently. A `condition` simply does not match. A `when` that fails (it reads a field the body does not have, say) makes the event an error with status 422, and no branch is called: write `has(body.kind) && body.kind == "cat"` when the field may be absent.
 
 If no condition matches and there is no default branch, the event becomes an error with status 422 (see [Error handling](#error-handling)). Error events arriving from earlier nodes go around the switch: no branch is called for them.
 
@@ -434,7 +453,7 @@ Applies a specific service transformation (e.g., HTTP call, WebSocket message).
 - `type`: "service"
 - `name` (string): Optional node name
 - `config`:
-  - `kind` (string): Service type ("http", "websocket")
+  - `kind` (string): Service type ("http", "websocket", "openinference", "transform")
   - `spec`: Service-specific configuration
 
 #### HTTP Service
@@ -450,6 +469,8 @@ Makes HTTP requests.
 - `num_instances` (int): Number of concurrent instances (default: 1)
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data; applied to successful responses only
+- `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the request body, as an alternative to `input_template`. The request's `Content-Type` follows the result (JSON or text) unless `headers` sets one.
+- `output_expr` (string): Optional [expression](#expressions) over the service's response (its body, headers and status) that produces the body of the resulting event, as an alternative to `output_template`; applied to successful responses only
 - `max_retries` (int): Retries after a connection failure or a retryable status (default: 0)
 - `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`)
 - `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100)
@@ -516,6 +537,7 @@ Integrates with Open Inference Protocol v2 servers (for example Triton Inference
 - `output_tensor_spec` ([]): list of output tensor specs
 - `params` (map): parameters sent to the model with every request. Values may be strings, booleans or numbers. The protocol has string, boolean and integer parameters only: whole numbers are sent as integers, fractional numbers as text (`0.75` becomes `"0.75"`). Other values (lists, maps) are rejected at start-up.
 - `input_templates` / `output_template`: optional templates for input/output transformation. A template for a tensor must produce a flat JSON array (or a single value) whose elements match the tensor's data type; anything else is an error.
+- `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, either as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
 - `max_retries` (int), `retry_backoff_ms` (int): retries on transient failures (default: 0 retries, 100 ms)
 - `circuit_breaker`: optional, see [Circuit breaker](#circuit-breaker)
 
@@ -548,10 +570,145 @@ Sends WebSocket messages.
 - `headers` (map[string]string): HTTP headers for the opening handshake
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data
+- `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the message to send, as an alternative to `input_template`
+- `output_expr` (string): Optional [expression](#expressions) over a received message that produces the body of the resulting event, as an alternative to `output_template`. A message has no content type: `body` is the decoded JSON when the message is a JSON object or array.
 - `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, -1 = unlimited (default: 0)
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
-When the connection fails, the node reconnects once, whichever of its reader and writer notices first. An input it cannot send becomes an error event for that input: status 500 when the input template fails, 502 when the write fails even after reconnecting or the session is over (reconnection failed, or the application stopped it). Replies the service owed on a lost connection are lost with it. With `max_retries: -1` the node keeps reconnecting until the application's run ends, when its sessions are closed. The first connection of a session, made when its flow is built, also gives up when the flow is no longer wanted: in HTTP request/reply mode when the request's `process_timeout` expires (the caller gets 504), otherwise when the application is asked to stop.
+When the connection fails, the node reconnects once, whichever of its reader and writer notices first. An input it cannot send becomes an error event for that input: status 500 when the input template fails, 422 when the input expression fails, 502 when the write fails even after reconnecting or the session is over (reconnection failed, or the application stopped it). Replies the service owed on a lost connection are lost with it. With `max_retries: -1` the node keeps reconnecting until the application's run ends, when its sessions are closed. The first connection of a session, made when its flow is built, also gives up when the flow is no longer wanted: in HTTP request/reply mode when the request's `process_timeout` expires (the caller gets 504), otherwise when the application is asked to stop.
+
+#### Transform Node
+Rewrites the event with [expressions](#expressions), without calling a service. Use it to reshape data between two services, or to set headers.
+
+**Spec Configuration:**
+- `expr` (string): Expression that produces the body of the resulting event. Omitted: the body is passed on unchanged.
+- `headers` (map[string]string): Expressions, by header name, each producing the value of a header (a string or a number). The other headers of the event are kept.
+- `num_instances` (int): Number of events transformed in parallel (default: 1, which also keeps events in order)
+
+At least one of `expr` and `headers` is required. The resulting event keeps the ID, origin, status and query parameters of the incoming one. Error events from earlier nodes pass through untouched.
+
+```yaml
+- type: "service"
+  name: "confident-detections"
+  config:
+    kind: "transform"
+    spec:
+      expr: |
+        with(body, "detections", body.detections.filter(d, d.score > 0.5))
+      headers:
+        X-Detections: 'size(body.detections)'
+```
+
+## Expressions
+
+Expressions compute values from events: the condition of a switch branch (`when`), the request and response mappings of service nodes (`input_expr`, `output_expr`, `input_exprs`), the merge of an ensemble (`merge_mode: expr`) and the `transform` node. They are written in [CEL](https://cel.dev) (Common Expression Language), the language Kubernetes uses for validation rules.
+
+Compared with [templates](#template-processing), an expression produces a value, not text, so it cannot produce invalid JSON, and it can filter, compute and choose:
+
+```yaml
+input_expr: |
+  {
+    "image_b64": body.image_b64,
+    "boxes": body.detections.filter(d, d.score > 0.5).map(d, d.bbox),
+    "top_k": int(origin.fields.top_k)
+  }
+```
+
+Templates and JSONPath conditions keep working; a node uses a template or an expression for each direction, not both.
+
+### Variables
+
+| Variable | Content |
+|---|---|
+| `body` | The body of the event (see below) |
+| `headers` | Its headers, as a map with **lower-case** names: `headers["content-type"]` |
+| `fields` | Its query parameters |
+| `status` | Its status (a number) |
+| `content_type` | Its content type |
+| `id` | Its ID |
+| `origin` | The request the event descends from: `origin.headers`, `origin.fields`, `origin.method`, `origin.path`, `origin.url`, `origin.id` (see [Events and correlation](#events-and-correlation)) |
+| `results` | In an ensemble merge only, in place of `body`, `headers`, `fields`, `status` and `content_type`: the bodies of the branch results, in branch order |
+
+What `body` is depends on the content type of the event:
+
+| Content type | `body` |
+|---|---|
+| `application/json`, `...+json` | The decoded JSON value. A body that is not valid JSON is an error. |
+| `text/...` other than `text/plain` | A string |
+| `image/...`, `audio/...`, `video/...`, `application/octet-stream` | Bytes |
+| `text/plain`, anything else, or none | The decoded JSON value if the body is a JSON object or array; else a string if it is valid UTF-8; else bytes |
+| (empty body) | `null` |
+
+In `output_expr`, the variables describe the response of the service (`body`, `headers`, `status`), and `origin` is still the original request.
+
+### Results
+
+Where an expression produces a body, the result decides the content type:
+
+| Result | Body | Content type |
+|---|---|---|
+| Map, list, number, boolean, `null` | Encoded as JSON | `application/json` |
+| String | The text | `text/plain` |
+| Bytes | The bytes | Unchanged |
+
+Bytes inside a map or list are encoded as base64 strings.
+
+### Functions
+
+The CEL [standard functions and macros](https://github.com/google/cel-spec/blob/master/doc/langdef.md) are available (`size`, `has`, `in`, `filter`, `map`, `exists`, `all`, `matches`, `int`, `double`, `string`, `bytes`, ...), with these [extensions](https://pkg.go.dev/cel.dev/cel-go/ext): strings (`split`, `join`, `replace`, `lowerAscii`, `format`, ...), encoders (`base64.encode`, `base64.decode`, `json.parse`), math (`math.greatest`, `math.least`, `math.round`, ...), lists (`lists.range`, `sort`, `sortBy`, `distinct`, `flatten`, `slice`, ...), sets, `cel.bind`, two-variable comprehensions (`transformList`, `transformMap`) and optional values (`body.?field.orValue(default)`).
+
+Service Graph adds functions that return a modified copy of their argument, which the standard language cannot express:
+
+| Function | Result |
+|---|---|
+| `merge(a, b)` | Map `a` with the entries of `b` added; `b` wins |
+| `with(obj, path, value)` | `obj` with the value at the dotted `path` replaced, for example `with(body, "detections.0.label", "beagle")`. Missing map keys are created; list indexes must exist. |
+| `without(obj, keys)` | Map `obj` without the listed keys |
+| `group_by(list, path)` | Map from the value found at `path` in each element to the list of elements having it |
+| `sum(list)`, `avg(list)` | Sum and average of a list of numbers |
+| `zip(a, b)` | List of `[a[i], b[i]]` pairs; the lists must have the same length |
+
+Example: replace the label of each `dog` detection with the breed a classifier found for it, keeping the other fields.
+
+```yaml
+output_expr: |
+  {
+    "detections": lists.range(size(body.detections)).map(i,
+      body.detections[i].label == "dog"
+        ? merge(body.detections[i], {"label": body.breeds[i]})
+        : body.detections[i])
+  }
+```
+
+### Two things to know
+
+- **JSON numbers are doubles.** Comparisons with integers work (`body.count > 1`), but arithmetic does not mix types: `body.count + 1` is an error. Write `body.count + 1.0`, or `int(body.count) + 1`.
+- **Reading a field that does not exist is an error**, not an empty value. Test with `has(body.field)`, or give a default with `body.?field.orValue(0)`.
+
+### Errors and limits
+
+Every expression is checked when the application starts: a syntax error, an unknown function or variable, or arguments of the wrong type stop it. Field names inside `body` cannot be checked then, as the body is only known at run time.
+
+An expression that fails for an event (a missing field, a value of the wrong type) makes that event an error with status **422**; the message names the node and the expression. See [Error handling](#error-handling).
+
+An expression cannot run for ever. It stops when the event's deadline passes (status 504) and when it exceeds its cost limit (status 422). Cost is CEL's measure of work, about one unit per operation and per element visited; the default limit is 1,000,000 per expression and event. It is set for the whole graph:
+
+```yaml
+expressions:
+  cost_limit: 5000000
+```
+
+### From templates to expressions
+
+| Template | Expression |
+|---|---|
+| `{{ . \| jp "$.image_b64" \| json }}` | `body.image_b64` |
+| `{{ . \| jp "$.items[*].name" \| json }}` | `body.items.map(i, i.name)` (always a list; `jp` returns a single match unwrapped) |
+| `{{ . \| base64encode }}` | `base64.encode(body)` for a binary body |
+| `{{ . \| raw }}` | `body` (bytes pass through unchanged) |
+| A field that may be missing (`jp` gives an empty list) | `body.?field.orValue([])` |
+
+Two examples exist in both forms: `examples/label_replacement` and `examples/detections_consensus` have a `pipeline.yaml` with templates and a `pipeline-expr.yaml` with expressions.
 
 ## Template Processing
 
@@ -856,7 +1013,7 @@ What happens next depends on the execution mode:
 
 - **Asynchronous** (an `output`/`outputs` section is present): error events go to the error sink only and never reach the outputs.
 - **Synchronous** (request/reply, no output): the caller is told immediately.
-  - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
+  - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout, `422` when an [expression](#expressions) could not be evaluated on the event — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
   - A node whose [circuit breaker](#circuit-breaker) is open reports status 503 without calling its service.
   - WebSocket source: the client receives a text message `{"status": <code>, "error": <message or the service's JSON error>}`.
 
@@ -874,6 +1031,9 @@ flow:           # Processing flow
   type: string  # Node type ("sequence", "ensemble", "switch", "service")
   name: string  # Optional name
   # ... additional node config
+
+expressions:    # Optional settings of the graph's expressions
+  cost_limit: int  # Cost one expression may reach for one event (default 1000000)
 
 output:         # Optional output sink
   kind: string  # Sink type

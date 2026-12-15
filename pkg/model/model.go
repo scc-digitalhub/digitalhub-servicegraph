@@ -39,6 +39,7 @@ type MergeMode string
 const (
 	MergeModeConcat         MergeMode = "concat"
 	MergeModeConcatTemplate MergeMode = "concat_template"
+	MergeModeExpr           MergeMode = "expr"
 )
 
 // QueueSpec configures the queue on the edge entering a node.
@@ -58,6 +59,9 @@ type Node struct {
 	Nodes     []Node     `json:"nodes,omitempty"`
 	Config    NodeConfig `json:"config,omitempty"`
 	Condition string     `json:"condition,omitempty"`
+	// When is the condition of a switch branch as a CEL expression (see
+	// package expr). A branch has a Condition (JSONPath) or a When, not both.
+	When string `json:"when,omitempty"`
 	// Queue, when set, puts a bounded queue in front of the node.
 	Queue               *QueueSpec `json:"queue,omitempty"`
 	conditionExpression *jp.Expr
@@ -126,4 +130,15 @@ type Graph struct {
 	Output  *OutputSpec   `json:"output,omitempty"`
 	Outputs []OutputEntry `json:"outputs,omitempty"`
 	Error   *OutputSpec   `json:"error,omitempty"`
+	// Expressions holds the settings of the graph's CEL expressions.
+	Expressions *ExpressionSettings `json:"expressions,omitempty"`
+}
+
+// ExpressionSettings configures the evaluation of the CEL expressions of a
+// graph (see package expr).
+type ExpressionSettings struct {
+	// CostLimit is the evaluation cost one expression may reach for one
+	// event before it is stopped and the event fails. 0 (default) uses
+	// expr.DefaultCostLimit.
+	CostLimit int64 `json:"cost_limit,omitempty"`
 }
