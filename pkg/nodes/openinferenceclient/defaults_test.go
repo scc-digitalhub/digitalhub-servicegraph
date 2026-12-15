@@ -14,8 +14,10 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	pb "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/proto/inference/v2"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	"net"
 )
 
 func minimalSpec() map[string]any {
@@ -235,5 +237,55 @@ func TestParams_SentOverGRPCAndREST(t *testing.T) {
 	spec["params"] = map[string]any{"bad": []any{1.0}}
 	if _, err := parseConfiguration(spec); err == nil {
 		t.Error("a list parameter must be rejected at start-up")
+	}
+}
+
+// unavailableServer fails every call with a retryable error.
+type unavailableServer struct {
+	pb.UnimplementedGRPCInferenceServiceServer
+}
+
+func (unavailableServer) ModelInfer(context.Context, *pb.ModelInferRequest) (*pb.ModelInferResponse, error) {
+	return nil, grpcstatus.Error(codes.Unavailable, "warming up")
+}
+
+// The wait between retries ends when the event's context does; it used to
+// sleep through it (a 7 s stall was measured after the caller had gone).
+func TestRetryBackoffStopsWhenTheCallerGoes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pb.RegisterGRPCInferenceServiceServer(server, unavailableServer{})
+	go func() { _ = server.Serve(ln) }()
+	defer server.Stop()
+
+	spec := minimalSpec()
+	spec["protocol"] = "grpc"
+	spec["address"] = ln.Addr().String()
+	spec["max_retries"] = 5
+	spec["retry_backoff_ms"] = 3000
+	conf, err := parseConfiguration(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := newConnection(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	oic := newFlow(*conf, shared)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ev, _ := streams.NewGenericEvent(ctx, []byte{0, 0, 0, 0}, "", "", nil, nil, 200)
+	start := time.Now()
+	result, _ := oic.inferCall(ev)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("the call took %s: the backoff ignored the cancelled context", elapsed)
+	}
+	if !streams.IsError(result) {
+		t.Fatalf("expected an error event, got status %d", result.GetStatus())
 	}
 }

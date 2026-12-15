@@ -755,22 +755,59 @@ func ConvertElement(elem any, dataType string) ([]byte, error) {
 	if !ok {
 		return nil, mismatch("a number")
 	}
+	// integer checks that f is a whole number within [lo, hi]; a value out of
+	// range used to wrap silently (UINT8 300 became 44).
+	integer := func(lo, hi float64) error {
+		if f != math.Trunc(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("tensor: %v is not an integer, as data type %s requires", f, dataType)
+		}
+		if f < lo || f > hi {
+			return fmt.Errorf("tensor: %v is out of range for data type %s", f, dataType)
+		}
+		return nil
+	}
 	switch strings.ToUpper(dataType) {
 	case "UINT8":
+		if err := integer(0, math.MaxUint8); err != nil {
+			return nil, err
+		}
 		return []byte{byte(f)}, nil
 	case "INT8":
+		if err := integer(math.MinInt8, math.MaxInt8); err != nil {
+			return nil, err
+		}
 		return []byte{byte(int8(f))}, nil
 	case "UINT16":
+		if err := integer(0, math.MaxUint16); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint16(nil, uint16(f)), nil
 	case "INT16":
+		if err := integer(math.MinInt16, math.MaxInt16); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint16(nil, uint16(int16(f))), nil
 	case "UINT32":
+		if err := integer(0, math.MaxUint32); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint32(nil, uint32(f)), nil
 	case "INT32":
+		if err := integer(math.MinInt32, math.MaxInt32); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint32(nil, uint32(int32(f))), nil
 	case "UINT64":
+		// float64 holds integers exactly up to 2^53; larger JSON numbers
+		// have already lost precision when they were decoded.
+		if err := integer(0, 1<<64-1); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint64(nil, uint64(f)), nil
 	case "INT64":
+		if err := integer(math.MinInt64, math.MaxInt64); err != nil {
+			return nil, err
+		}
 		return binary.LittleEndian.AppendUint64(nil, uint64(int64(f))), nil
 	case "FP16":
 		return binary.LittleEndian.AppendUint16(nil, float32ToFloat16(float32(f))), nil

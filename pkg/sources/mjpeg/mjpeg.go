@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -30,6 +31,8 @@ type MJPEGSource struct {
 	logger    *slog.Logger
 	input     chan any
 	connected atomic.Bool
+	// sessionFrames counts the frames delivered by the current connection.
+	sessionFrames atomic.Int64
 }
 
 // NewMJPEGSource creates a new MJPEG source with the given configuration
@@ -77,7 +80,7 @@ func (s *MJPEGSource) StartAsync(ctx context.Context, factory sources.FlowFactor
 
 	// run is the only producer and has returned: the input can be closed.
 	close(input)
-	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	sources.WaitDrained(flowDone, sources.DrainRemaining(ctx), s.logger)
 	return runErr
 }
 
@@ -94,7 +97,7 @@ func (s *MJPEGSource) run(ctx context.Context, output chan any) error {
 	attempt := 0
 
 	for {
-		start := time.Now()
+		s.sessionFrames.Store(0)
 		err := s.streamFrames(ctx, output)
 		if ctx.Err() != nil {
 			s.logger.Info("Stopping: stream closed")
@@ -105,9 +108,11 @@ func (s *MJPEGSource) run(ctx context.Context, output chan any) error {
 			s.logger.Info("MJPEG stream ended cleanly")
 			return nil
 		}
-		// A session that lasted clearly connected successfully: a later
-		// failure starts a new series of attempts.
-		if time.Since(start) > initialBackoff {
+		// A session that delivered frames was a working connection: a later
+		// failure starts a new series of attempts. How long the session
+		// lasted says nothing - a camera that accepts the connection and
+		// then sends nothing keeps every attempt open for read_timeout.
+		if s.sessionFrames.Load() > 0 {
 			attempt = 0
 			backoff = initialBackoff
 		}
@@ -237,18 +242,30 @@ func (wd *readWatchdog) expired() bool {
 }
 
 func (s *MJPEGSource) extractBoundary(contentType string) string {
-	// Look for "boundary=" and return the token after it
-	// Handle formats like: multipart/x-mixed-replace; boundary=--myboundary
-	parts := strings.Split(contentType, "boundary=")
-	if len(parts) < 2 {
-		return ""
+	return extractBoundary(contentType)
+}
+
+// extractBoundary returns the multipart boundary of a Content-Type such as
+// `multipart/x-mixed-replace; boundary=frame; charset=utf-8`, without the
+// leading "--" some cameras include in it, or "" if there is none.
+func extractBoundary(contentType string) string {
+	var b string
+	if _, params, err := mime.ParseMediaType(contentType); err == nil {
+		b = params["boundary"]
+	} else {
+		// Some cameras send values mime rejects (an unquoted boundary with
+		// characters that need quoting): read the parameter by hand,
+		// stopping at the next parameter.
+		for _, part := range strings.Split(contentType, ";") {
+			name, value, found := strings.Cut(strings.TrimSpace(part), "=")
+			if found && strings.EqualFold(strings.TrimSpace(name), "boundary") {
+				b = strings.Trim(strings.TrimSpace(value), "\"'")
+				break
+			}
+		}
 	}
-	b := strings.TrimSpace(parts[1])
-	// Trim possible surrounding quotes
-	b = strings.Trim(b, "\"'")
-	// If boundary starts with two dashes, strip them for multipart.Reader
-	b = strings.TrimPrefix(b, "--")
-	return b
+	// multipart.Reader expects the boundary without the leading dashes.
+	return strings.TrimPrefix(b, "--")
 }
 
 // processMultipartStream reads and processes the multipart MJPEG stream
@@ -294,6 +311,7 @@ func (s *MJPEGSource) processMultipartStream(ctx context.Context, body io.Reader
 			event := NewMJPEGEvent(context.WithoutCancel(ctx), frameData, frameNum, s.Conf.URL)
 			select {
 			case output <- event:
+				s.sessionFrames.Add(1)
 			case <-ctx.Done():
 				return ctx.Err()
 			}

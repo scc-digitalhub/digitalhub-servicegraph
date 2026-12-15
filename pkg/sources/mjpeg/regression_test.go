@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -68,5 +70,77 @@ func TestStreamFrames_ReadTimeoutOnStalledStream(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("stalled stream was not detected")
+	}
+}
+
+// max_retries must take effect against a camera that accepts the connection
+// and then sends nothing. Every such attempt lasts read_timeout, longer than
+// the backoff, and the retry counter used to be reset after any attempt that
+// lasted longer than the backoff, so the source retried for ever.
+func TestStartAsync_GivesUpOnHangingCamera(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // never a frame
+	}))
+	defer srv.Close()
+
+	conf := NewConfiguration(srv.URL, 1, 1) // read_timeout: 1 s
+	conf.MaxRetries = 2
+	conf.RetryBackoffMs = 20
+	src := NewMJPEGSource(conf)
+
+	done := make(chan error, 1)
+	go func() { done <- src.StartAsync(context.Background(), &testFactory{}, newDiscardSink()) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "giving up after 2") {
+			t.Fatalf("expected the source to give up, got %v", err)
+		}
+		if attempts.Load() != 3 {
+			t.Errorf("expected 3 attempts (1 + 2 retries), got %d", attempts.Load())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the source is still retrying after %d attempts", attempts.Load())
+	}
+}
+
+// discardSink accepts and drops everything.
+type discardSink struct {
+	in   chan any
+	done chan struct{}
+}
+
+func newDiscardSink() *discardSink {
+	s := &discardSink{in: make(chan any), done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for range s.in {
+		}
+	}()
+	return s
+}
+
+func (s *discardSink) In() chan<- any   { return s.in }
+func (s *discardSink) AwaitCompletion() { <-s.done }
+
+// The boundary is read as a parameter, so other parameters after it (or a
+// quoted value) no longer end up inside it.
+func TestExtractBoundary(t *testing.T) {
+	for contentType, want := range map[string]string{
+		"multipart/x-mixed-replace; boundary=frame":                     "frame",
+		"multipart/x-mixed-replace; boundary=frame; charset=utf-8":      "frame",
+		"multipart/x-mixed-replace;boundary=--myboundary;q=1":           "myboundary",
+		`multipart/x-mixed-replace; boundary="my frame"; charset=utf-8`: "my frame",
+		"multipart/x-mixed-replace; charset=utf-8; boundary=frame":      "frame",
+		"multipart/x-mixed-replace; boundary=a:b/c; x=1":                "a:b/c",
+		"image/jpeg": "",
+	} {
+		if got := extractBoundary(contentType); got != want {
+			t.Errorf("extractBoundary(%q) = %q, want %q", contentType, got, want)
+		}
 	}
 }

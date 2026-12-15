@@ -212,13 +212,56 @@ Not upgraded:
 
 Regression tests: `pkg/app/params_test.go` (an HTTP service and a gRPC inference server receiving the values), `pkg/util/util_test.go`, `pkg/nodes/openinferenceclient/defaults_test.go`.
 
+## Pull request review fixes (15 December 2026)
+
+Findings of the review of the hardening branch. Each fix has a regression test (or, where noted, a check against real software); for most of them the test was also run against the code before the fix and failed.
+
+High:
+
+- [x] The README lost about 300 lines (Operations, environment-variable interpolation, strict validation, Quick Start, Designer) in the commit that added the examples' READMEs: a search for the heading `## Examples` also matched `### Examples`. Restored; the README now differs from the version before that commit only by the intended additions.
+- [x] The circuit breaker never opened for a service that hangs: the HTTP source's request context, not its `process_timeout` deadline, travelled with the event, so the node saw "cancelled" and recorded nothing. The event now carries the deadline; a call cut short by the request's deadline counts as a failure, a cancelled one as abandoned (`resilience.Breaker.RecordOutcome`), in the HTTP and OpenInference nodes. Events whose deadline passed before the node are not sent.
+- [x] Ensemble: a late result whose event had dropped out of the memory of resolved events was attached to whichever event was waiting. Results that descend from an admitted event, or come from a branch seen to carry IDs through, are now matched by ID only.
+- [x] Ensemble: in a branch matched by arrival order (WebSocket node), one join timeout shifted every later pairing by one. The ensemble now counts the results each such branch still owes to resolved events and discards them when they arrive.
+- [x] Ensemble: `fail_fast` waited for the slowest branch (for ever without `join_timeout_ms`). The first failure now resolves the event at once.
+- [x] Queues with a drop policy accepted error events without limit. Error events keep priority over ordinary events, but a queue full of them drops them like any other; the size is never exceeded.
+- [x] The WebSocket node never finished when its input closed during a reconnection, leaking the session and holding shutdown for its full timeout. Ending the input now stops reconnection. Its replies also no longer carry the session's context, which ends with the session and would make the next node refuse them.
+- [x] HTTP source in request/reply mode: a pipeline producing more than two results per request left that request's flow blocked for ever. Results after the first are now discarded.
+
+Medium:
+
+- [x] MJPEG and RTSP `max_retries` never took effect against a server that accepts connections and sends nothing: the retry counter was reset after any attempt longer than the backoff. It is now reset only after a session that delivered data.
+- [x] `SHUTDOWN_TIMEOUT` applied to each phase of the stop separately, and flushing the error sink had no limit. It is now one budget for the whole stop, starting at the signal (`sources.DrainDeadline`).
+- [x] An App could not be run a second time (every request answered 502). The shared node resources are built per run.
+- [x] The WebSocket sink lost the first message after the peer dropped the connection. It now reconnects before writing once its reader has seen the connection end. A message written in the instant of the drop can still be lost (no delivery acknowledgement in WebSocket); documented.
+- [x] The OpenInference retry backoff slept through cancellation (23 s measured in the test). It now ends with the event's context.
+- [x] The WebSocket source had no message size limit: `max_message_size` (default 10 MB) closes the connection with 1009.
+- [x] WebSocket source shutdown race: a connection completing its handshake during shutdown could write to the closed output (send on a closed channel). Connections are now admitted, and counted, under the same lock that marks the source as stopping. Not reproduced, fixed by construction, with a unit test for the admission rule.
+
+Found on main as well:
+
+- [x] RTSP H.264 produced no frames: the decoder was closed when the track was set up, before playback. Verified with OpenH264 and a real H.264 stream from go2rtc: 0 frames before, 25 after, decoding to the right picture.
+- [x] G.711 audio came out big-endian while LPCM came out little-endian, both labelled `audio/L16`. All audio is now little-endian, labelled `audio/pcm` with `X-Audio-Byte-Order: little-endian` (`audio/L16` means big-endian). Measured on real streams: go2rtc LPCM, standard L16 and µ-law all come out little-endian.
+- [x] `max_input_size` silently truncated the body: now 413.
+- [x] MJPEG boundary parsing broke when the Content-Type had other parameters; it is now parsed as a MIME parameter.
+
+Low:
+
+- [x] Prometheus counters are process-wide: the circuit breaker state is reset when a node is created, and the metrics tests compare deltas (they pass with `-count=2`).
+- [x] Tests no longer call `require` from goroutines they start; two lifecycle tests wait for events instead of sleeping; the readiness test checks the 503 while draining.
+- [x] `/ready` could report "ready" after a stop requested during start-up.
+- [x] The ensemble logged a warning for every event resolved by the pending limit; it now logs a summary at most every 10 s.
+- [x] Bodies were never recorded in traces when the content type had parameters (`application/json; charset=utf-8`).
+- [x] The span of an asynchronous HTTP event was never ended on the 400, 413 and 504 paths.
+- [x] Integer tensor values out of range wrapped silently (UINT8 300 became 44); they are now errors, as are fractional values.
+- [x] `.gitignore` ignores the binaries built in the repository root (`/digitalhub-servicegraph`, `/servicegraph`).
+
 ## Phase 5 — Security and expressiveness
 
 Scheduled by demand.
 
 - [ ] TLS and authentication on sources; TLS, credentials and metadata on the HTTP, WebSocket and gRPC clients.
 - [ ] WebSocket source origin check.
-- [ ] Reject oversized HTTP requests with 413 instead of truncating them at `max_input_size`.
+- [x] Reject oversized HTTP requests with 413 instead of truncating them at `max_input_size` (done with the pull request review fixes).
 - [ ] Expose the existing filter, batch, window and throttle operators as YAML node types.
 - [ ] Graphs beyond a tree: named edges, multiple inputs.
 - [ ] Release image variant with H.264 support for the RTSP source.

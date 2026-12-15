@@ -7,6 +7,7 @@ package util
 import (
 	"context"
 	"errors"
+	"mime"
 	"os"
 	"strconv"
 
@@ -162,8 +163,18 @@ func addAttrToSpan(ctx context.Context, body []byte, contentType string, attribu
 	}
 }
 
+// isTextContentType reports whether a body of this content type is text that
+// can be recorded in a span. Parameters (charset and so on) are ignored.
 func isTextContentType(contentType string) bool {
-	return contentType == "text/plain" || contentType == "application/json" || contentType == "application/xml" || contentType == "application/x-www-form-urlencoded"
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch mediaType {
+	case "text/plain", "application/json", "application/xml", "application/x-www-form-urlencoded":
+		return true
+	}
+	return false
 }
 
 func newPropagator() propagation.TextMapPropagator {

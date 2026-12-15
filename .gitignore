@@ -36,3 +36,7 @@ go.work.sum
 # .vscode/
 
 output/
+
+# Service Graph binaries built in the repository root (go build, make build)
+/digitalhub-servicegraph
+/servicegraph

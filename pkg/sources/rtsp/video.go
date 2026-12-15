@@ -76,7 +76,7 @@ func isDynamicMJPEG(forma format.Format) bool {
 // callback that emits RTSPVideoEvents, and calls c.Setup on the media.
 // It returns an error if no supported video format is present in the stream.
 func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Client,
-	desc *description.Session, output chan<- any, logger *slog.Logger) error {
+	desc *description.Session, output chan<- any, logger *slog.Logger) (release func(), err error) {
 
 	var medi *description.Media
 	// mjpegFmt is the format MJPEG packets are received on: *format.MJPEG, or
@@ -99,11 +99,11 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 	}
 
 	if medi == nil {
-		return fmt.Errorf("no supported video format found in RTSP stream (supported: mjpeg, h264)")
+		return release, fmt.Errorf("no supported video format found in RTSP stream (supported: mjpeg, h264)")
 	}
 
 	if _, err := c.Setup(desc.BaseURL, medi, 0, 0); err != nil {
-		return fmt.Errorf("setting up media track: %w", err)
+		return release, fmt.Errorf("setting up media track: %w", err)
 	}
 
 	var frameNum int64
@@ -113,7 +113,7 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 		// the stream uses.
 		mjpegDec := &rtpmjpeg.Decoder{}
 		if err := mjpegDec.Init(); err != nil {
-			return err
+			return release, err
 		}
 
 		c.OnPacketRTP(medi, mjpegFmt, func(pkt *rtp.Packet) {
@@ -146,12 +146,16 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 		var h264SeenIDR bool
 		h264Decoder, err := h264.NewOpenH264Decoder()
 		if err != nil {
-			return err
+			return release, err
 		}
-		defer h264Decoder.Close()
+		// The decoder is used by the packet callbacks for the whole session:
+		// the caller releases it once the client has stopped (it used to be
+		// closed here, before playback even started, so H.264 streams
+		// produced no frames).
+		release = func() { h264Decoder.Close() }
 		depacketizer, err := h264Fmt.CreateDecoder()
 		if err != nil {
-			return err
+			return release, err
 		}
 
 		// feed SPS/PPS to decoder
@@ -210,7 +214,7 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 		codec = "mjpeg"
 	}
 	logger.Info("Video track set up", slog.String("codec", codec))
-	return nil
+	return release, nil
 }
 
 // EncodeFrameToJPEG converts a YUV frame to JPEG format with the specified quality

@@ -309,3 +309,174 @@ func TestParseEnsembleSpec(t *testing.T) {
 		}
 	}
 }
+
+// manualBranch is a branch whose results the test emits by hand: every input
+// is recorded, and nothing comes out until the test sends it.
+type manualBranch struct {
+	in, out *flow.PassThrough
+	inputs  chan streams.Event
+}
+
+func newManualBranch() *manualBranch {
+	b := &manualBranch{in: flow.NewPassThrough(), out: flow.NewPassThrough(), inputs: make(chan streams.Event, 4096)}
+	go func() {
+		for v := range b.in.Out() {
+			b.inputs <- v.(streams.Event)
+		}
+	}()
+	return b
+}
+
+func (b *manualBranch) emit(v any) { b.out.In() <- v }
+
+// attach feeds the ensemble branch into the manual branch and returns the
+// manual branch's output, to be passed to Join.
+func (b *manualBranch) attach(branchInput streams.Flow) streams.Flow {
+	branchInput.Via(b.in)
+	return b.out
+}
+
+func expectResult(t *testing.T, out streams.Flow, timeout time.Duration) streams.Event {
+	t.Helper()
+	select {
+	case v := <-out.Out():
+		return v.(streams.Event)
+	case <-time.After(timeout):
+		t.Fatal("no result from the ensemble")
+		return nil
+	}
+}
+
+// A result whose event was resolved so long ago that the ensemble no longer
+// remembers it must be discarded, not attached to whichever event is
+// waiting.
+func TestEnsemble_ForgottenLateResultIsDiscarded(t *testing.T) {
+	in := make(chan any)
+	// A small max_pending gives the smallest memory of resolved events (1024).
+	spec, _ := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat", "join_timeout_ms": 50, "max_pending": 10})
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, spec.MergeFunction(), spec, []string{"a", "b"})
+	manual := newManualBranch()
+	joined := ens.Join(ens.Branch(0).Via(branch(1, tag("a"))), manual.attach(ens.Branch(1)))
+
+	late := textEvent("late")
+	in <- late
+	<-manual.inputs // branch b holds on to it
+	if r := expectResult(t, joined, 2*time.Second); r.GetID() != late.GetID() || r.GetStatus() != 504 {
+		t.Fatalf("expected the join timeout for the first event, got %d %s", r.GetStatus(), r.GetBody())
+	}
+
+	// Many events later the ensemble has forgotten the first one.
+	for i := 0; i < 1100; i++ {
+		ev := textEvent(fmt.Sprint(i))
+		in <- ev
+		manual.emit(mustDerive(<-manual.inputs, "b"+fmt.Sprint(i)+";"))
+		expectResult(t, joined, 2*time.Second)
+	}
+
+	waiting := textEvent("next")
+	in <- waiting
+	<-manual.inputs
+	manual.emit(mustDerive(late, "bLATE;")) // the result of the very first event
+	r := expectResult(t, joined, 2*time.Second)
+	if r.GetID() != waiting.GetID() || strings.Contains(string(r.GetBody()), "LATE") {
+		t.Fatalf("the forgotten late result was merged into another event: %s", r.GetBody())
+	}
+	close(in)
+}
+
+func mustDerive(parent streams.Event, body string) streams.Event {
+	ev, _ := streams.Derive(parent).WithBody([]byte(body)).WithHeaders(map[string]string{"Content-Type": "text/plain"}).Build()
+	return ev
+}
+
+// A branch matched by arrival order (its results carry no event ID, like
+// those of a WebSocket node) must stay aligned after a join timeout: the late
+// result of the timed-out event used to be paired with the next event, and
+// every later pairing was shifted by one.
+func TestEnsemble_ArrivalOrderBranchStaysAlignedAfterTimeout(t *testing.T) {
+	in := make(chan any)
+	spec, _ := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat", "join_timeout_ms": 50})
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, spec.MergeFunction(), spec, []string{"a", "b"})
+	manual := newManualBranch()
+	joined := ens.Join(ens.Branch(0).Via(branch(1, tag("a"))), manual.attach(ens.Branch(1)))
+
+	anonymous := func(body string) streams.Event { // a result that is not derived from its input
+		ev, _ := streams.NewGenericEvent(context.Background(), []byte(body), "", "", map[string]string{"Content-Type": "text/plain"}, nil, 200)
+		return ev
+	}
+
+	first := textEvent("1")
+	in <- first
+	<-manual.inputs
+	if r := expectResult(t, joined, 2*time.Second); r.GetID() != first.GetID() || r.GetStatus() != 504 {
+		t.Fatalf("expected the join timeout for event 1, got %d %s", r.GetStatus(), r.GetBody())
+	}
+	manual.emit(anonymous("b1;")) // event 1's result, too late
+
+	for _, n := range []string{"2", "3"} {
+		ev := textEvent(n)
+		in <- ev
+		<-manual.inputs
+		manual.emit(anonymous("b" + n + ";"))
+		r := expectResult(t, joined, 2*time.Second)
+		if want := "a" + n + ";b" + n + ";"; r.GetID() != ev.GetID() || string(r.GetBody()) != want {
+			t.Fatalf("event %s: got %q, want %q", n, r.GetBody(), want)
+		}
+	}
+	close(in)
+}
+
+// With fail_fast, a failed branch fails the event at once; it used to wait
+// for the slowest branch (and, with no join timeout, for ever).
+func TestEnsemble_FailFastDoesNotWaitForOtherBranches(t *testing.T) {
+	in := make(chan any)
+	spec, _ := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat"}) // no join timeout
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, spec.MergeFunction(), spec, []string{"a", "b"})
+	manual := newManualBranch()
+	failing := branch(1, func(streams.Event) (string, int, bool) { return "unavailable", 503, false })
+	joined := ens.Join(ens.Branch(0).Via(failing), manual.attach(ens.Branch(1)))
+
+	ev := textEvent("x")
+	in <- ev
+	<-manual.inputs // branch b never answers
+	r := expectResult(t, joined, time.Second)
+	if r.GetID() != ev.GetID() || r.GetStatus() != 503 {
+		t.Fatalf("expected the branch error at once, got %d %s", r.GetStatus(), r.GetBody())
+	}
+
+	// b's answer, when it comes, is discarded as late.
+	manual.emit(mustDerive(ev, "b;"))
+	next := textEvent("y")
+	in <- next
+	<-manual.inputs
+	manual.emit(mustDerive(next, "by;"))
+	if r := expectResult(t, joined, time.Second); r.GetID() != next.GetID() || r.GetStatus() != 503 {
+		t.Fatalf("unexpected result for the next event: %d %s", r.GetStatus(), r.GetBody())
+	}
+	close(in)
+}
+
+// An error event passed through an arrival-order branch keeps its ID; that
+// must not make the ensemble discard the branch's later results.
+func TestEnsemble_PassedThroughErrorKeepsArrivalOrderMatching(t *testing.T) {
+	in := make(chan any)
+	spec, _ := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat", "on_error": "partial"})
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, spec.MergeFunction(), spec, []string{"a", "b"})
+	manual := newManualBranch()
+	joined := ens.Join(ens.Branch(0).Via(branch(1, tag("a"))), manual.attach(ens.Branch(1)))
+
+	failed := streams.NewErrorEventFrom(textEvent("x"), errors.New("upstream failure"), 502)
+	in <- failed
+	manual.emit(<-manual.inputs) // passed through unchanged, as nodes do with errors
+	expectResult(t, joined, time.Second)
+
+	ev := textEvent("2")
+	in <- ev
+	<-manual.inputs
+	fresh, _ := streams.NewGenericEvent(context.Background(), []byte("b2;"), "", "", map[string]string{"Content-Type": "text/plain"}, nil, 200)
+	manual.emit(fresh)
+	if r := expectResult(t, joined, time.Second); string(r.GetBody()) != "a2;b2;" {
+		t.Fatalf("the arrival-order result was not merged: %q", r.GetBody())
+	}
+	close(in)
+}

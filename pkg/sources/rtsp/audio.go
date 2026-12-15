@@ -58,7 +58,12 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 	}
 }
 
-func (e *RTSPAudioEvent) GetContentType() string      { return "audio/L16" }
+// AudioContentType is the content type of audio events: raw signed 16-bit
+// PCM in little-endian byte order, whatever the stream's codec. (It is not
+// audio/L16, which by definition is big-endian.)
+const AudioContentType = "audio/pcm"
+
+func (e *RTSPAudioEvent) GetContentType() string      { return AudioContentType }
 func (e *RTSPAudioEvent) GetBody() []byte             { return e.audioData }
 func (e *RTSPAudioEvent) GetTimestamp() time.Time     { return e.timestamp }
 func (e *RTSPAudioEvent) GetContext() context.Context { return e.ctx }
@@ -66,7 +71,8 @@ func (e *RTSPAudioEvent) GetURL() string              { return e.url }
 
 func (e *RTSPAudioEvent) GetHeaders() map[string]string {
 	return map[string]string{
-		"Content-Type":        "audio/L16",
+		"Content-Type":        AudioContentType,
+		"X-Audio-Byte-Order":  "little-endian",
 		"X-Source-URL":        e.url,
 		"X-Audio-Codec":       e.codec,
 		"X-Audio-Sample-Rate": fmt.Sprintf("%d", e.sampleRate),

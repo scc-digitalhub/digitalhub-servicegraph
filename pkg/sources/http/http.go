@@ -102,7 +102,7 @@ func (s *HTTPSource) serve(ctx context.Context, factory sources.FlowFactory, han
 		s.ready.Store(false)
 		s.logger.Info("Stopping: no new requests are accepted, waiting for the requests in progress")
 
-		shutCtx, cancel := context.WithTimeout(context.Background(), sources.DrainTimeout(ctx))
+		shutCtx, cancel := context.WithDeadline(context.Background(), sources.DrainDeadline(ctx))
 		defer cancel()
 
 		// Gracefully shutdown the server
@@ -180,10 +180,13 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	inputChan := make(chan any)
 	outputChan := make(chan any, 1)
 
-	// Read request event
-	event, err := NewHTTPEvent(r, s.Conf.MaxInputSize)
+	// Read request event. Its context carries the processing deadline, so
+	// the services called for it are given up on when process_timeout
+	// expires, and a node's circuit breaker counts that as the service's
+	// failure.
+	event, err := NewHTTPEventAsync(ctx, r, s.Conf.MaxInputSize)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Failed to read request body")
+		writeReadError(w, err, s.Conf.MaxInputSize)
 		return
 	}
 
@@ -197,8 +200,14 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "The pipeline could not be started: "+err.Error())
 		return
 	}
-	// Ensure the per-request flow terminates
-	defer close(inputChan)
+	// When the handler returns the request is over: closing the input lets
+	// the per-request flow finish, and whatever it still produces (results
+	// after the first, a result that arrives after a timeout) is discarded,
+	// so the flow is never left blocked on a reply nobody reads.
+	defer func() {
+		close(inputChan)
+		go discardReplies(outputChan)
+	}()
 	// Give the event its ID now (rather than when it enters the flow) so every
 	// reply, including a timeout, can tell the caller which event it was.
 	streams.Admit(event)
@@ -226,6 +235,23 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 	case <-ctx.Done():
 		writeError(w, http.StatusGatewayTimeout, "Processing timeout")
 	}
+}
+
+// discardReplies consumes a request's remaining results until its flow closes
+// the channel. Only the first result of a request is returned to the caller.
+func discardReplies(replies <-chan any) {
+	for range replies {
+	}
+}
+
+// writeReadError answers a request whose body could not be read.
+func writeReadError(w http.ResponseWriter, err error, limit int64) {
+	if errors.Is(err, ErrBodyTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("Request body is larger than the limit of %d bytes", limit))
+		return
+	}
+	writeError(w, http.StatusBadRequest, "Failed to read request body")
 }
 
 // writeError replies with the given status and a JSON body {"error": "<msg>"},
@@ -312,7 +338,7 @@ func (s *HTTPSource) StartAsync(ctx context.Context, factory sources.FlowFactory
 		return err
 	}
 	close(input)
-	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	sources.WaitDrained(flowDone, sources.DrainRemaining(ctx), s.logger)
 	return err
 }
 
@@ -332,12 +358,13 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	// carries one) and is ended when the event leaves the flow.
 	parent := otel.GetTextMapPropagator().Extract(context.Background(), propagation.HeaderCarrier(r.Header))
 	tracer := otel.GetTracerProvider().Tracer("servicegraph/source/http")
-	spanCtx, _ := tracer.Start(parent, "HTTPSourceAsync")
+	spanCtx, span := tracer.Start(parent, "HTTPSourceAsync")
 
 	// Read request event
 	event, err := NewHTTPEventAsync(spanCtx, r, s.Conf.MaxInputSize)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Failed to read request body")
+		span.End() // the event never enters the flow, which would end it
+		writeReadError(w, err, s.Conf.MaxInputSize)
 		return
 	}
 
@@ -351,6 +378,7 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 	select {
 	case s.input <- event:
 	case <-ctx.Done():
+		span.End() // the event never enters the flow, which would end it
 		writeError(w, http.StatusGatewayTimeout, "Processing timeout")
 		return
 	}

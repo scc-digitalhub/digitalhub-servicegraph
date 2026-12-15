@@ -7,6 +7,7 @@ package sources
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -63,25 +64,60 @@ type OutputRequirer interface {
 	RequiresOutput() bool
 }
 
-// DefaultDrainTimeout is how long a stopping source waits for the events it
-// already accepted when the context carries no other value.
+// DefaultDrainTimeout is how long stopping may take when the context carries
+// no other value.
 const DefaultDrainTimeout = 10 * time.Second
 
-type drainTimeoutKey struct{}
+type drainBudgetKey struct{}
 
-// WithDrainTimeout returns a context that tells sources how long they may
-// take to drain when they are stopped.
-func WithDrainTimeout(ctx context.Context, timeout time.Duration) context.Context {
-	return context.WithValue(ctx, drainTimeoutKey{}, timeout)
+// drainBudget is the time allowed for stopping as a whole. Its clock starts
+// once, at the first call of DrainDeadline - which the application makes as
+// soon as the stop is requested - and every phase of the stop (closing the
+// listener, draining the flow, flushing sinks) uses what remains.
+type drainBudget struct {
+	timeout  time.Duration
+	once     sync.Once
+	deadline time.Time
 }
 
-// DrainTimeout returns the drain timeout carried by ctx, or
+// WithDrainTimeout returns a context that tells sources how long stopping
+// may take in total.
+func WithDrainTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, drainBudgetKey{}, &drainBudget{timeout: timeout})
+}
+
+// DrainTimeout returns the total time allowed for stopping, or
 // DefaultDrainTimeout.
 func DrainTimeout(ctx context.Context) time.Duration {
-	if timeout, ok := ctx.Value(drainTimeoutKey{}).(time.Duration); ok && timeout > 0 {
-		return timeout
+	if b, ok := ctx.Value(drainBudgetKey{}).(*drainBudget); ok && b.timeout > 0 {
+		return b.timeout
 	}
 	return DefaultDrainTimeout
+}
+
+// DrainDeadline returns the time by which stopping must be complete. The
+// first call fixes it (now plus the drain timeout); later calls return the
+// same time. Without a budget in ctx every call returns now plus
+// DefaultDrainTimeout.
+func DrainDeadline(ctx context.Context) time.Time {
+	b, ok := ctx.Value(drainBudgetKey{}).(*drainBudget)
+	if !ok {
+		return time.Now().Add(DefaultDrainTimeout)
+	}
+	b.once.Do(func() {
+		timeout := b.timeout
+		if timeout <= 0 {
+			timeout = DefaultDrainTimeout
+		}
+		b.deadline = time.Now().Add(timeout)
+	})
+	return b.deadline
+}
+
+// DrainRemaining returns what is left of the time allowed for stopping
+// (zero once it has run out).
+func DrainRemaining(ctx context.Context) time.Duration {
+	return max(time.Until(DrainDeadline(ctx)), 0)
 }
 
 // WaitDrained waits for a flow to finish after its source was closed, for at

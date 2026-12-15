@@ -93,16 +93,31 @@ func TestNewHTTPEvent_ReadBody(t *testing.T) {
 	}
 }
 
+// A body over max_input_size is rejected; it used to be cut short silently
+// and processed as if it were complete.
 func TestHandleHttp_BodyTooLarge(t *testing.T) {
-	// validate that NewHTTPEvent truncates body to MaxInputSize
-	longBody := "this body is too long"
-	req, _ := http.NewRequest("POST", "http://example.com", strings.NewReader(longBody))
-	ev, err := NewHTTPEvent(req, 5)
-	if err != nil {
-		t.Fatalf("expected no error reading body: %v", err)
+	req, _ := http.NewRequest("POST", "http://example.com", strings.NewReader("this body is too long"))
+	if _, err := NewHTTPEvent(req, 5); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge, got %v", err)
 	}
-	if len(ev.GetBody()) != 5 {
-		t.Fatalf("expected body to be truncated to 5 bytes, got %d", len(ev.GetBody()))
+	// Exactly at the limit is fine.
+	req, _ = http.NewRequest("POST", "http://example.com", strings.NewReader("12345"))
+	if ev, err := NewHTTPEvent(req, 5); err != nil || string(ev.GetBody()) != "12345" {
+		t.Fatalf("a body at the limit must be accepted: %v", err)
+	}
+
+	for name, handler := range map[string]func(*HTTPSource) http.HandlerFunc{
+		"sync":  func(s *HTTPSource) http.HandlerFunc { return s.handleHttp },
+		"async": func(s *HTTPSource) http.HandlerFunc { return s.handleHttpAsync },
+	} {
+		conf := NewConfiguration(0, 0, 0, 1, 5)
+		src := NewHTTPSource(conf)
+		src.factory = &echoFactory{}
+		w := httptest.NewRecorder()
+		handler(src)(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("this body is too long")))
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: expected 413, got %d %s", name, w.Code, w.Body.String())
+		}
 	}
 }
 
@@ -484,5 +499,43 @@ func TestValidate_PortTooLarge(t *testing.T) {
 	spec := model.InputSpec{Kind: "http", Spec: map[string]interface{}{"port": 70000}}
 	if err := proc.Validate(spec); err == nil {
 		t.Fatalf("expected validate to fail for port > 65535")
+	}
+}
+
+// multiFactory's flow answers every input with several results.
+type multiFactory struct {
+	results int
+	done    chan struct{}
+}
+
+func (f *multiFactory) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	go func() {
+		defer close(f.done)
+		for v := range source.Out() {
+			for i := 0; i < f.results; i++ {
+				sink.In() <- v
+			}
+		}
+		close(sink.In())
+	}()
+	return f.done, nil
+}
+
+// In request/reply mode only the first result is returned; the others used to
+// fill the reply channel and block the request's flow for ever.
+func TestHandleHttp_ExtraResultsDoNotBlockTheFlow(t *testing.T) {
+	src := NewHTTPSource(NewConfiguration(0, 0, 0, 5, 1024))
+	factory := &multiFactory{results: 5, done: make(chan struct{})}
+	src.factory = factory
+
+	w := httptest.NewRecorder()
+	src.handleHttp(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x")))
+	if w.Code != http.StatusOK || w.Body.String() != "x" {
+		t.Fatalf("expected the first result, got %d %q", w.Code, w.Body.String())
+	}
+	select {
+	case <-factory.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request's flow is still blocked after the reply was written")
 	}
 }

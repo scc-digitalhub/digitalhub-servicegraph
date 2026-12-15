@@ -62,6 +62,8 @@ func TestFlowControl_QueueKeepsLatencyBounded(t *testing.T) {
 	y := "input:\n  kind: http\n  spec:\n    port: 0\noutput:\n  kind: capture\n  spec:\n    id: latency\nflow:\n" +
 		node + "  queue:\n    size: 2\n    overflow: drop_oldest\n"
 	a, port, _, _ := runYAML(t, y)
+	// Metrics are process-wide: compare with the value before this run.
+	droppedBefore := max(metricValue(metricsText(t, a), `servicegraph_queue_dropped_total{node="slow-model"} `), 0)
 
 	const n = 120
 	var sent sync.WaitGroup
@@ -75,7 +77,14 @@ func TestFlowControl_QueueKeepsLatencyBounded(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	sent.Wait()
-	time.Sleep(300 * time.Millisecond) // let the last events through
+	// Every event ends up delivered or dropped; wait for that instead of
+	// sleeping a fixed time.
+	droppedMetric := `servicegraph_queue_dropped_total{node="slow-model"} `
+	settled := func() bool {
+		sink, ok := captures.Load("latency")
+		return ok && float64(len(sink.(*captureSink).snapshot()))+metricValue(metricsText(t, a), droppedMetric)-droppedBefore == n
+	}
+	require.Eventually(t, settled, 5*time.Second, 20*time.Millisecond, "events neither delivered nor dropped")
 
 	sink, _ := captures.Load("latency")
 	c := sink.(*captureSink)
@@ -97,8 +106,7 @@ func TestFlowControl_QueueKeepsLatencyBounded(t *testing.T) {
 	assert.Less(t, worst, 500*time.Millisecond, "oldest delivered event")
 	assert.Less(t, len(items), n, "a slow node cannot process everything: the rest must have been dropped")
 
-	text := metricsText(t, a)
-	dropped := metricValue(text, `servicegraph_queue_dropped_total{node="slow-model"} `)
+	dropped := metricValue(metricsText(t, a), droppedMetric) - droppedBefore
 	assert.Equal(t, float64(n-len(items)), dropped, "every event is either delivered or counted as dropped")
 }
 
@@ -165,6 +173,11 @@ func TestResilience_CircuitBreaker(t *testing.T) {
 
 	a, port, _, _ := runYAML(t, syncGraph(httpNode("  ", "flaky", service.URL,
 		"circuit_breaker:\n  failure_threshold: 3\n  reset_timeout: 1\n")))
+	rejectedMetric := `servicegraph_circuit_breaker_rejected_total{kind="http",node="flaky"} `
+	stateMetric := `servicegraph_circuit_breaker_state{kind="http",node="flaky"} `
+	// Metrics are process-wide: compare with the values before this run.
+	rejectedBefore := max(metricValue(metricsText(t, a), rejectedMetric), 0)
+	assert.Equal(t, float64(0), metricValue(metricsText(t, a), stateMetric), "a new breaker is closed")
 
 	for i := 0; i < 3; i++ {
 		assert.Equal(t, http.StatusInternalServerError, postTo(t, port, `{}`, nil).status)
@@ -176,15 +189,15 @@ func TestResilience_CircuitBreaker(t *testing.T) {
 	assert.Equal(t, int32(3), calls.Load(), "an open circuit must not call the service")
 
 	text := metricsText(t, a)
-	assert.Equal(t, float64(1), metricValue(text, `servicegraph_circuit_breaker_state{kind="http",node="flaky"} `))
-	assert.Equal(t, float64(1), metricValue(text, `servicegraph_circuit_breaker_rejected_total{kind="http",node="flaky"} `))
+	assert.Equal(t, float64(1), metricValue(text, stateMetric))
+	assert.Equal(t, rejectedBefore+1, metricValue(text, rejectedMetric))
 
 	// The service recovers; after the reset timeout a trial call closes the circuit.
 	healthy.Store(true)
 	time.Sleep(1100 * time.Millisecond)
 	assert.Equal(t, http.StatusOK, postTo(t, port, `{}`, nil).status)
 	assert.Equal(t, http.StatusOK, postTo(t, port, `{}`, nil).status)
-	assert.Equal(t, float64(0), metricValue(metricsText(t, a), `servicegraph_circuit_breaker_state{kind="http",node="flaky"} `))
+	assert.Equal(t, float64(0), metricValue(metricsText(t, a), stateMetric))
 
 	// A client error says nothing about the service's health.
 	bad := model.Node{Type: model.Service, Config: model.NodeConfig{Kind: "http", Spec: map[string]any{
@@ -201,17 +214,27 @@ func TestObservability_NodeMetrics(t *testing.T) {
 
 	a, port, _, _ := runYAML(t, syncGraph("  type: sequence\n  nodes:\n"+
 		httpNode("  - ", "metrics-first", ok.URL, "")+httpNode("  - ", "metrics-second", failing.URL, "")))
-	before := metricValue(metricsText(t, a), "servicegraph_events_in_total ")
+	// Metrics are process-wide: compare with the values before this run.
+	series := []string{
+		`servicegraph_node_events_total{kind="http",node="metrics-first",result="ok"} `,
+		`servicegraph_node_events_total{kind="http",node="metrics-second",result="error"} `,
+		`servicegraph_node_duration_seconds_count{kind="http",node="metrics-first"} `,
+		"servicegraph_events_in_total ",
+	}
+	before := map[string]float64{}
+	initial := metricsText(t, a)
+	for _, s := range series {
+		before[s] = max(metricValue(initial, s), 0)
+	}
 
 	for i := 0; i < 3; i++ {
 		postTo(t, port, `{}`, nil)
 	}
 	text := metricsText(t, a)
-	assert.Equal(t, float64(3), metricValue(text, `servicegraph_node_events_total{kind="http",node="metrics-first",result="ok"} `))
-	assert.Equal(t, float64(3), metricValue(text, `servicegraph_node_events_total{kind="http",node="metrics-second",result="error"} `))
-	assert.Equal(t, float64(3), metricValue(text, `servicegraph_node_duration_seconds_count{kind="http",node="metrics-first"} `))
+	for _, s := range series {
+		assert.Equal(t, before[s]+3, metricValue(text, s), s)
+	}
 	assert.Equal(t, float64(0), metricValue(text, `servicegraph_node_in_flight{kind="http",node="metrics-first"} `))
-	assert.Equal(t, before+3, metricValue(text, "servicegraph_events_in_total "))
 	assert.Contains(t, text, "go_goroutines", "runtime metrics are included")
 }
 
@@ -249,4 +272,36 @@ func TestObservability_AsyncSpansEnd(t *testing.T) {
 	postTo(t, port, `{}`, nil)
 	require.Eventually(t, func() bool { return ended("HTTPSourceAsync") == 2 }, 3*time.Second, 20*time.Millisecond,
 		"the span of a failed event must end too")
+}
+
+// A service that hangs must open the circuit even when the request's own
+// deadline (the HTTP source's process_timeout) expires before the node's
+// timeout does. The node used to treat that as "the caller went away" and
+// record nothing, so the breaker never opened.
+func TestResilience_CircuitBreakerOpensOnHangingService(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer hanging.Close()
+	defer close(release)
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 1\nflow:\n" +
+		httpNode("  ", "hangs", hanging.URL, "circuit_breaker:\n  failure_threshold: 2\n  reset_timeout: 60\n")
+	port := startYAML(t, y)
+
+	for i := 0; i < 2; i++ {
+		assert.Equal(t, http.StatusGatewayTimeout, postTo(t, port, `{}`, nil).status)
+	}
+	// The two timed-out calls count as failures: the circuit is open, so the
+	// third request fails at once without reaching the service.
+	r := postTo(t, port, `{}`, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, r.status, r.body)
+	assert.Less(t, r.elapsed, 500*time.Millisecond)
+	assert.Equal(t, int32(2), calls.Load())
 }

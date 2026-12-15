@@ -7,6 +7,8 @@ package flow_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,8 +103,9 @@ func TestBuffer_BlockPushesBack(t *testing.T) {
 	}
 }
 
-// A failure must not disappear because the queue was full.
-func TestBuffer_ErrorEventsAreNeverDropped(t *testing.T) {
+// A failure is not lost to overflow while ordinary events are waiting: it
+// takes the place of one of them.
+func TestBuffer_ErrorEventsHavePriority(t *testing.T) {
 	failure := streams.NewErrorEvent(context.Background(), errors.New("boom"), 502)
 	for _, policy := range []flow.OverflowPolicy{flow.OverflowDropOldest, flow.OverflowDropNewest} {
 		var dropped []any
@@ -133,5 +136,35 @@ func TestParseOverflowPolicy(t *testing.T) {
 	}
 	if _, err := flow.ParseOverflowPolicy("drop_random"); err == nil {
 		t.Error("an unknown policy must be rejected")
+	}
+}
+
+// The buffer stays bounded when error events pile up; a size 2 queue used to
+// accept every error event (10 000 of them while a service was down).
+func TestBuffer_ErrorEventsAreBounded(t *testing.T) {
+	for _, policy := range []flow.OverflowPolicy{flow.OverflowDropOldest, flow.OverflowDropNewest} {
+		var maxDepth atomic.Int32
+		dropped := atomic.Int32{}
+		b := flow.NewBuffer(2, policy, func(n int) {
+			if int32(n) > maxDepth.Load() {
+				maxDepth.Store(int32(n))
+			}
+		}, func(any) { dropped.Add(1) })
+
+		const n = 10000
+		for i := 0; i < n; i++ {
+			b.In() <- streams.NewErrorEvent(context.Background(), fmt.Errorf("failure %d", i), 503)
+		}
+		time.Sleep(20 * time.Millisecond)
+		got := drain(b)
+		if maxDepth.Load() > 2 || len(got) != 2 || int(dropped.Load()) != n-2 {
+			t.Errorf("%s: max depth %d, delivered %d, dropped %d", policy, maxDepth.Load(), len(got), dropped.Load())
+		}
+		// drop_oldest keeps the latest failures, drop_newest the first ones.
+		first := string(got[0].(streams.Event).GetBody())
+		want := map[flow.OverflowPolicy]string{flow.OverflowDropOldest: "failure 9998", flow.OverflowDropNewest: "failure 0"}[policy]
+		if !strings.Contains(first, want) {
+			t.Errorf("%s: kept %s, want %s", policy, first, want)
+		}
 	}
 }

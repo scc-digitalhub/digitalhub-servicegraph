@@ -62,25 +62,34 @@ func TestWebSocketSink_ReconnectsAfterConnectionLoss(t *testing.T) {
 	}
 	sink.In() <- "one"
 	expect("one")
-	time.Sleep(100 * time.Millisecond) // the server has closed the connection
 
-	// Writes to the dead connection fail (possibly not the very first one,
-	// which the operating system may still accept); the sink reconnects and
-	// the stream continues on the new connection.
+	// The server has dropped the connection. Once the sink has seen it, the
+	// next message is sent on a new connection: it is not lost. (A message
+	// written in the instant the connection drops, before the sink can know,
+	// still can be: WebSocket has no delivery acknowledgement.)
 	deadline := time.Now().Add(5 * time.Second)
-	for connections.Load() < 2 && time.Now().Before(deadline) {
-		sink.In() <- "probe"
-		time.Sleep(20 * time.Millisecond)
+	for !connectionLost(sink) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	if connections.Load() < 2 {
-		t.Fatal("the sink did not reconnect")
-	}
-	for len(received) > 0 {
-		<-received
+	if !connectionLost(sink) {
+		t.Fatal("the sink did not notice that the connection was closed")
 	}
 	sink.In() <- "after"
 	expect("after")
+	if connections.Load() != 2 {
+		t.Errorf("expected one reconnection, got %d connections", connections.Load())
+	}
 
 	close(sink.In())
 	sink.AwaitCompletion()
+}
+
+// connectionLost reports whether the sink's reader has seen its connection end.
+func connectionLost(s *WebSocketSink) bool {
+	select {
+	case <-s.lost:
+		return true
+	default:
+		return false
+	}
 }

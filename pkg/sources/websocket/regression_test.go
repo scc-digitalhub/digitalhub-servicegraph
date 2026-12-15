@@ -10,7 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	"fmt"
+	"github.com/gorilla/websocket"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"time"
 )
 
 func TestParseConfiguration_Defaults(t *testing.T) {
@@ -58,5 +61,78 @@ func TestErrorMessage(t *testing.T) {
 		if string(gb) != string(eb) {
 			t.Errorf("errorMessage = %s, want %s", gb, eb)
 		}
+	}
+}
+
+// A message larger than max_message_size closes the connection instead of
+// being read into memory; there used to be no limit.
+func TestMaxMessageSize(t *testing.T) {
+	conf, err := parseConfiguration(map[string]any{"port": 0, "host": "127.0.0.1", "max_message_size": 1024})
+	if err != nil || conf.MaxMessageSize != 1024 {
+		t.Fatalf("configuration: %+v %v", conf, err)
+	}
+	if def, _ := parseConfiguration(map[string]any{}); def.MaxMessageSize != defaultMaxMessageSize {
+		t.Errorf("default max_message_size: %d", def.MaxMessageSize)
+	}
+
+	src := NewWSSource(conf)
+	factory := &echoFlow{}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = src.Start(ctx, factory) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for src.Port() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws", src.Port()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("small")); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := conn.ReadMessage(); err != nil || string(msg) != "small" {
+		t.Fatalf("a message under the limit must be processed: %q %v", msg, err)
+	}
+	_ = conn.WriteMessage(websocket.TextMessage, make([]byte, 4096))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, err = conn.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.CloseMessageTooBig) {
+		t.Fatalf("expected the connection to be closed with 1009 (message too big), got %v", err)
+	}
+}
+
+// echoFlow answers every message with its body.
+type echoFlow struct{}
+
+func (echoFlow) GenerateFlow(source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for v := range source.Out() {
+			sink.In() <- v
+		}
+		close(sink.In())
+	}()
+	return done, nil
+}
+
+// Once the source is stopping no connection is admitted, so the shutdown's
+// wait for the open connections cannot miss one that is still completing
+// its handshake (which could then write to the closed output).
+func TestNoConnectionAdmittedWhileStopping(t *testing.T) {
+	s := NewWSSource(NewConfiguration(0, 5))
+	s.mutex = &sync.Mutex{}
+	s.connections = map[*websocket.Conn]bool{}
+	if !s.reserveSlot() {
+		t.Fatal("a slot must be available")
+	}
+	s.releaseSlot(nil)
+	s.conns.Done() // the admitted connection has finished
+	s.closeConnections(time.Second)
+	if s.reserveSlot() {
+		t.Fatal("a connection was admitted after the shutdown started")
 	}
 }

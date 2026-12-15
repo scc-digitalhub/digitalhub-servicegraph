@@ -15,6 +15,8 @@ import (
 const (
 	defaultServerPort = 8080
 	defaultCapacity   = 10
+	// defaultMaxMessageSize matches the HTTP source's default max_input_size.
+	defaultMaxMessageSize = 10 * 1024 * 1024
 )
 
 type Configuration struct {
@@ -24,6 +26,10 @@ type Configuration struct {
 	Host     string `json:"host,omitempty"`
 	Port     int    `json:"port"`
 	Capacity int    `json:"capacity"`
+	// MaxMessageSize is the largest message accepted from a client, in bytes
+	// (default 10 MB). A larger message closes the connection with status
+	// 1009 (message too big) instead of being read into memory.
+	MaxMessageSize int64 `json:"max_message_size,omitempty"`
 }
 
 type SocketEvent struct {
@@ -68,8 +74,9 @@ func (e *SocketEvent) GetContext() context.Context {
 func NewConfiguration(port int, capacity int) *Configuration {
 
 	newConfiguration := &Configuration{
-		Port:     port,
-		Capacity: capacity,
+		Port:           port,
+		Capacity:       capacity,
+		MaxMessageSize: defaultMaxMessageSize,
 	}
 	if port < 0 {
 		newConfiguration.Port = defaultServerPort

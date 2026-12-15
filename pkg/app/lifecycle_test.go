@@ -22,6 +22,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -237,19 +239,30 @@ func TestLifecycle_StreamSourceStopsTheApplication(t *testing.T) {
 
 	// Unlimited retries: it keeps trying until it is stopped.
 	a, _, stop, result := runYAML(t, y(""))
-	time.Sleep(100 * time.Millisecond)
-	assert.False(t, a.Ready(), "a source without a stream is not ready")
+	// The source keeps failing to connect; it must never report ready.
+	for i := 0; i < 20; i++ {
+		assert.False(t, a.Ready(), "a source without a stream is not ready")
+		time.Sleep(5 * time.Millisecond)
+	}
 	stop()
 	assert.NoError(t, waitResult(t, result, 5*time.Second))
 }
 
 // The readiness endpoint follows the lifecycle; liveness stays up.
 func TestLifecycle_ReadinessEndpoint(t *testing.T) {
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	// The service holds a request until released, to keep the stop draining.
+	release := make(chan struct{})
+	held := make(chan struct{}, 1)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("hold") == "1" {
+			held <- struct{}{}
+			<-release
+		}
+	}))
 	defer service.Close()
 
 	reader, _ := model.NewReader()
-	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, ""))))
+	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, "forward_params: [\"hold\"]\n"))))
 	require.NoError(t, err)
 	graph.Input.Spec["host"] = "127.0.0.1"
 	a, err := NewApp(*graph)
@@ -274,7 +287,30 @@ func TestLifecycle_ReadinessEndpoint(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.JSONEq(t, `{"status":"ready"}`, body)
 
+	// Stop while a request is in progress: until it is done the application
+	// is draining, and /ready must say so.
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/?hold=1", a.SourcePort()), strings.NewReader("{}"))
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not reach the service")
+	}
 	stop()
+	require.Eventually(t, func() bool { code, _ := get("/ready"); return code == http.StatusServiceUnavailable },
+		2*time.Second, 5*time.Millisecond)
+	code, body = get("/ready")
+	assert.JSONEq(t, `{"status":"stopping"}`, body, "while draining")
+	select {
+	case <-result:
+		t.Fatal("the application stopped before the request in progress had finished")
+	default:
+	}
+	close(release)
 	require.NoError(t, waitResult(t, result, 5*time.Second))
 	code, body = get("/ready")
 	assert.Equal(t, http.StatusServiceUnavailable, code)
@@ -287,8 +323,10 @@ func TestLifecycle_ReadinessEndpoint(t *testing.T) {
 // Stopping a WebSocket source closes its client connections after delivering
 // what they are owed.
 func TestLifecycle_WebSocketSourceClosesClientsOnStop(t *testing.T) {
+	received := make(chan struct{}, 1)
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		received <- struct{}{}
 		time.Sleep(200 * time.Millisecond)
 		_, _ = w.Write(append([]byte("done:"), body...))
 	}))
@@ -301,7 +339,11 @@ func TestLifecycle_WebSocketSourceClosesClientsOnStop(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("job")))
-	time.Sleep(50 * time.Millisecond) // the message is being processed
+	select { // the message is being processed by the service
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message did not reach the service")
+	}
 
 	stop()
 
@@ -316,4 +358,93 @@ func TestLifecycle_WebSocketSourceClosesClientsOnStop(t *testing.T) {
 	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 
 	assert.NoError(t, waitResult(t, result, 8*time.Second))
+}
+
+// blockedSink accepts nothing, so flushing into it never finishes.
+type blockedSink struct{}
+
+func (blockedSink) In() chan<- any   { return make(chan any) }
+func (blockedSink) AwaitCompletion() { select {} }
+
+type blockedSinkProcessor struct{}
+
+func (blockedSinkProcessor) Convert(model.OutputSpec) (streams.Sink, error) {
+	return blockedSink{}, nil
+}
+func (blockedSinkProcessor) Validate(model.OutputSpec) error { return nil }
+
+func init() { sinks.RegistrySingleton.Register("blocked", blockedSinkProcessor{}) }
+
+// SHUTDOWN_TIMEOUT bounds the whole stop. Each phase used to get the full
+// value, and flushing the error sink had no limit at all.
+func TestLifecycle_ShutdownTimeoutBoundsTheWholeStop(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "1")
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select { // longer than the whole budget
+		case <-time.After(10 * time.Second):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusBadGateway) // an error event for the stuck error sink
+	}))
+	defer slow.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 30\noutput:\n  kind: ignore\nerror:\n  kind: blocked\nflow:\n" +
+		httpNode("  ", "slow", slow.URL, "")
+	_, port, stop, result := runYAML(t, y)
+	require.Equal(t, http.StatusOK, postTo(t, port, `{}`, nil).status) // acknowledged, now in flight
+
+	start := time.Now()
+	stop()
+	_ = waitResult(t, result, 10*time.Second)
+	assert.Less(t, time.Since(start), 2500*time.Millisecond, "the stop must take about SHUTDOWN_TIMEOUT (1 s)")
+}
+
+// An App can be run more than once; the second run used to answer every
+// request with 502 because the node resources released by the first run
+// were never built again.
+func TestLifecycle_AppCanRunTwice(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	defer service.Close()
+
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, ""))))
+	require.NoError(t, err)
+	graph.Input.Spec["host"] = "127.0.0.1"
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+
+	for run := 1; run <= 2; run++ {
+		ctx, stop := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() { result <- a.RunWithContext(ctx) }()
+		port := 0
+		require.Eventually(t, func() bool { port = a.SourcePort(); return port > 0 && a.Ready() }, 5*time.Second, 10*time.Millisecond)
+		r := postTo(t, port, `{}`, nil)
+		assert.Equal(t, http.StatusOK, r.status, "run %d: %s", run, r.body)
+		stop()
+		require.NoError(t, waitResult(t, result, 5*time.Second))
+	}
+}
+
+// A stop requested while the App is still starting must not leave /ready
+// answering "ready".
+func TestLifecycle_NotReadyWhenStoppedDuringStartup(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer service.Close()
+	reader, _ := model.NewReader()
+	graph, err := reader.ReadYAML(strings.NewReader(syncGraph(httpNode("  ", "svc", service.URL, ""))))
+	require.NoError(t, err)
+	graph.Input.Spec["host"] = "127.0.0.1"
+	a, err := NewApp(*graph)
+	require.NoError(t, err)
+
+	ctx, stop := context.WithCancel(context.Background())
+	stop() // before the run starts
+	result := make(chan error, 1)
+	go func() { result <- a.RunWithContext(ctx) }()
+	for i := 0; i < 50; i++ {
+		assert.False(t, a.Ready(), "ready while stopping")
+		time.Sleep(2 * time.Millisecond)
+	}
+	_ = waitResult(t, result, 5*time.Second)
 }

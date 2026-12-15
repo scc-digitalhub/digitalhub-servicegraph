@@ -61,11 +61,11 @@ func TestMulawToLPCM_Length(t *testing.T) {
 	}
 }
 
-// TestMulawToLPCM_BigEndian checks that 0x80 (+32124 = 0x7D7C) is stored
+// TestMulawToLPCM_LittleEndian checks that 0x80 (+32124 = 0x7D7C) is stored
 // big-endian.
-func TestMulawToLPCM_BigEndian(t *testing.T) {
+func TestMulawToLPCM_LittleEndian(t *testing.T) {
 	dst := MulawToLPCM([]byte{0x80})
-	got := int16(binary.BigEndian.Uint16(dst))
+	got := int16(binary.LittleEndian.Uint16(dst))
 	if got != 32124 {
 		t.Errorf("expected 32124, got %d", got)
 	}
@@ -144,10 +144,10 @@ func TestAlawToLPCM_Length(t *testing.T) {
 	}
 }
 
-// TestAlawToLPCM_BigEndian verifies big-endian byte order for a known sample.
-func TestAlawToLPCM_BigEndian(t *testing.T) {
+// TestAlawToLPCM_LittleEndian verifies little-endian byte order for a known sample.
+func TestAlawToLPCM_LittleEndian(t *testing.T) {
 	dst := AlawToLPCM([]byte{0xD5})
-	got := int16(binary.BigEndian.Uint16(dst))
+	got := int16(binary.LittleEndian.Uint16(dst))
 	if got != alawTable[0xD5] {
 		t.Errorf("big-endian mismatch: expected %d, got %d", alawTable[0xD5], got)
 	}

@@ -325,3 +325,19 @@ func TestSetupOTelSDK_ShutdownStopsTheProviders(t *testing.T) {
 		t.Error("the tracer provider is still recording: shutdown did not reach it")
 	}
 }
+
+// Bodies with a content type that has parameters are text too; they used to
+// be skipped ("application/json; charset=utf-8").
+func TestIsTextContentType_WithParameters(t *testing.T) {
+	for contentType, want := range map[string]bool{
+		"application/json":                true,
+		"application/json; charset=utf-8": true,
+		"Text/Plain; charset=ISO-8859-1":  true,
+		"image/jpeg":                      false,
+		"":                                false,
+	} {
+		if got := isTextContentType(contentType); got != want {
+			t.Errorf("isTextContentType(%q) = %v, want %v", contentType, got, want)
+		}
+	}
+}

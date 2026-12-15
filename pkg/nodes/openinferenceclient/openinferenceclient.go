@@ -254,6 +254,12 @@ func (oic *OpenInferenceClient) stream() {
 // It always returns an event - an unexpected panic becomes an error event for
 // this event, and the worker carries on with the next one.
 func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event) {
+	// An event whose deadline has already passed (it waited too long
+	// upstream) is not sent: the answer could not be used, and the failure
+	// would be blamed on the server.
+	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", oic.name, ctx.Err()), transportErrorStatus(ctx.Err()))
+	}
 	if !oic.breaker.Allow() {
 		oic.metrics.BreakerRejected()
 		return streams.NewErrorEventFrom(msg,
@@ -270,12 +276,7 @@ func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event
 			end(false)
 			return
 		}
-		if msg.GetContext() != nil && msg.GetContext().Err() != nil {
-			// The caller went away: says nothing about the server.
-			oic.breaker.Abandon()
-		} else {
-			oic.breaker.Record(!serviceFailed)
-		}
+		oic.breaker.RecordOutcome(msg.GetContext(), serviceFailed)
 		end(!streams.IsError(result))
 	}()
 	result, serviceFailed = oic.inferCall(msg)
@@ -290,6 +291,20 @@ func (oic *OpenInferenceClient) postREST(ctx context.Context, client *http.Clien
 	}
 	req.Header.Set("Content-Type", "application/json")
 	return client.Do(req)
+}
+
+// waitBackoff waits before a retry. It returns false, at once, when ctx ends
+// first: the caller has gone or its deadline has passed, so retrying is
+// pointless.
+func waitBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // transportErrorStatus maps a failed round trip (no response received) to the
@@ -396,7 +411,9 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 						slog.Int("attempt", attempt),
 						slog.Duration("backoff", restBackoff),
 						slog.Any("error", restErr))
-					time.Sleep(restBackoff)
+					if !waitBackoff(rootContext, restBackoff) {
+						break
+					}
 					restBackoff = min(restBackoff*2, 5*time.Second)
 				}
 				continue
@@ -412,7 +429,9 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 						slog.Int("attempt", attempt),
 						slog.Duration("backoff", restBackoff),
 						slog.Any("error", restErr))
-					time.Sleep(restBackoff)
+					if !waitBackoff(rootContext, restBackoff) {
+						break
+					}
 					restBackoff = min(restBackoff*2, 5*time.Second)
 				}
 				continue
@@ -512,7 +531,9 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 				slog.Int("attempt", attempt),
 				slog.Duration("backoff", grpcBackoff),
 				slog.Any("error", lastErr))
-			time.Sleep(grpcBackoff)
+			if !waitBackoff(rootContext, grpcBackoff) {
+				break
+			}
 			grpcBackoff = min(grpcBackoff*2, 5*time.Second)
 		}
 	}
@@ -1196,6 +1217,11 @@ func (p *OpenInferenceProcessor) NewFactory(spec *model.NodeConfig) (nodes.Facto
 		m.BreakerState(int(state))
 		shared.logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
 	})
+	if breaker != nil {
+		// A new breaker is closed. The metric is process-wide, and would
+		// otherwise keep the state of an earlier run of the same node.
+		m.BreakerState(int(resilience.Closed))
+	}
 	return &factory{conf: conf, shared: shared, name: name, breaker: breaker, metrics: m}, nil
 }
 

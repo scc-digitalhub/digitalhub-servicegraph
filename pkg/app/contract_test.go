@@ -113,19 +113,31 @@ type reply struct {
 	elapsed time.Duration
 }
 
+// postTo sends a request to the source. It reports failures with t.Errorf
+// rather than stopping the test, so it is safe to call from goroutines the
+// test starts (require would call t.FailNow, which must only be called from
+// the test's own goroutine); a failed request returns a zero reply.
 func postTo(t *testing.T, port int, body string, headers map[string]string) reply {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/", port), strings.NewReader(body))
-	require.NoError(t, err)
+	if err != nil {
+		t.Errorf("building the request: %v", err)
+		return reply{}
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	start := time.Now()
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	require.NoError(t, err)
+	if err != nil {
+		t.Errorf("request failed: %v", err)
+		return reply{}
+	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	require.NoError(t, err, "response body must be readable (Content-Length must match)")
+	if err != nil {
+		t.Errorf("response body must be readable (Content-Length must match): %v", err)
+	}
 	return reply{resp.StatusCode, resp.Header, string(b), time.Since(start)}
 }
 

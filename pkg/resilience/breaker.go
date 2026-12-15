@@ -8,6 +8,7 @@
 package resilience
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -165,6 +166,29 @@ func (b *Breaker) Abandon() {
 	if b.state == HalfOpen {
 		b.setState(Open)
 	}
+}
+
+// RecordOutcome reports the outcome of a call that Allow let through, taking
+// into account why the call's context ended, if it did:
+//
+//   - the caller cancelled (it went away): the call says nothing about the
+//     service and is abandoned;
+//   - the caller's deadline expired while the call was in progress: the
+//     service did not answer in time, which is a failure whatever the call
+//     returned;
+//   - otherwise serviceFailed decides.
+func (b *Breaker) RecordOutcome(ctx context.Context, serviceFailed bool) {
+	if ctx != nil {
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			b.Abandon()
+			return
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			b.Record(false)
+			return
+		}
+	}
+	b.Record(!serviceFailed)
 }
 
 // State returns the current state.

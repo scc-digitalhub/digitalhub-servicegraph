@@ -37,10 +37,12 @@ type App struct {
 
 	// What the flows of the graph share, built once (see prepare): the
 	// factory of every service node and the parsed spec of every ensemble.
-	prepareOnce sync.Once
-	prepareErr  error
-	factories   map[*model.Node]nodes.Factory
-	ensembles   map[*model.Node]*flow.EnsembleSpec
+	// prepMu guards prepared and the maps below. The shared resources are
+	// built for a run and released when it ends, so an App can be run again.
+	prepMu    sync.Mutex
+	prepared  bool
+	factories map[*model.Node]nodes.Factory
+	ensembles map[*model.Node]*flow.EnsembleSpec
 	// labels names every node in logs and metrics: its own name, or a
 	// generated one ("http-2") for an unnamed node.
 	labels map[*model.Node]string
@@ -50,6 +52,9 @@ type App struct {
 
 	// state is the lifecycle state reported by the readiness endpoint.
 	state atomic.Int32
+	// stopRequested is set as soon as the run's context ends, whatever the
+	// state at that moment (it may still be starting).
+	stopRequested atomic.Bool
 }
 
 // reportError counts an error event and hands a copy to the error sink. It is

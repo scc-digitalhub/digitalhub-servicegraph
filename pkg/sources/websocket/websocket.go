@@ -116,14 +116,14 @@ func (s *WSSource) serve(ctx context.Context, factory sources.FlowFactory) error
 	case <-ctx.Done():
 		s.ready.Store(false)
 		s.logger.Info("Stopping: no new connections are accepted, closing the open ones")
-		shutCtx, cancel := context.WithTimeout(context.Background(), sources.DrainTimeout(ctx))
+		shutCtx, cancel := context.WithDeadline(context.Background(), sources.DrainDeadline(ctx))
 		if err := server.Shutdown(shutCtx); err != nil {
 			server.Close()
 		}
 		cancel()
 	}
 
-	s.closeConnections(sources.DrainTimeout(ctx))
+	s.closeConnections(sources.DrainRemaining(ctx))
 	return serveErr
 }
 
@@ -133,8 +133,10 @@ func (s *WSSource) serve(ctx context.Context, factory sources.FlowFactory) error
 // handleConnection). Connections that have not finished after timeout are
 // closed forcibly.
 func (s *WSSource) closeConnections(timeout time.Duration) {
-	s.stopping.Store(true)
 	s.mutex.Lock()
+	// Set under the lock: reserveSlot checks it under the same lock, so no
+	// connection is counted in s.conns after this point.
+	s.stopping.Store(true)
 	for conn := range s.connections {
 		// Interrupts the pending read: the connection handler stops accepting
 		// input and starts draining.
@@ -160,7 +162,7 @@ func (s *WSSource) closeConnections(timeout time.Duration) {
 		// now; what they could not deliver is lost.
 		select {
 		case <-finished:
-		case <-time.After(connectionDrainTimeout + time.Second):
+		case <-time.After(time.Second):
 			s.undrained.Store(true)
 		}
 	}
@@ -220,7 +222,14 @@ func (s *WSSource) StartAsync(ctx context.Context, factory sources.FlowFactory, 
 func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
 	// Reserve a connection slot before upgrading so the capacity limit holds
 	// under concurrent handshakes and a rejected client gets a proper reply.
+	// The slot also counts the connection in s.conns, before the upgrade:
+	// once the source is stopping no connection can be added, so the
+	// shutdown cannot miss one that is still completing its handshake.
 	if !s.reserveSlot() {
+		if s.stopping.Load() {
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		s.logger.Warn("Capacity limit reached, rejecting connection",
 			slog.Int("capacity", s.Conf.Capacity),
 			slog.String("remote", r.RemoteAddr))
@@ -232,29 +241,39 @@ func (s *WSSource) wsHandler(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.releaseSlot(nil)
+		s.conns.Done()
 		s.logger.Error("Error upgrading:", slog.Any("error", err))
 		return
+	}
+	if s.Conf.MaxMessageSize > 0 {
+		conn.SetReadLimit(s.Conf.MaxMessageSize)
 	}
 
 	s.mutex.Lock()
 	s.connections[conn] = true
+	if s.stopping.Load() {
+		// The shutdown started during the handshake: like the other
+		// connections, this one takes no more input.
+		_ = conn.SetReadDeadline(time.Now())
+	}
 	s.mutex.Unlock()
 
-	s.conns.Add(1)
 	go func() {
 		defer s.conns.Done()
 		s.handleConnection(conn)
 	}()
 }
 
-// reserveSlot claims one of the Capacity connection slots.
+// reserveSlot claims a connection slot and counts the connection in s.conns;
+// it fails when the capacity is reached or the source is stopping.
 func (s *WSSource) reserveSlot() bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if s.active >= s.Conf.Capacity {
+	if s.stopping.Load() || s.active >= s.Conf.Capacity {
 		return false
 	}
 	s.active++
+	s.conns.Add(1)
 	return true
 }
 
@@ -499,7 +518,13 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if _, set := spec["port"]; !set {
 		port = defaultServerPort
 	}
+	if conf.MaxMessageSize < 0 {
+		return nil, fmt.Errorf("invalid max_message_size: %d", conf.MaxMessageSize)
+	}
 	withDefaults := NewConfiguration(port, conf.Capacity)
 	withDefaults.Host = strings.TrimSpace(conf.Host)
+	if conf.MaxMessageSize > 0 {
+		withDefaults.MaxMessageSize = conf.MaxMessageSize
+	}
 	return withDefaults, nil
 }

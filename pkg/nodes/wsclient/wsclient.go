@@ -6,6 +6,7 @@ package wsclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -39,8 +40,13 @@ type WebSocketClient struct {
 	mu         sync.RWMutex // protects connection during reconnect
 	closing    atomic.Bool  // set when the input has ended and the session is being closed
 	logger     *slog.Logger
-	ctx        context.Context
-	cancel     context.CancelFunc
+	// ctx bounds dialling and tells forward that the session is over; it is
+	// cancelled when the input ends or the read loop stops.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// sinkDone is closed when the read loop (sink) has finished and the
+	// output is closed.
+	sinkDone chan struct{}
 }
 
 // NewWebSocketClient creates a new WebSocketClient, dialling with exponential
@@ -69,6 +75,7 @@ func NewWebSocketClient(conf Configuration) (*WebSocketClient, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 		connection: conn,
+		sinkDone:   make(chan struct{}),
 	}
 
 	go wsClient.stream()
@@ -121,6 +128,13 @@ func (wsc *WebSocketClient) reconnect() error {
 		return err
 	}
 	wsc.mu.Lock()
+	if wsc.closing.Load() {
+		// The input ended while dialling: the session is over, and stream
+		// will not see this connection to close it.
+		wsc.mu.Unlock()
+		_ = conn.Close()
+		return errors.New("the node's input has ended")
+	}
 	old := wsc.connection
 	wsc.connection = conn
 	wsc.mu.Unlock()
@@ -177,19 +191,30 @@ func (wsc *WebSocketClient) stream() {
 		wsc.forward(element)
 	}
 
+	// Mark the session as closing under the lock, so that a reconnection in
+	// progress either has already installed its connection (closed below) or
+	// sees the flag and gives up; cancelling ctx stops any dialling.
+	wsc.mu.Lock()
 	wsc.closing.Store(true)
-	wsc.mu.RLock()
 	conn := wsc.connection
-	wsc.mu.RUnlock()
-	if conn == nil {
-		return
+	wsc.mu.Unlock()
+	wsc.cancel()
+
+	if conn != nil {
+		_ = conn.WriteControl(ws.CloseMessage,
+			ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	}
-	_ = conn.WriteControl(ws.CloseMessage,
-		ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	// A well-behaved endpoint answers the close and sink returns at once; this
 	// bounds the wait for one that does not.
-	timer := time.AfterFunc(closeGrace, func() { _ = conn.Close() })
-	<-wsc.ctx.Done() // sink has finished
+	timer := time.AfterFunc(closeGrace, func() {
+		wsc.mu.RLock()
+		current := wsc.connection
+		wsc.mu.RUnlock()
+		if current != nil {
+			_ = current.Close()
+		}
+	})
+	<-wsc.sinkDone
 	timer.Stop()
 }
 
@@ -239,6 +264,7 @@ func (wsc *WebSocketClient) sink() {
 		}
 		wsc.logger.Info("WebSocket sink closed")
 		close(wsc.out)
+		close(wsc.sinkDone)
 	}()
 
 	for {
@@ -279,7 +305,9 @@ func (wsc *WebSocketClient) sink() {
 			wsc.logger.Error("error processing output template", slog.Any("error", err))
 			continue
 		}
-		wsc.out <- streams.NewEventFrom(wsc.ctx, payloadObj)
+		// The message is a new event with a context of its own: wsc.ctx ends
+		// with the session, and the event must outlive it downstream.
+		wsc.out <- streams.NewEventFrom(context.Background(), payloadObj)
 	}
 }
 

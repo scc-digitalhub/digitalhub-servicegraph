@@ -7,6 +7,8 @@ package wsclient
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -198,5 +200,50 @@ func TestParseConfiguration_MsgTypeKeys(t *testing.T) {
 		if url, _ := conf.dialURL(); url != "ws://example/ws?lang=it" {
 			t.Errorf("%s: params not applied to the dial URL: %s", key, url)
 		}
+	}
+}
+
+// When the node's input ends while it is reconnecting, it must stop
+// reconnecting and finish; it used to keep trying for ever, so its flow
+// never completed and shutdown waited for its full timeout.
+func TestWebSocketClient_FinishesWhenInputEndsDuringReconnect(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	var accepted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if accepted.Add(1) > 1 {
+			http.Error(w, "down", http.StatusServiceUnavailable) // every reconnection fails
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.Close() // drop the first session at once
+	}))
+	defer srv.Close()
+
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.TextMessage)
+	conf.MaxRetries = -1 // keep trying
+	conf.RetryBackoffMs = 50
+	client, err := NewWebSocketClient(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for accepted.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond) // wait until it is reconnecting
+	}
+	if accepted.Load() < 3 {
+		t.Fatal("the client is not reconnecting")
+	}
+
+	close(client.In())
+	select {
+	case _, open := <-client.Out():
+		if open {
+			t.Fatal("unexpected output")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the node did not finish after its input ended")
 	}
 }

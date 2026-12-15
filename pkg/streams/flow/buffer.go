@@ -46,8 +46,13 @@ func ParseOverflowPolicy(name string) (OverflowPolicy, error) {
 // Without a buffer every stage hands its element directly to the next one, so
 // a slow stage holds back everything upstream of it. A Buffer decouples the
 // two sides: it absorbs bursts up to its size and, when full, applies its
-// overflow policy. Error events (status >= 400) are never dropped: they are
-// kept even when the buffer is full, so a failure is not lost to overflow.
+// overflow policy. The buffer never holds more than its size.
+//
+// Error events (status >= 400) have priority over ordinary events: an
+// arriving error event takes the place of the oldest ordinary event, and an
+// ordinary event never displaces an error event. Only when the buffer is full
+// of error events is the overflow policy applied to them as well, so a
+// failure is lost to overflow only when nothing but failures is waiting.
 //
 // When the input closes, the elements still waiting are delivered before the
 // output closes.
@@ -117,6 +122,35 @@ func (b *Buffer) transmit(inlet streams.Inlet) {
 	close(inlet.In())
 }
 
+// victim chooses what to drop when element arrives at a full buffer: the
+// index of a queued element to remove, or -1 to drop element itself.
+func (b *Buffer) victim(queue []any, element any) int {
+	oldestOrdinary := -1
+	for i, queued := range queue {
+		if !streams.IsError(queued) {
+			oldestOrdinary = i
+			break
+		}
+	}
+	arrivingIsError := streams.IsError(element)
+	switch {
+	case arrivingIsError && oldestOrdinary >= 0:
+		// A failure displaces an ordinary event, whatever the policy.
+		return oldestOrdinary
+	case arrivingIsError:
+		// Only failures are waiting: the policy applies to them.
+		if b.policy == OverflowDropOldest {
+			return 0
+		}
+		return -1
+	case b.policy == OverflowDropOldest:
+		// -1 when only failures are waiting: they are kept.
+		return oldestOrdinary
+	default: // drop_newest
+		return -1
+	}
+}
+
 func (b *Buffer) stream() {
 	var queue []any
 	depth := func() {
@@ -151,20 +185,8 @@ func (b *Buffer) stream() {
 				in = nil
 				continue
 			}
-			if len(queue) >= b.size && !streams.IsError(element) {
-				if b.policy == OverflowDropNewest {
-					drop(element)
-					continue
-				}
-				// drop_oldest: make room by discarding the oldest element
-				// that is not an error event.
-				victim := -1
-				for i, queued := range queue {
-					if !streams.IsError(queued) {
-						victim = i
-						break
-					}
-				}
+			if len(queue) >= b.size {
+				victim := b.victim(queue, element)
 				if victim < 0 {
 					drop(element)
 					continue

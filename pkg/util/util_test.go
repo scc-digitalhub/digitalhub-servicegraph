@@ -852,3 +852,32 @@ func TestConvert_NumbersAndBooleansForStringFields(t *testing.T) {
 		t.Error("unknown fields must still be rejected")
 	}
 }
+
+// Integer values out of the data type's range, or with a fraction, are
+// errors; they used to wrap silently (UINT8 300 became 44).
+func TestConvertTensorData_IntegerRanges(t *testing.T) {
+	for _, tc := range []struct {
+		data, dataType string
+		ok             bool
+	}{
+		{`[0, 255]`, "UINT8", true},
+		{`[300]`, "UINT8", false},
+		{`[-1]`, "UINT8", false},
+		{`[1.5]`, "UINT8", false},
+		{`[-128, 127]`, "INT8", true},
+		{`[128]`, "INT8", false},
+		{`[65535]`, "UINT16", true},
+		{`[65536]`, "UINT16", false},
+		{`[-32769]`, "INT16", false},
+		{`[4294967295]`, "UINT32", true},
+		{`[4294967296]`, "UINT32", false},
+		{`[2147483648]`, "INT32", false},
+		{`[-1]`, "UINT64", false},
+		{`[1.5]`, "FP32", true},
+	} {
+		_, _, err := util.ConvertTensorData([]byte(tc.data), tc.dataType)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s: error = %v, want ok=%v", tc.dataType, tc.data, err, tc.ok)
+		}
+	}
+}

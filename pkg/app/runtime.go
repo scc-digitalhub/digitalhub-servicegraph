@@ -41,18 +41,25 @@ const (
 // for each service node (parsed configuration, HTTP connection pool, gRPC
 // connection) and the parsed spec of each ensemble. A node that cannot be
 // configured makes prepare fail, which is reported at start-up.
+//
+// The resources belong to a run: releaseShared frees them when the run ends,
+// and the next run (or the next GenerateFlow) builds them again.
 func (a *App) prepare() error {
-	a.prepareOnce.Do(func() {
-		a.factories = map[*model.Node]nodes.Factory{}
-		a.ensembles = map[*model.Node]*flow.EnsembleSpec{}
-		a.labels = map[*model.Node]string{}
-		a.drops = map[string]*dropLog{}
-		a.prepareErr = a.prepareNode(a.graph.Flow)
-		if a.prepareErr != nil {
-			a.releaseShared()
-		}
-	})
-	return a.prepareErr
+	a.prepMu.Lock()
+	defer a.prepMu.Unlock()
+	if a.prepared {
+		return nil
+	}
+	a.factories = map[*model.Node]nodes.Factory{}
+	a.ensembles = map[*model.Node]*flow.EnsembleSpec{}
+	a.labels = map[*model.Node]string{}
+	a.drops = map[string]*dropLog{}
+	if err := a.prepareNode(a.graph.Flow); err != nil {
+		a.closeFactories()
+		return err
+	}
+	a.prepared = true
+	return nil
 }
 
 func (a *App) prepareNode(node *model.Node) error {
@@ -94,6 +101,14 @@ func (a *App) prepareNode(node *model.Node) error {
 // releaseShared closes the node factories. It is called when the application
 // stops, after every flow has finished.
 func (a *App) releaseShared() {
+	a.prepMu.Lock()
+	defer a.prepMu.Unlock()
+	a.closeFactories()
+	a.prepared = false
+}
+
+// closeFactories closes the node factories; prepMu is held.
+func (a *App) closeFactories() {
 	for node, factory := range a.factories {
 		if err := factory.Close(); err != nil {
 			slog.Warn("Error releasing node resources", slog.String("node", node.Name), slog.Any("error", err))
@@ -362,6 +377,12 @@ func endSpan(element any) {
 	}
 }
 
+// stopRemaining returns what is left of the stop budget, with a small floor
+// so that a last flush is still attempted.
+func stopRemaining(runCtx context.Context) time.Duration {
+	return max(sources.DrainRemaining(runCtx), 100*time.Millisecond)
+}
+
 // healthPort returns the port of the health server from the HEALTH_PORT
 // environment variable (default 8090), or "" when it is disabled (HEALTH_PORT
 // set to 0 or "disabled", which is needed when several App instances run in
@@ -393,7 +414,7 @@ func shutdownTimeout() time.Duration {
 // Ready reports whether the application can currently process input: it is
 // running (not starting, stopping or stopped) and its source is ready.
 func (a *App) Ready() bool {
-	if a.state.Load() != stateRunning {
+	if a.state.Load() != stateRunning || a.stopRequested.Load() {
 		return false
 	}
 	a.srcMu.RLock()
@@ -428,11 +449,11 @@ func (a *App) HealthHandler() http.Handler {
 			return
 		}
 		status := "not ready"
-		switch a.state.Load() {
-		case stateStarting:
-			status = "starting"
-		case stateStopping, stateStopped:
+		switch {
+		case a.stopRequested.Load(), a.state.Load() == stateStopping, a.state.Load() == stateStopped:
 			status = "stopping"
+		case a.state.Load() == stateStarting:
+			status = "starting"
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprintf(w, `{"status":%q}`, status)
@@ -483,7 +504,13 @@ func (a *App) Run() error {
 // up reconnecting - in which case its error, if any, is returned.
 func (a *App) RunWithContext(ctx context.Context) error {
 	a.state.Store(stateStarting)
+	a.stopRequested.Store(false)
 	defer a.state.Store(stateStopped)
+
+	// SHUTDOWN_TIMEOUT bounds the whole stop. Its clock starts when the stop
+	// is requested (see the watcher below), and every phase - the source's
+	// shutdown and drain, the error sink, tracing - uses what remains.
+	runCtx := sources.WithDrainTimeout(ctx, shutdownTimeout())
 
 	stopHealth := a.startHealthServer()
 	defer stopHealth()
@@ -497,7 +524,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		}
 		slog.Info("OpenTelemetry tracing enabled")
 		defer func() {
-			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			flushCtx, cancel := context.WithTimeout(context.Background(), min(5*time.Second, stopRemaining(runCtx)))
 			defer cancel()
 			if err := shutdownTracing(flushCtx); err != nil {
 				slog.Warn("Error shutting down OpenTelemetry", slog.Any("error", err))
@@ -561,7 +588,18 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	}()
 	defer func() {
 		a.closeErrors()
-		errFlushed.Wait()
+		// Bounded by what remains of the stop budget: an error sink that
+		// cannot deliver must not hold the process past its grace period.
+		flushed := make(chan struct{})
+		go func() {
+			errFlushed.Wait()
+			close(flushed)
+		}()
+		select {
+		case <-flushed:
+		case <-time.After(stopRemaining(runCtx)):
+			slog.Warn("The error sink did not finish in time; error events still being delivered are lost")
+		}
 	}()
 
 	a.srcMu.Lock()
@@ -575,12 +613,15 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Start the stop budget's clock now, and stop reporting ready
+			// even if the run has not reached the running state yet.
+			sources.DrainDeadline(runCtx)
+			a.stopRequested.Store(true)
 			a.state.CompareAndSwap(stateRunning, stateStopping)
 		case <-running:
 		}
 	}()
 
-	runCtx := sources.WithDrainTimeout(ctx, shutdownTimeout())
 	a.state.Store(stateRunning)
 	if async {
 		return source.StartAsync(runCtx, a, sink)

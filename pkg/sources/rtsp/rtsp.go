@@ -85,7 +85,7 @@ func (s *RTSPSource) StartAsync(ctx context.Context, factory sources.FlowFactory
 	// Every session has ended (streamMedia waits for its producers): the
 	// input can be closed.
 	close(input)
-	sources.WaitDrained(flowDone, sources.DrainTimeout(ctx), s.logger)
+	sources.WaitDrained(flowDone, sources.DrainRemaining(ctx), s.logger)
 	return runErr
 }
 
@@ -102,8 +102,7 @@ func (s *RTSPSource) run(ctx context.Context, output chan any) error {
 	attempt := 0
 
 	for {
-		start := time.Now()
-		err := s.streamMedia(ctx, output)
+		delivered, err := s.session(ctx, output)
 		if ctx.Err() != nil {
 			s.logger.Info("Stopping: RTSP session closed")
 			return nil
@@ -112,9 +111,11 @@ func (s *RTSPSource) run(ctx context.Context, output chan any) error {
 			s.logger.Info("RTSP stream ended cleanly")
 			return nil
 		}
-		// If the session was active longer than the initial backoff it clearly connected
-		// successfully; reset retry state so brief disconnects don't exhaust max retries.
-		if time.Since(start) > initialBackoff {
+		// A session that delivered events was a working connection: a later
+		// failure starts a new series of attempts. How long the session
+		// lasted says nothing - a server that accepts the connection and
+		// then sends nothing keeps every attempt open until it times out.
+		if delivered > 0 {
 			attempt = 0
 			backoff = initialBackoff
 		}
@@ -144,6 +145,30 @@ func (s *RTSPSource) Ready() bool {
 	return s.playing.Load()
 }
 
+// session runs one RTSP session (see streamMedia) and returns how many events
+// it delivered to output.
+func (s *RTSPSource) session(ctx context.Context, output chan any) (delivered int64, err error) {
+	// The session's producers write to their own channel; a forwarder passes
+	// the events on and counts them.
+	sessionOut := make(chan any)
+	forwarded := make(chan struct{})
+	go func() {
+		defer close(forwarded)
+		for event := range sessionOut {
+			select {
+			case output <- event:
+				delivered++
+			case <-ctx.Done():
+			}
+		}
+	}()
+	err = s.streamMedia(ctx, sessionOut)
+	// streamMedia has stopped every producer before returning.
+	close(sessionOut)
+	<-forwarded
+	return delivered, err
+}
+
 // streamMedia establishes an RTSP session, sets up the configured track, and
 // streams data until the context is cancelled or the server closes the session.
 //
@@ -162,7 +187,15 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 	if err := c.Start(); err != nil {
 		return fmt.Errorf("starting RTSP client: %w", err)
 	}
-	defer c.Close()
+	// releaseTrack frees what the track's packet callbacks use (the H.264
+	// decoder). It runs after Close, which stops the callbacks.
+	var releaseTrack func()
+	defer func() {
+		c.Close()
+		if releaseTrack != nil {
+			releaseTrack()
+		}
+	}()
 	// The session context ends with this session, not with the source: it
 	// releases the producers of this session only. (Deferred after Close, so
 	// it is cancelled first and callbacks blocked on a send let go.)
@@ -176,7 +209,9 @@ func (s *RTSPSource) streamMedia(ctx context.Context, output chan any) error {
 
 	switch s.Conf.MediaType {
 	case MediaTypeVideo:
-		if err := setupVideoTrack(sessCtx, s.Conf, c, desc, output, s.logger); err != nil {
+		release, err := setupVideoTrack(sessCtx, s.Conf, c, desc, output, s.logger)
+		releaseTrack = release
+		if err != nil {
 			return err
 		}
 		if _, err := c.Play(nil); err != nil {

@@ -126,32 +126,32 @@ type HTTPEvent struct {
 	ctx       context.Context
 }
 
-func NewHTTPEvent(r *http.Request, maxIputSize int64) (*HTTPEvent, error) {
-	event := &HTTPEvent{ctx: r.Context()}
+// ErrBodyTooLarge is returned when a request body exceeds the configured
+// max_input_size; the source answers 413.
+var ErrBodyTooLarge = errors.New("request body exceeds max_input_size")
 
-	// Read request body with max size limit
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxIputSize))
-	if err != nil {
-		// http.Error(w, "Failed to read request body", http.StatusBadRequest)
-		return nil, errors.New("failed to read request body")
-	}
-	defer r.Body.Close()
-	event.body = body
-
-	event.r = r
-	event.timestamp = time.Now()
-	return event, nil
+// NewHTTPEvent reads the request into an event whose context is the
+// request's context.
+func NewHTTPEvent(r *http.Request, maxInputSize int64) (*HTTPEvent, error) {
+	return NewHTTPEventAsync(r.Context(), r, maxInputSize)
 }
-func NewHTTPEventAsync(ctx context.Context, r *http.Request, maxIputSize int64) (*HTTPEvent, error) {
-	event := &HTTPEvent{ctx: ctx}
 
-	// Read request body with max size limit
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxIputSize))
+// NewHTTPEventAsync reads the request into an event with the given context.
+// A body larger than maxInputSize is rejected with ErrBodyTooLarge rather than
+// cut short: a truncated image or JSON document would be processed as if it
+// were complete.
+func NewHTTPEventAsync(ctx context.Context, r *http.Request, maxInputSize int64) (*HTTPEvent, error) {
+	event := &HTTPEvent{ctx: ctx}
+	defer r.Body.Close()
+
+	// Read one byte more than allowed, to tell "exactly the limit" from "over".
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInputSize+1))
 	if err != nil {
-		// http.Error(w, "Failed to read request body", http.StatusBadRequest)
 		return nil, errors.New("failed to read request body")
 	}
-	defer r.Body.Close()
+	if int64(len(body)) > maxInputSize {
+		return nil, ErrBodyTooLarge
+	}
 	event.body = body
 
 	event.r = r

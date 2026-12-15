@@ -5,6 +5,7 @@
 package websocket
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -21,7 +22,10 @@ type WebSocketSink struct {
 	conf       Configuration
 	dialer     *ws.Dialer
 	connection *ws.Conn
-	in         chan any
+	// lost is closed by the connection's reader when the connection ends
+	// (the peer closed it or it broke).
+	lost chan struct{}
+	in   chan any
 
 	done   chan struct{}
 	logger *slog.Logger
@@ -71,8 +75,10 @@ func (s *WebSocketSink) connect() error {
 	if err != nil {
 		return err
 	}
-	s.connection = conn
+	lost := make(chan struct{})
+	s.connection, s.lost = conn, lost
 	go func() {
+		defer close(lost)
 		for {
 			if _, _, err := conn.NextReader(); err != nil {
 				return
@@ -107,6 +113,20 @@ func (s *WebSocketSink) reconnect() error {
 // write sends one message. When the connection is lost and reconnection is
 // configured, it reconnects and sends the message again, once.
 func (s *WebSocketSink) write(payload []byte) error {
+	// A connection the peer has closed may still accept a write (the
+	// operating system buffers it) and lose it without an error. When the
+	// reader has already seen the connection end, reconnect first.
+	select {
+	case <-s.lost:
+		if s.conf.MaxRetries == 0 {
+			return errors.New("the connection was closed by the peer and reconnection is disabled (max_retries: 0)")
+		}
+		s.logger.Warn("WebSocket sink connection lost, reconnecting")
+		if err := s.reconnect(); err != nil {
+			return err
+		}
+	default:
+	}
 	err := s.connection.WriteMessage(s.conf.MsgType, payload)
 	if err == nil || s.conf.MaxRetries == 0 {
 		return err

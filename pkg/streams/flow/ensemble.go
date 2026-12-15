@@ -151,7 +151,26 @@ type Ensemble struct {
 	resolvedNext int
 	dropped      uint64 // branch results that matched no element
 	late         uint64 // branch results for an already resolved event
-	logger       *slog.Logger
+
+	// correlating[i] is set once branch i has delivered a result (other than
+	// a passed-through error event) carrying the ID of one of the ensemble's
+	// events: its results are then matched
+	// by ID only, and a result with an ID the ensemble does not know (or no
+	// longer remembers) is discarded instead of being matched by arrival
+	// order.
+	correlating []bool
+	// owed[i] counts the events resolved without a result from branch i,
+	// for a branch matched by arrival order: the next owed[i] results of
+	// that branch belong to those events and are discarded, which keeps the
+	// following results paired with the right events.
+	owed []int
+
+	// evicted counts the events resolved by the pending limit since the
+	// last log line about it (see noteEviction).
+	evicted      uint64
+	evictLogTime time.Time
+
+	logger *slog.Logger
 }
 
 // group is one element waiting for its branch results.
@@ -176,18 +195,20 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 		spec = &EnsembleSpec{}
 	}
 	e := &Ensemble{
-		n:          n,
-		merge:      merge,
-		policy:     spec.OnError,
-		timeout:    time.Duration(spec.JoinTimeoutMs) * time.Millisecond,
-		maxPending: spec.MaxPending,
-		names:      make([]string, n),
-		inputs:     make([]*PassThrough, n),
-		out:        NewPassThrough(),
-		pending:    list.New(),
-		byID:       map[streams.ID][]*group{},
-		resolved:   map[streams.ID]int{},
-		logger:     slog.Default().With(slog.String("node", "ensemble")),
+		n:           n,
+		merge:       merge,
+		policy:      spec.OnError,
+		timeout:     time.Duration(spec.JoinTimeoutMs) * time.Millisecond,
+		maxPending:  spec.MaxPending,
+		names:       make([]string, n),
+		inputs:      make([]*PassThrough, n),
+		out:         NewPassThrough(),
+		pending:     list.New(),
+		byID:        map[streams.ID][]*group{},
+		resolved:    map[streams.ID]int{},
+		correlating: make([]bool, n),
+		owed:        make([]int, n),
+		logger:      slog.Default().With(slog.String("node", "ensemble")),
 	}
 	if e.policy == "" {
 		e.policy = FailFast
@@ -243,12 +264,28 @@ func (e *Ensemble) register(element any) {
 	}
 	// Keep the number of waiting elements bounded.
 	for e.pending.Len() > e.maxPending {
-		oldest := e.pending.Front().Value.(*group)
-		e.logger.Warn("Ensemble pending limit reached; resolving the oldest waiting event without all branch results",
-			slog.Int("max_pending", e.maxPending),
-			slog.String("event_id", string(oldest.id)))
-		e.resolve(oldest)
+		e.noteEviction()
+		e.resolve(e.pending.Front().Value.(*group))
 	}
+}
+
+// evictionLogInterval is the minimum time between two log lines about events
+// resolved by the pending limit.
+const evictionLogInterval = 10 * time.Second
+
+// noteEviction counts an event resolved by the pending limit and logs a
+// summary at most every evictionLogInterval: once the limit is reached, every
+// new event evicts one, and a line per event would flood the log.
+func (e *Ensemble) noteEviction() {
+	e.evicted++
+	if time.Since(e.evictLogTime) < evictionLogInterval {
+		return
+	}
+	e.logger.Warn("Ensemble pending limit reached; resolving the oldest waiting events without all branch results",
+		slog.Int("max_pending", e.maxPending),
+		slog.Uint64("resolved_since_last_report", e.evicted))
+	e.evicted = 0
+	e.evictLogTime = time.Now()
 }
 
 // Join starts collecting the results of the given branch outputs (one per
@@ -321,7 +358,10 @@ func (e *Ensemble) deliver(i int, value any) {
 	g.values[i] = value
 	g.have[i] = true
 	g.count++
-	if g.count == e.n {
+	// With fail_fast the first failure decides: the event is resolved at
+	// once instead of waiting for the slowest branch; the other branches'
+	// results for it are discarded as late when they come.
+	if g.count == e.n || (e.policy == FailFast && streams.IsError(value)) {
 		e.resolve(g)
 	}
 }
@@ -330,14 +370,25 @@ func (e *Ensemble) deliver(i int, value any) {
 //
 // A result carrying the ID of an event the ensemble knows is matched by that
 // ID only: to the waiting event, or - when that event is already resolved or
-// already has this branch's result - to nothing (stale). A result with an ID
-// the ensemble has never seen (the branch did not derive its output from its
-// input) or with no ID at all is matched by arrival order, to the oldest
-// element still waiting for branch i.
+// already has this branch's result - to nothing (stale).
+//
+// A result with an unknown ID is stale too when it can only be a result of
+// this ensemble's events that has been forgotten: when it descends from an
+// admitted event (it has an origin), or when its branch has already shown
+// that it preserves event IDs. Only the remaining results - from branches
+// that do not derive their output from their input, like the WebSocket
+// node, or that are not events - are matched by arrival order, to the oldest
+// element still waiting for branch i, after the results owed to events that
+// were resolved without them have been discarded.
 func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 	if ev, ok := value.(streams.Event); ok && ev != nil {
 		id := ev.GetID()
+		// An error event says nothing about how the branch treats IDs:
+		// nodes pass error events through unchanged, even nodes whose own
+		// results are new events (the WebSocket node).
+		preservesIDs := !streams.IsError(ev)
 		if waiting, known := e.byID[id]; known {
+			e.correlating[i] = e.correlating[i] || preservesIDs
 			for _, g := range waiting {
 				if !g.have[i] {
 					return g, false
@@ -346,8 +397,17 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 			return nil, true // duplicate result for a waiting event
 		}
 		if _, known := e.resolved[id]; known {
+			e.correlating[i] = e.correlating[i] || preservesIDs
 			return nil, true // late result for a resolved event
 		}
+		if e.correlating[i] || ev.GetOrigin() != nil {
+			return nil, true // late result for an event no longer remembered
+		}
+	}
+	if e.owed[i] > 0 {
+		// The result of an event that was resolved without it.
+		e.owed[i]--
+		return nil, true
 	}
 	for el := e.pending.Front(); el != nil; el = el.Next() {
 		if g := el.Value.(*group); !g.have[i] {
@@ -412,6 +472,12 @@ func (e *Ensemble) resolve(g *group) {
 			e.byID[g.id] = waiting
 		}
 		e.remember(g.id)
+	}
+	// Branches matched by arrival order still owe a result for this event.
+	for i := range g.have {
+		if !g.have[i] && !e.correlating[i] {
+			e.owed[i]++
+		}
 	}
 	if result := e.result(g); result != nil {
 		e.out.In() <- result

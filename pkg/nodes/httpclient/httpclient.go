@@ -172,6 +172,12 @@ func (hc *HttpClient) stream() {
 // returns an event - an unexpected panic becomes an error event for this
 // event, and the worker carries on with the next one.
 func (hc *HttpClient) process(msg streams.Event) (result streams.Event) {
+	// An event whose deadline has already passed (it waited too long
+	// upstream) is not sent: the answer could not be used, and the failure
+	// would be blamed on the service.
+	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", hc.name, ctx.Err()), transportErrorStatus(ctx.Err()))
+	}
 	if !hc.breaker.Allow() {
 		hc.metrics.BreakerRejected()
 		return streams.NewErrorEventFrom(msg,
@@ -188,13 +194,7 @@ func (hc *HttpClient) process(msg streams.Event) (result streams.Event) {
 			end(false)
 			return
 		}
-		switch {
-		case msg.GetContext() != nil && msg.GetContext().Err() != nil:
-			// The caller went away: says nothing about the service.
-			hc.breaker.Abandon()
-		default:
-			hc.breaker.Record(!serviceFailed)
-		}
+		hc.breaker.RecordOutcome(msg.GetContext(), serviceFailed)
 		end(!streams.IsError(result))
 	}()
 	result, serviceFailed = hc.call(msg)
@@ -394,6 +394,11 @@ func (c *HTTPProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error
 		m.BreakerState(int(state))
 		logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
 	})
+	if breaker != nil {
+		// A new breaker is closed. The metric is process-wide, and would
+		// otherwise keep the state of an earlier run of the same node.
+		m.BreakerState(int(resilience.Closed))
+	}
 	return &factory{conf: conf, client: client, transport: transport, name: name, breaker: breaker, metrics: m}, nil
 }
 

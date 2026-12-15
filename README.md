@@ -28,7 +28,7 @@ Receives HTTP requests and converts them into stream events.
 - `read_timeout` (int): Read timeout in seconds (default: 10)
 - `write_timeout` (int): Time allowed in seconds to handle a request, from reading its headers to the end of the response (default: `process_timeout` + 5). Keep it above `process_timeout`: a request that outlives `write_timeout` has its connection closed without a reply.
 - `process_timeout` (int): Processing timeout in seconds (default: 30)
-- `max_input_size` (int64): Maximum input size in bytes (default: 10MB)
+- `max_input_size` (int64): Maximum input size in bytes (default: 10MB). A larger request is rejected with status 413.
 - `response_headers` ([]string): Additional headers of the pipeline result to copy to the HTTP response in synchronous mode (case-insensitive). By default only `Content-Type`, `Content-Language`, `Content-Disposition` and `Retry-After` are forwarded; `Content-Length` is always computed from the returned body.
 
 Omitting `port` selects the default; `port: 0` asks the operating system for a free port.
@@ -51,6 +51,7 @@ Receives WebSocket messages and converts them into stream events.
 - `port` (int): Server port (default: 8080)
 - `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
 - `capacity` (int): Maximum number of concurrent client connections (default: 10). Further connection attempts are rejected with HTTP 503.
+- `max_message_size` (int): Largest message accepted from a client, in bytes (default: 10 MB). A larger message closes the connection with status 1009 (message too big).
 
 Clients connect to the `/ws` path. In request/reply mode (no output configured) a failed message is answered with a text message `{"status": <code>, "error": <details>}` (see [Error handling](#error-handling)).
 
@@ -69,7 +70,7 @@ Reads multipart MJPEG streams (commonly from IP cameras or video endpoints) and 
 - `url` (string): MJPEG stream URL (required)
 - `frame_interval` (int): Process every Nth frame (default: 1 — all frames)
 - `read_timeout` (int): Maximum time in seconds to wait for the connection or for the next frame before the stream is considered stalled and reconnected (default: 10)
-- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error.
+- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error. The count starts again only after a connection that delivered data: a server that accepts the connection and then sends nothing counts as a failed attempt.
 - `retry_backoff_ms` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000)
 
 The MJPEG source is stream-only: the graph must declare an `output` or `outputs` section.
@@ -97,7 +98,7 @@ Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 aud
 - `audio_max_size` (int): Maximum rolling audio buffer size in bytes (audio only, default: 1 048 576).
 - `audio_processing_interval` (int): Interval in ms at which the buffer is checked and a message emitted (audio only, default: 1000).
 - `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0).
-- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error.
+- `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error. The count starts again only after a connection that delivered data: a server that accepts the connection and then sends nothing counts as a failed attempt.
 - `retry_backoff` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000).
 
 The RTSP source is stream-only: the graph must declare an `output` or `outputs` section.
@@ -124,7 +125,7 @@ input:
     audio_processing_interval: 500
 ```
 
-Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. Audio events carry raw LPCM bytes in `GetBody()` with `Content-Type: audio/L16` and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream.
+Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. Audio events carry raw signed 16-bit PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec (LPCM, or G.711 expanded to PCM), with `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
 
 ## Sinks
 
@@ -217,7 +218,7 @@ Sends processed data via WebSocket connection.
 - `max_retries` (int): Reconnection attempts after the connection is lost: 0 = do not reconnect (default), -1 = keep trying
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
-With reconnection enabled, a message whose write fails is sent again on the new connection; without it, every message after the connection is lost is logged and discarded.
+With reconnection enabled, the sink reconnects as soon as it notices that the peer closed the connection, before writing the next message, and a message whose write fails is sent again on the new connection. A message written in the instant the connection drops, before the sink can know, can still be lost: WebSocket has no delivery acknowledgement. Without reconnection, every message after the connection is lost is logged and discarded.
 
 **Usage:**
 ```yaml
@@ -349,13 +350,15 @@ Executes multiple child nodes in parallel and merges their outputs.
      -  `merge_mode` (string): Merge mode ("concat" or "concat_template")
      -  `template` (string): Go text template in case of `concat_template`. It accepts the slice of maps as input, where each map represents the JSON-structured ouputs of the corresponding branches. The [custom template functions](#custom-template-functions) are available; output is not HTML-escaped.
 
-     -  `on_error` (string): What to do when a branch fails (produces an event with status ≥ 400) or produces no result: `fail_fast` (default) fails the ensemble with the error of the first failed branch; `partial` merges the branches that succeeded and fails only if none did.
+     -  `on_error` (string): What to do when a branch fails (produces an event with status ≥ 400) or produces no result: `fail_fast` (default) fails the ensemble with the error of the first failed branch, as soon as that branch reports it, without waiting for the others; `partial` merges the branches that succeeded and fails only if none did.
      -  `join_timeout_ms` (int): How long to wait for all branch results of one event; when it expires the missing branches count as failed (status 504 with `fail_fast`). Default: 0, no time limit.
      -  `max_pending` (int): Maximum number of events waiting for branch results (default: 1024). When exceeded, the oldest waiting event is resolved as if its join timeout had expired.
 
 The spec is validated strictly: unknown keys are rejected at startup.
 
-Branch results are joined **by event**, not by arrival order: each event keeps its ID through every node (see [Events and correlation](#events-and-correlation)), so branches may use several `num_instances` or take different times without the results of different events being merged together. A result that arrives after its event was resolved by `join_timeout_ms` or `max_pending` is discarded.
+Branch results are joined **by event**, not by arrival order: each event keeps its ID through every node (see [Events and correlation](#events-and-correlation)), so branches may use several `num_instances` or take different times without the results of different events being merged together. A result that arrives after its event was resolved (by `join_timeout_ms`, `max_pending`, or a `fail_fast` failure) is discarded, however late it is.
+
+Results of a branch that does not carry event IDs through (a WebSocket service node, whose replies are new messages) are matched by arrival order instead. That pairing stays correct after a timeout as long as the branch produces exactly one result per event, in order: the late result of a timed-out event is recognised as such and discarded.
 
 With `on_error: partial`, failed branches are left out of a `concat` merge; in a `concat_template` merge they keep their position as an empty object. The merged event carries the header `X-Ensemble-Failed-Branches` listing the names of the branches that did not contribute (add it to the HTTP source's `response_headers` to return it to the caller).
 
@@ -410,7 +413,7 @@ Any node can have a bounded **queue** in front of it:
 
 Without a queue, each node hands its event directly to the next one, so the slowest node sets the pace of everything before it, including the source. For a live stream that means falling behind: a camera producing 25 frames per second into a model that handles 3 per second is soon working on frames that are many seconds old. A small `drop_oldest` queue in front of the slow node keeps the source reading in real time and the node working on the latest frame; the frames it cannot handle are dropped and counted.
 
-Dropped events are not errors: they are counted in the `servicegraph_queue_dropped_total` metric and summarised in the log at most every 10 seconds per queue. Error events are never dropped by a queue.
+Dropped events are not errors: they are counted in the `servicegraph_queue_dropped_total` metric and summarised in the log at most every 10 seconds per queue. Error events have priority: an arriving error event takes the place of the oldest ordinary event, and ordinary events never displace error events. Only a queue full of error events drops them, according to its policy, so the queue never holds more than its size.
 
 A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own.
 
@@ -487,7 +490,7 @@ spec:
     reset_timeout: 30        # seconds before one trial call is let through (default: 30)
 ```
 
-A call fails, for this purpose, when the service cannot be reached, times out, or answers with a status ≥ 500 (after the node's retries); a 4xx answer means the service is working. While the circuit is open, events get an error with status 503 without the service being called. After `reset_timeout` one trial call is made: success closes the circuit, failure keeps it open for another period. The breaker belongs to the node and is shared by all its flows. Its state and the number of rejected events are available as [metrics](#metrics). The OpenInference node supports the same setting.
+A call fails, for this purpose, when the service cannot be reached, times out, or answers with a status ≥ 500 (after the node's retries); a 4xx answer means the service is working. A call cut short by the request's own deadline (the HTTP source's `process_timeout`) also counts as a failure, since the service did not answer in time; a call abandoned because the caller went away counts neither way. While the circuit is open, events get an error with status 503 without the service being called. After `reset_timeout` one trial call is made: success closes the circuit, failure keeps it open for another period. The breaker belongs to the node and is shared by all its flows. Its state and the number of rejected events are available as [metrics](#metrics). The OpenInference node supports the same setting.
 
 #### OpenInference Node
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
@@ -918,6 +921,272 @@ go run main.go <config.yaml> [key=value ...]
 ```
 
 ### Examples
+
+**Override the HTTP source port:**
+```bash
+./servicegraph config.yaml input.port=9090
+```
+
+**Point a service node at a different backend URL:**
+```bash
+./servicegraph config.yaml my-service.url=http://staging-backend:8000/api
+```
+
+**Override a nested spec field (e.g. a request header):**
+```bash
+./servicegraph config.yaml my-service.headers.Authorization="Bearer abc123"
+```
+
+**Override an output sink URL and the error sink URL simultaneously:**
+```bash
+./servicegraph config.yaml output.url=http://results:9000 error.url=http://errors:9001
+```
+
+**Change multiple settings across different nodes:**
+```bash
+./servicegraph pipeline.yaml \
+  input.port=8081 \
+  preprocessor.url=http://pre:5000/transform \
+  inference.address=triton:8001 \
+  inference.model_name=resnetv2 \
+  output.url=http://sink:9000/receive
+```
+
+Given a YAML graph like:
+```yaml
+input:
+  kind: "http"
+  spec:
+    port: 8080
+flow:
+  type: "sequence"
+  nodes:
+    - type: "service"
+      name: "inference"
+      config:
+        kind: "http"
+        spec:
+          url: "http://model:5000/predict"
+          method: "POST"
+output:
+  kind: "webhook"
+  spec:
+    url: "http://sink:9000/receive"
+```
+
+Running:
+```bash
+./servicegraph config.yaml input.port=9090 inference.url=http://model-v2:5000/predict output.url=http://new-sink:9000
+```
+
+…is equivalent to editing the YAML to use `port: 9090`, the new inference URL, and the new output URL before starting.
+
+## Environment Variable Interpolation
+
+YAML configurations support shell-style environment variable substitution that is applied **before** parsing, so any value (string, number, port, URL, header, …) can be sourced from the process environment.
+
+| Syntax | Behaviour |
+|--------|-----------|
+| `${VAR}` | Replaced with the value of `VAR`. If `VAR` is unset or empty, the placeholder is left untouched so YAML parsing remains predictable. |
+| `${VAR:-default}` | Replaced with the value of `VAR`, or with `default` when `VAR` is unset or empty. |
+| `$${VAR}` | Escape — emits a literal `${VAR}` without expansion. |
+
+Variable names must start with a letter or underscore and may contain letters, digits and underscores.
+
+**Example:**
+
+```yaml
+input:
+  kind: "http"
+  spec:
+    port: ${SG_HTTP_PORT:-8080}
+flow:
+  type: "service"
+  name: "inference"
+  config:
+    kind: "http"
+    spec:
+      url: "http://${MODEL_HOST}:${MODEL_PORT:-5000}/predict"
+      headers:
+        Authorization: "Bearer ${MODEL_API_KEY}"
+output:
+  kind: "webhook"
+  spec:
+    url: "${WEBHOOK_URL}"
+```
+
+Environment interpolation runs first; runtime `key=value` parameters (see [Runtime Parameters](#runtime-parameters)) are applied afterwards and therefore always win.
+
+## Strict Configuration Validation
+
+Each plugin's `spec` block is validated against its typed Go configuration with **unknown fields rejected**. A misspelled or unsupported key fails fast at startup with a clear error rather than being silently ignored:
+
+```text
+failed to validate input spec: json: unknown field "retry_backoff_ms"
+```
+
+This applies to every source, sink, and service-node configuration.
+
+## Operations
+
+### Graceful shutdown
+
+The application stops gracefully on `SIGINT` or `SIGTERM`:
+
+1. The source stops accepting input (the HTTP source finishes the requests in progress; the WebSocket source stops reading from its clients; stream sources disconnect) and `/ready` starts answering 503.
+2. Events already accepted are processed to the end and delivered: to the caller in request/reply mode, to the output sinks otherwise. WebSocket clients receive the results they are owed and then a "going away" close.
+3. The output and error sinks are flushed and closed, the connections to the services are closed, and the process exits with status 0.
+
+The whole stop is bounded by the `SHUTDOWN_TIMEOUT` environment variable (seconds, default 10): its clock starts at the signal, and each step - finishing requests, draining the flow, flushing the output and error sinks, flushing traces - gets only what remains. Events still being processed when it expires are lost and a warning is logged. Set it below your orchestrator's grace period (30 seconds by default on Kubernetes). A second signal terminates the process immediately.
+
+The application also stops on its own when its source ends: a stream that finishes ends it with status 0; a stream source that exhausts `max_retries` ends it with an error (status 1), so a supervisor can restart it instead of it idling without input.
+
+### Connections to services
+
+Each service node keeps its own connections for the lifetime of the application: an HTTP connection pool for an HTTP node, one gRPC connection for an OpenInference node. In request/reply mode every request (HTTP source) or connection (WebSocket source) is still processed by a flow of its own, so requests run concurrently, but all those flows share the node's connections instead of opening new ones.
+
+A WebSocket service node is different: it holds a session, and each flow has its own. The session is opened when the flow is created and closed when the flow ends (the request is answered, or the client connection closes). If it cannot be opened, the request is answered with status 502, or - for sources with a single flow - the application fails to start.
+
+### Health endpoint
+
+A lightweight HTTP server is started alongside the flow:
+
+| Path | Description |
+|------|-------------|
+| `GET /health` | Liveness. Returns `{"status":"ok"}` while the process is up. |
+| `GET /ready` | Readiness. Returns 200 `{"status":"ready"}` while the application can take input: it is running and its source is ready (listener bound for the HTTP and WebSocket sources, stream connected for the MJPEG and RTSP sources). Returns 503 with `starting`, `stopping` or `not ready` otherwise. |
+| `GET /metrics` | [Prometheus](https://prometheus.io/) metrics, see [Metrics](#metrics). |
+| `GET /debug/vars` | Standard Go [`expvar`](https://pkg.go.dev/expvar) handler exposing process and Service Graph counters as JSON. |
+
+The readiness check reflects Service Graph itself, not the services its nodes call: an unreachable service shows up as error events, not as "not ready".
+
+The listening port is controlled by the `HEALTH_PORT` environment variable (default `8090`). Set `HEALTH_PORT=0` (or `disabled`) to skip starting the health server, which is required when running multiple App instances in parallel (e.g. integration tests).
+
+### Metrics
+
+`GET /metrics` on the health port serves the following metrics in the Prometheus text format, together with the standard Go runtime and process metrics. `node` is the node's `name` (or a generated one such as `http-2` for an unnamed node); `kind` is `http` or `openinference`.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `servicegraph_events_in_total` | counter | Events accepted from the source. |
+| `servicegraph_events_error_total` | counter | Error events (status ≥ 400) produced by the flows. |
+| `servicegraph_node_events_total{node,kind,result}` | counter | Events processed by a service node, by `result` (`ok`, `error`). |
+| `servicegraph_node_duration_seconds{node,kind}` | histogram | Time a service node took to process an event, retries included. |
+| `servicegraph_node_in_flight{node,kind}` | gauge | Events a service node is processing right now. |
+| `servicegraph_queue_depth{node}` | gauge | Events waiting in the [queue](#node-queue) in front of a node. |
+| `servicegraph_queue_dropped_total{node}` | counter | Events dropped by that queue because it was full. |
+| `servicegraph_circuit_breaker_state{node,kind}` | gauge | State of the node's [circuit breaker](#circuit-breaker): 0 closed, 1 open, 2 half-open. |
+| `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
+| `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
+
+In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.
+
+A subset is also available as JSON at `/debug/vars` (`servicegraph_events_in_total`, `servicegraph_events_err_total`, `servicegraph_multisink_drops_total`), along with the standard Go runtime variables.
+
+### Tracing
+
+Tracing uses [OpenTelemetry](https://opentelemetry.io/) and is configured with the standard environment variables; it is enabled when `OTEL_TRACES_EXPORTER` is set to something other than `none` (for `otlp`, `OTEL_EXPORTER_OTLP_ENDPOINT` must be set too). `OTEL_SERVICE_NAME` sets the service name (default `servicegraph`).
+
+- The HTTP source creates a span per request. In asynchronous mode the span continues the caller's trace (`traceparent` header) and ends when the event leaves the flow, delivered or failed.
+- HTTP and OpenInference nodes create a span per call; outgoing HTTP requests carry the trace context.
+- Request and response bodies are **not** recorded in spans. Set `TRACE_BODIES=true` to record text bodies (truncated to 8 KiB); be aware that they may contain personal or confidential data.
+
+### Multi-output back-pressure
+
+When several sinks are enabled (see [Configuring outputs](#configuring-outputs)), each downstream sink is fed through its own bounded buffer (256 events). If a sink falls behind, new events for **that sink only** are dropped and counted; other sinks and the upstream pipeline are not blocked. A summary is logged when the multi-sink shuts down, and the running total is also visible in `servicegraph_multisink_drops_total`.
+
+## Quick Start
+
+1. Create a configuration file (e.g., `config.yaml`):
+
+```yaml
+input:
+  kind: "http"
+  spec:
+    port: 8080
+flow:
+  type: "sequence"
+  nodes:
+    - type: "service"
+      name: "backend-call"
+      config:
+        kind: "http"
+        spec:
+          url: "https://httpbin.org/post"
+          method: "POST"
+output:
+  kind: "stdout"
+```
+
+2. Run the application:
+
+```bash
+go run main.go <config.yaml>
+```
+
+You can override any `spec` value without editing the file by appending `key=value` pairs:
+
+```bash
+go run main.go config.yaml input.port=9090 backend-call.url=https://httpbin.org/anything
+```
+
+If no configuration file is provided, the application will display usage instructions.
+
+3. Send a test request:
+
+```bash
+curl -X POST http://localhost:8080/ -d "Hello, Service Graph!"
+```
+
+The request will be processed through the flow and the response will be printed to stdout.
+
+## Visual Service Graph Designer
+
+Service Graph includes a web-based visual designer for creating and configuring service graphs with an intuitive drag-and-drop interface.
+
+### Features
+
+- **Visual Graph Editor**: Drag-and-drop interface for designing service graphs
+- **Component Configuration**: Easy-to-use dialogs for configuring sources, sinks, and nodes
+- **YAML Import/Export**: Load existing configurations and export new ones
+- **Real-time Validation**: Instant feedback on configuration errors
+- **Support for All Components**: 
+  - Sources: HTTP, WebSocket, MJPEG
+  - Sinks: Stdout, File, Folder, Ignore, Webhook, WebSocket
+  - Nodes: HTTP, WebSocket, OpenInference
+  - Flow Types: Sequence, Ensemble, Switch
+
+### Getting Started
+
+1. Navigate to the web directory:
+```bash
+cd web
+```
+
+2. Install dependencies:
+```bash
+npm install
+```
+
+3. Start the development server:
+```bash
+npm run dev
+```
+
+4. Open your browser to `http://localhost:3000`
+
+### Usage
+
+- **Create New Graph**: Use the left panel to configure input sources and the right panel for output sinks
+- **Add Nodes**: Click on the graph canvas to add and configure service nodes
+- **Configure Components**: Click on any component to open its configuration dialog
+- **Import YAML**: Click the "Import" button to load an existing configuration file
+- **Export YAML**: Click "Export" to download your graph as a YAML file
+- **View YAML**: Toggle the YAML view to see the generated configuration in real-time
+
+See the [Web Designer README](web/README.md) for detailed documentation.
+
+## Examples
 
 The [`examples/`](examples/) directory contains complete scenarios: services started with Docker Compose and a pipeline that Service Graph runs against them. [examples/README.md](examples/README.md) lists them, with the prerequisites and the notes they share; each example's README explains how to run it and what the output should look like.
 
