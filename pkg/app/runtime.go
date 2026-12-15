@@ -62,6 +62,7 @@ func (a *App) prepare(startRun bool) (*sharedResources, error) {
 	res := &sharedResources{
 		factories: map[*model.Node]nodes.Factory{},
 		ensembles: map[*model.Node]*flow.EnsembleSpec{},
+		foreachs:  map[*model.Node]*flow.ForEachSpec{},
 		whens:     map[*model.Node]*expr.Program{},
 		labels:    map[*model.Node]string{},
 	}
@@ -108,6 +109,12 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 			return err
 		}
 		res.ensembles[node] = spec
+	case model.ForEach:
+		spec, err := flow.ParseForEachSpec(node.Config.Spec)
+		if err != nil {
+			return err
+		}
+		res.foreachs[node] = spec
 	case model.Switch:
 		for i := range node.Nodes {
 			branch := &node.Nodes[i]
@@ -230,6 +237,7 @@ type instance struct {
 	node     *model.Node
 	label    string
 	spec     *flow.EnsembleSpec // ensembles only
+	foreach  *flow.ForEachSpec  // foreach nodes only
 	when     *expr.Program      // switch branches with a "when" only
 	flow     streams.Flow
 	children []*instance
@@ -240,7 +248,7 @@ type instance struct {
 // of its own, such as a WebSocket session); the flows created so far are
 // recorded in created so the caller can release them.
 func (a *App) instantiate(ctx context.Context, res *sharedResources, node *model.Node, created *[]streams.Flow) (*instance, error) {
-	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node], when: res.whens[node]}
+	inst := &instance{node: node, label: res.labels[node], spec: res.ensembles[node], foreach: res.foreachs[node], when: res.whens[node]}
 	if node.Type == model.Service {
 		factory, ok := res.factories[node]
 		if !ok {
@@ -299,6 +307,16 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 			}
 		}
 		return f
+
+	case model.ForEach:
+		// The children are the body, run in sequence on every element; the
+		// foreach gathers their results into one event per incoming event.
+		each := flow.NewForEach(outlet, inst.foreach, inst.label)
+		body := each.Body()
+		for _, child := range inst.children {
+			body = a.wire(body, child)
+		}
+		return each.Join(body)
 
 	case model.Ensemble:
 		spec := inst.spec

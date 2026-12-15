@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The media variant of the Service Graph image: the binary is built with the
+# build tags "openh264" (the RTSP source decodes H.264 streams) and
+# "libjpegturbo" (JPEG frames are encoded and decoded by libjpeg-turbo, several
+# times faster than the Go implementation). Both link C libraries, so unlike
+# the default image this one is built with cgo and carries the two libraries.
+#
+# The image contains a build of OpenH264 from the Debian package. See
+# "Build variants" in the README about the H.264 patent licence before
+# distributing it.
+
+# The builder runs on the build machine's own architecture and cross-compiles
+# when the target architecture is another one, so a multi-arch build needs no
+# emulation.
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
+
+# The C toolchain and the two libraries for the target architecture: the
+# native ones, or a cross compiler and the libraries of the foreign
+# architecture.
+RUN set -eux; \
+    if [ "$(dpkg --print-architecture)" = "${TARGETARCH}" ]; then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends libturbojpeg0-dev libopenh264-dev; \
+    else \
+        case "${TARGETARCH}" in \
+            arm64) cross=aarch64-linux-gnu ;; \
+            amd64) cross=x86-64-linux-gnu ;; \
+            *) echo "unsupported target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+        esac; \
+        dpkg --add-architecture "${TARGETARCH}"; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends \
+            "gcc-${cross}" "libc6-dev-${TARGETARCH}-cross" \
+            "libturbojpeg0-dev:${TARGETARCH}" "libopenh264-dev:${TARGETARCH}"; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# Build, and collect the two shared libraries the binary loads at run time.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        arm64) triplet=aarch64-linux-gnu ;; \
+        amd64) triplet=x86_64-linux-gnu ;; \
+    esac; \
+    if [ "$(dpkg --print-architecture)" != "${TARGETARCH}" ]; then \
+        export CC="${triplet}-gcc"; \
+    fi; \
+    CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+        go build -trimpath -tags "openh264 libjpegturbo" -ldflags="-s -w" -o servicegraph .; \
+    mkdir -p /out/lib; \
+    cp -L "/usr/lib/${triplet}/libturbojpeg.so.0" "/usr/lib/${triplet}/libopenh264.so.7" /out/lib/
+
+# glibc and libstdc++ (which OpenH264 needs) come with this base image; the
+# default image, whose binary is static, uses the smaller "static" one.
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+WORKDIR /app
+
+COPY --from=builder /build/servicegraph /app/servicegraph
+COPY --from=builder /out/lib/ /app/lib/
+
+ENV LD_LIBRARY_PATH=/app/lib
+ENV HEALTH_PORT=8090
+
+EXPOSE 8080
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/app/servicegraph", "--healthcheck"]
+
+ENTRYPOINT ["/app/servicegraph"]

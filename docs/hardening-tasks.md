@@ -349,5 +349,5 @@ Scheduled by demand.
 - [x] Reject oversized HTTP requests with 413 instead of truncating them at `max_input_size` (done with the pull request review fixes).
 - [ ] Expose the existing filter, batch, window and throttle operators as YAML node types.
 - [ ] Graphs beyond a tree: named edges, multiple inputs.
-- [ ] Release image variant with H.264 support for the RTSP source.
+- [x] Release image variant with H.264 support for the RTSP source: the media variant (`Dockerfile.media`, image tags with the suffix `-media`), built with the `openh264` and `libjpegturbo` tags and published by the release workflow next to the default image. CI runs vet and the tests with both tags. See "Build Variants" in the README, including the note on H.264 licensing.
 - [ ] OpenInference: multi-dimensional template inputs, length-prefixed framing for `BYTES` input tensors (output tensors are done), model version in REST URLs; remove or implement the unused `data_field` and `output_tensor_spec` fields.

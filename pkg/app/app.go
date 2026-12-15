@@ -29,6 +29,8 @@ import (
 type sharedResources struct {
 	factories map[*model.Node]nodes.Factory
 	ensembles map[*model.Node]*flow.EnsembleSpec
+	// foreachs holds the parsed spec of every foreach node.
+	foreachs map[*model.Node]*flow.ForEachSpec
 	// whens holds the compiled "when" condition of every switch branch that
 	// has one.
 	whens map[*model.Node]*expr.Program
@@ -256,6 +258,7 @@ var validNodeTypes = map[model.NodeType]bool{
 	model.Ensemble: true,
 	model.Switch:   true,
 	model.Service:  true,
+	model.ForEach:  true,
 }
 
 func NewApp(graph model.Graph) (*App, error) {
@@ -370,14 +373,14 @@ func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error
 		if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
 			switch {
 			case insideEnsemble:
-				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble, which needs a result from every branch", node.Name)
+				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Name)
 			case replies:
 				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Name)
 			}
 		}
 	}
 	for i := range node.Nodes {
-		if err := validateDroppingNodes(&node.Nodes[i], replies, insideEnsemble || node.Type == model.Ensemble); err != nil {
+		if err := validateDroppingNodes(&node.Nodes[i], replies, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach); err != nil {
 			return err
 		}
 	}
@@ -457,6 +460,27 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 				return err
 			}
 		}
+	case model.ForEach:
+		if len(node.Nodes) == 0 {
+			return fmt.Errorf("foreach node must have child nodes")
+		}
+		if _, err := flow.ParseForEachSpec(node.Config.Spec); err != nil {
+			return err
+		}
+		// The results of the elements are matched to them by event ID: a
+		// node that starts new events cannot be part of the body.
+		for i := range node.Nodes {
+			if containsWebSocketNode(&node.Nodes[i]) {
+				return fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Name)
+			}
+		}
+		// Like an ensemble, a foreach needs a result for everything it sends:
+		// nothing inside it may drop events.
+		for i := range node.Nodes {
+			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
+				return err
+			}
+		}
 	case model.Switch:
 		if len(node.Nodes) < 2 {
 			return fmt.Errorf("switch node must have at least two child nodes")
@@ -528,7 +552,7 @@ func validateQueue(node *model.Node, insideEnsemble bool) error {
 	// drops events would leave the ensemble waiting for results that never
 	// come. Dropping belongs in front of the ensemble.
 	if insideEnsemble && policy != flow.OverflowBlock {
-		return fmt.Errorf("node %q: a queue inside an ensemble branch cannot drop events (overflow %q); put the queue on the ensemble node", node.Name, policy)
+		return fmt.Errorf("node %q: a queue inside an ensemble branch or a foreach cannot drop events (overflow %q); put the queue on the ensemble or foreach node", node.Name, policy)
 	}
 	return nil
 }

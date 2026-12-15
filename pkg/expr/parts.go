@@ -54,6 +54,12 @@ func newPartValue(part streams.Part) ref.Val {
 		items := list.Items()
 		values := make([]ref.Val, len(items))
 		for i, item := range items {
+			if raw, isRaw := item.(*payload.Raw); isRaw {
+				// A plain value (a JSON result, a text): decoded like a body.
+				data, _ := raw.Bytes()
+				values[i] = decodedValue(DecodeBody(data, raw.ContentType()))
+				continue
+			}
 			values[i] = newPartValue(item)
 		}
 		return types.NewRefValList(types.DefaultTypeAdapter, values)

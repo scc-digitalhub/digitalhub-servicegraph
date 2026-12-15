@@ -41,3 +41,31 @@ jobs:
 
       - name: Test (race detector)
         run: go test -race -count=1 ./...
+
+  # The media variant: the same checks with the build tags that link
+  # libjpeg-turbo and OpenH264 (see Dockerfile.media).
+  test-media:
+    name: Vet & test (media build tags)
+    runs-on: ubuntu-latest
+    env:
+      HEALTH_PORT: "0"
+      MEDIA_TAGS: "openh264 libjpegturbo"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install libjpeg-turbo and OpenH264
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libturbojpeg0-dev libopenh264-dev
+
+      - name: Vet
+        run: go vet -tags "$MEDIA_TAGS" ./...
+
+      - name: Test (race detector)
+        run: go test -race -count=1 -tags "$MEDIA_TAGS" ./...

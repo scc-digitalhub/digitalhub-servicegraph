@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Data transformation in the service graph: design
 
-- Status: phases 1 to 4 are implemented, apart from one example of phase 3 (see [Tasks](#tasks)); phase 5 is scheduled by demand. Written 15 December 2026.
+- Status: phases 1 to 4 are implemented, apart from one example of phase 3 (see [Tasks](#tasks)). Of phase 5, which is scheduled by demand, fan-out and gather (the `foreach` node) and the media build variant (libjpeg-turbo, H.264) are implemented. Written 15 December 2026.
 - Scope: how a graph converts data between services (JSON reshaping, image and audio conversion, tensor preparation) without calling a service for it.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -250,7 +250,7 @@ Example: crop the detections, prepare a batch for a classifier served over Open 
 Decisions:
 
 - **Dynamic parameters are expressions when they are strings.** `boxes`, `box`, `regions` and `labels` take a literal value or, as a string, a CEL expression over the event, compiled at start-up. All the expressions of a node share the event's variables, so its body is decoded once.
-- **A list of crops stays one event.** `crop` with `boxes` yields a list part (`payload.List`); the image operations after it work on each element, and `to_tensor` turns it into one batched tensor. This keeps the one-request-one-reply contract of synchronous sources. Fanning out into one event per crop, and gathering the results, interacts with event correlation and is deferred (see [Roadmap](#roadmap), phase 5).
+- **A list of crops stays one event.** `crop` with `boxes` yields a list part (`payload.List`); the image operations after it work on each element, and `to_tensor` turns it into one batched tensor. Processing the elements one by one, with a service call per element, is what the `foreach` node is for (see [Fan-out and gather](#6-fan-out-and-gather-the-foreach-node)).
 - **Cropping copies nothing.** A crop is a view of the image it was cut from (a sub-image), and resizing reads the source in whatever form it has. A decoded video frame goes through `crop`, `resize` and `to_tensor` without being converted as a whole or encoded.
 - **Pure Go**: the standard `image`, `image/jpeg` and `image/png` packages and `golang.org/x/image/draw` for scaling (its bilinear and bicubic scalers take every source pixel into account when reducing, as Pillow does). Blur, pixelate, drawing and tensor conversion are small loops written in the project.
 - **Failures are errors of the event**: an operation that cannot work on what an event holds (bytes that are not an image, a box outside the image, crops of different sizes in one batch) makes the event an error with status 422 naming the node and the operation.
@@ -286,6 +286,34 @@ When the result of a node is audio, the `X-Audio-*` headers of the event are upd
 
 Anything the catalog and CEL cannot express is a service node, as today: a DigitalHub Python function, or any HTTP, WebSocket or Open Inference service. The platform already isolates and scales these. Preprocessing that needs a GPU is deployed with the model.
 
+### 6. Fan-out and gather: the `foreach` node
+
+A list part keeps the elements of an event together, which is enough for the media operations and for a batch tensor. It is not enough when each element needs a service call of its own (a classifier that takes one picture) or its own pass through several nodes. The `foreach` node (`type: foreach`) does that:
+
+```yaml
+- type: "foreach"
+  name: "per-crop"
+  config:
+    spec:
+      items: 'parts.crops'      # the list: a list part or a list of values
+      on_error: "fail_fast"     # or "partial"
+  nodes:                        # the body, run in sequence on every element
+    - type: "service"
+      name: "classify"
+      config: {kind: "http", spec: {url: "http://classifier/predict-one", num_instances: 4}}
+```
+
+How it works:
+
+- **Fan-out.** For an event, `items` gives n elements. The node emits n sub-events into its body. A sub-event has the element as its content, the named parts of the event, a part `foreach` with its `index` and the `count`, and the ID of the event followed by `#` and the index.
+- **Correlation by ID.** Every node derives its result from its input and so keeps the ID. The results of the body are matched to their event and element by that ID alone, in whatever order they arrive. Because sub-events have IDs of their own, an ensemble inside the body joins the branches of one element and does not mix elements up; a nested `foreach` appends its own index.
+- **Gather.** When the n results are in, the node emits one event: a list part of the results, in element order, continuing the original event (ID, origin, named parts).
+- **Synchronous sources.** The node is a composite, like the ensemble: one event in, one event out. A graph that replies to its caller therefore needs no special handling. This is why fan-out and gather are one node and not two.
+- **Errors in a sub-event.** With `fail_fast` the event fails with the error of the first element known to have failed, at once; the later results of that event are discarded. With `partial` failed elements are `null` in the list, and the event fails only if all did. Headers say which elements failed. An empty list gives an empty list; `items` that is not a list, or more than `max_items` elements (default 1024), is a 422.
+- **What the body may not contain**, checked at start-up: a WebSocket service node (its replies carry no ID), and anything that may drop events (a dropping queue, a media node with `vad`). Under these rules every sub-event is answered, so the node needs no join timeout. Should a result be lost all the same, the event is reported as an error when the flow ends.
+
+Not built: a merge expression on the node (a `transform` node after it does that), and a bound on how many elements of one event are in the body at once (the `num_instances` of the body's nodes bound the work, not the number of sub-events waiting).
+
 ## Decisions and rejected alternatives
 
 | Decision | Alternatives considered | Reason |
@@ -295,7 +323,7 @@ Anything the catalog and CEL cannot express is a service node, as today: a Digit
 | No embedded scripting runtime in the first version | **Starlark**: Python-like, deterministic, step limits. **JavaScript** (`goja`), **Lua** (`gopher-lua`): familiar but one runtime per worker and weaker limits. **WASM** (`wazero`): fast and sandboxed, but users need a compiler toolchain and the project needs a data-passing convention. | Python service nodes already are the escape hatch. A second language in the engine is a cost without a known user. Revisit with evidence (see open questions). |
 | Declarative operation list for media | Media functions callable from a script | Pixel and sample loops must be native either way; a list validates at start-up and needs no interpreter. |
 | Pure Go image stack, optional libjpeg-turbo | **libvips** (`govips`): fastest, but CGO and a native library in every image. **GoCV**: one-to-one with the `cv2` code, but hundreds of MB and manual memory management. | Keeps `CGO_ENABLED=0` as the default. Only the JPEG codec is likely to need native speed. |
-| Batch within one event for crops | Fan-out to one event per crop with a gather step | Keeps the synchronous reply contract. Fan-out is deferred, not rejected. |
+| Batch within one event for crops, and a `foreach` node for per-element work | Separate fan-out and gather nodes placed anywhere in a sequence | A list is one value the media operations and a batch tensor handle without more events. Where elements must be processed one by one, one composite node does both halves, so an event in is always one event out and the reply contract of synchronous sources holds by construction. Separate nodes can be left unbalanced. |
 
 ## Compatibility
 
@@ -309,7 +337,7 @@ Anything the catalog and CEL cannot express is a service node, as today: a Digit
 | Item | Risk or question | How it is settled |
 |---|---|---|
 | Memory of raw frames | A 1080p I420 frame is about 3 MB, RGB about 6 MB, against roughly 100 to 300 KB as JPEG. A queue of N events holds N frames. | Document it; default queue sizes for nodes fed by a video source; measure in phase 2. Converting to the model's input size early keeps frames small. |
-| Pure Go JPEG speed | Limits the frame rate of high-resolution streams wherever a JPEG is really needed (an HTTP service, a sink). | Measured in phase 2 (see the tasks): libjpeg-turbo encodes a 1080p frame about 9 times faster and decodes it about 5 times faster. A build tag for it is justified for graphs that send high-resolution frames as JPEG at more than a few frames per second; it stays in phase 5. Frames that go to a model as tensors no longer pass through JPEG at all. |
+| Pure Go JPEG speed | Limits the frame rate of high-resolution streams wherever a JPEG is really needed (an HTTP service, a sink). | Measured in phase 2: libjpeg-turbo encodes a 1080p frame about 9 times faster and decodes it about 5 times faster. The `libjpegturbo` build tag and the media image variant provide it (phase 5). Frames that go to a model as tensors do not pass through JPEG at all. |
 | Lazy conversion under sharing | Two branches asking for the same conversion at once. | Conversions are guarded per part and tested under the race detector. |
 | CEL ergonomics | Strict numeric types and errors on missing fields surprise authors. | Cross-type comparison and optional types are enabled; documentation leads with both traps; error messages name the expression. |
 | Is CEL plus the catalog enough? | Unknown until real pipelines are migrated. | Phase 1 and phase 3 each end by rewriting existing examples. Any transformation that still needs a Python service is recorded; a recurring pattern becomes a catalog operation or a custom function, and only a class of them justifies Starlark or WASM. |
@@ -326,7 +354,7 @@ Each phase is independently releasable and states when it is done. Sizes are rou
 | 2 | Typed payloads | L | — |
 | 3 | Image operations (`media` node) | L | 2 |
 | 4 | Audio operations | M | 2, catalog from 3 |
-| 5 | By demand: fan-out and gather, libjpeg-turbo, log-mel, scripting review | — | 3, 4 |
+| 5 | By demand: fan-out and gather (done), libjpeg-turbo, log-mel, scripting review | — | 3, 4 |
 
 Phases 1 and 2 are independent and can run in parallel. Phase 1 delivers the most for the least: it fixes JSON manipulation without touching the event model.
 
@@ -526,13 +554,22 @@ The example, run against its services in containers:
 
 Scheduled when a pipeline needs it.
 
-- [ ] Fan-out and gather: one event per element of a list part, results joined by event ID; defined behaviour for synchronous sources and for errors in a sub-event.
-- [ ] `libjpegturbo` build tag and release image variant, for graphs that produce or read JPEGs of high-resolution frames at a high rate (see the phase 2 benchmark) (together with the H.264 image variant from the hardening list).
+- [x] Fan-out and gather: the `foreach` node (15 December 2026). One event per element of a list, results joined by event ID, one gathered event per incoming event; `fail_fast` and `partial` for failed elements; refused at start-up with a WebSocket node or anything that drops events in its body. Code in `pkg/streams/flow/foreach.go`; tests at flow level and through the HTTP source in request/reply and asynchronous mode.
+- [x] `libjpegturbo` build tag and release image variant, together with the H.264 image variant from the hardening list (15 December 2026). Details under "The media variant" below.
 - [ ] `log_mel` with parity tests against the Whisper and librosa implementations.
 - [ ] Review of the transformations still done in Python services after phases 1 to 4; decide whether a script node (Starlark) or WASM modules are warranted.
 - [ ] Additional image formats (WebP decode) and operations requested by users.
 - [ ] `multipart` requests from the HTTP node, to send an image and its metadata without base64.
 - [ ] OpenInference node: build the JSON response document only when the body is read, once a way to report a tensor that JSON cannot express (NaN) is settled.
+
+The media variant (15 December 2026):
+
+- **Build tag `libjpegturbo`** (`pkg/streams/payload/jpeg_turbo.go`, with `jpeg_std.go` as the default): the JPEG codec of image parts is libjpeg-turbo, through its TurboJPEG interface and cgo. Everything that encodes or decodes a JPEG goes through the image part, so the tag changes one place. A decoded video frame is compressed from its planes as they are; other images from their RGB values. Decoding gives the image types the standard library gives, so nothing downstream changes. What libjpeg-turbo is not used for (PNG, JPEGs that are not YCbCr or gray) and whatever it fails on is left to the standard library, so both builds accept and refuse the same files. Compressors and decompressors are pooled.
+- **Results** on a 1080p frame, one core, Linux arm64 (`BenchmarkFrame_*` in `pkg/streams/payload`): encoding 14.3 ms → 2.4 ms, decoding 9.2 ms → 1.6 ms. Building a model request that carries the frame as a JPEG: 22.9 ms → 4.6 ms. Pictures encoded or decoded by the two implementations differ by 0.4 to 1.9 levels out of 255 per pixel value on average.
+- **Image variant** (`Dockerfile.media`): built with the tags `openh264` and `libjpegturbo`, for `linux/amd64` and `linux/arm64`. The builder runs on the build machine's architecture and cross-compiles with the Debian cross toolchain and the libraries of the target architecture, so a multi-arch build needs no emulation. The final image is distroless (`cc`, non-root) with the two shared libraries next to the binary: about 60 to 70 MB. The release workflow publishes it with the tag suffix `-media`; CI runs vet and the full test suite, with the race detector, with both tags.
+- **Verified:** the full suite with both tags in a Linux container; the image built natively (arm64) and cross-compiled (amd64 from arm64), each started and sent a picture through a `media` node. The start-up line reports `jpeg_codec=libjpeg-turbo h264=true`. **Not verified:** the workflows themselves, and a build with BuildKit, which was not available where this was done (the legacy builder was used, with the platform arguments BuildKit sets given by hand).
+- **Not built:** decoding a JPEG at reduced size (libjpeg-turbo can decode at 1/2, 1/4 or 1/8 scale, which makes "large JPEG to a model-sized tensor" several times cheaper again). It would make `resize` give slightly different pictures in the two builds, so it is left until a graph needs it.
+- **H.264 licensing:** the image contains OpenH264 built by Debian from source. Cisco's payment of the H.264 patent fees covers only the binaries Cisco itself distributes. The README says so; whether the image can be distributed is a decision for the project.
 
 ## References
 

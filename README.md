@@ -15,6 +15,43 @@ The core architecture revolves around:
 - **Flows**: Processing pipelines composed of nodes that transform, filter, aggregate, or route data
 - **Sinks**: Output destinations that handle processed data (e.g., files, webhooks, WebSocket clients)
 
+## Build Variants
+
+Service Graph is built in two variants. They run the same graphs; they differ in two things that need C libraries.
+
+| | Default | Media |
+|---|---|---|
+| Build | `go build .` (pure Go, static binary) | `go build -tags "openh264 libjpegturbo" .` (cgo) |
+| Image tag | `<version>`, `latest` | `<version>-media`, `latest-media` |
+| H.264 streams in the [RTSP source](#rtsp-source) | No (MJPEG video and audio only) | Yes, decoded with OpenH264 |
+| JPEG encoding and decoding | Go standard library | libjpeg-turbo |
+| Needs at run time | Nothing | `libopenh264` and `libturbojpeg` (in the image) |
+
+**When the media variant matters.** For H.264 cameras, always: the default variant cannot read them. For JPEG, when a graph encodes or decodes many large frames: on a 1080p frame libjpeg-turbo encodes in about 2.4 ms against 14 ms, and decodes in 1.6 ms against 9 ms (one core, arm64). A graph that sends one 1080p stream at 30 frames per second to a service as JPEG keeps a core busy in the default variant. A graph that sends its frames to a model as tensors does not encode them at all and gains nothing from it (see [Images, audio and tensors](#images-audio-and-tensors)).
+
+The two tags are independent: build with only `openh264` or only `libjpegturbo` to get one of the two. The pictures the two JPEG implementations produce are not byte for byte the same, but differ by about one level out of 255 per pixel value on average. On start-up the application logs what it was built with:
+
+```
+level=INFO msg="Service Graph starting" jpeg_codec=libjpeg-turbo h264=true
+```
+
+**Building the media variant.** It needs a C compiler and the two libraries with their headers:
+
+```bash
+# Debian, Ubuntu
+sudo apt-get install libturbojpeg0-dev libopenh264-dev
+# macOS (Homebrew)
+brew install jpeg-turbo openh264
+
+make build-media        # or: CGO_ENABLED=1 go build -tags "openh264 libjpegturbo" -o servicegraph .
+make test-media         # the tests, with the same tags
+make docker-build-media # the image, from Dockerfile.media
+```
+
+`Dockerfile.media` builds the image for `linux/amd64` and `linux/arm64`; its builder cross-compiles, so a multi-arch build needs no emulation. The release workflow publishes it next to the default image.
+
+**H.264 licensing.** The media image contains OpenH264 as built by Debian from Cisco's BSD-licensed source. H.264 itself is covered by patents. Cisco pays the licence fees only for the binaries it builds and distributes itself, which the user of an application downloads from Cisco; a build from source, such as the one in this image, is not covered by that arrangement. Check what applies to you before you distribute the media image or deploy it commercially. The default image contains no H.264 code.
+
 ## Sources
 
 Service Graph supports the following source types:
@@ -88,7 +125,7 @@ input:
 The MJPEG source emits events where `GetBody()` returns the JPEG bytes and `GetFrameNumber()` exposes the 1-based frame index.
 
 ### RTSP Source
-Connects to an RTSP server and emits either MJPEG video frames or LPCM/G.711 audio chunks as events. For audio, LPCM is preferred; G.711 µ-law/A-law is used as a fallback when LPCM is not present in the stream. G.711 samples are expanded to 16-bit linear PCM before being emitted. The codec is auto-detected from the stream; an error is returned if no supported format is found. For video, MJPEG is recognised both with the standard payload type and when the server announces it with a dynamic one (`a=rtpmap:96 JPEG/90000`, as go2rtc does). Supports automatic reconnection with exponential back-off.
+Connects to an RTSP server and emits either video frames (MJPEG, or H.264 in the [media variant](#build-variants)) or LPCM/G.711 audio chunks as events. In the default variant a stream that offers only H.264 video is refused with an error that says so. For audio, LPCM is preferred; G.711 µ-law/A-law is used as a fallback when LPCM is not present in the stream. G.711 samples are expanded to 16-bit linear PCM before being emitted. The codec is auto-detected from the stream; an error is returned if no supported format is found. For video, MJPEG is recognised both with the standard payload type and when the server announces it with a dynamic one (`a=rtpmap:96 JPEG/90000`, as go2rtc does). Supports automatic reconnection with exponential back-off.
 
 **Configuration:**
 - `url` (string): RTSP stream address (required).
@@ -421,6 +458,54 @@ If no condition matches and there is no default branch, the event becomes an err
 
 Branches run independently, so the switch does not guarantee that events leave it in the order they arrived.
 
+### Foreach Node
+Processes every element of a list on its own and gathers the results into one event. Use it to call a service once per element (a classifier that takes one picture, for every crop of an image), or to run any sequence of nodes per element, in parallel.
+
+**Configuration:**
+- `type`: "foreach"
+- `name` (string): Optional node name
+- `nodes` ([]Node): The **body**: the nodes run, in sequence, on every element
+- `config`:
+  - `spec`:
+    - `items` (string): [Expression](#expressions) that gives the list: a list of images (`parts.crops`) or of values (`body.detections`)
+    - `on_error` (string): What happens when the processing of an element fails: `fail_fast` (default) or `partial`
+    - `max_items` (int): Largest number of elements of one event (default: 1024). An event with more is an error with status 422.
+
+```yaml
+- type: "foreach"
+  name: "per-crop"
+  config:
+    spec:
+      items: 'parts.crops'
+  nodes:
+    - type: "service"
+      name: "classify"                  # called once per crop, with the crop as the request body
+      config:
+        kind: "http"
+        spec:
+          url: "http://classifier:8083/predict-one"
+          num_instances: 4              # four crops at a time
+```
+
+For every event, the node evaluates `items` and sends each element through the body as an event of its own:
+
+- its **content** is the element: `body` in the expressions of the body, and what a service node sends;
+- it carries the **[named parts](#images-audio-and-tensors)** of the original event, so the body can still use them, plus a part named `foreach` that says where the element stands: `parts.foreach.index` (from 0) and `parts.foreach.count`;
+- its **ID** is the ID of the original event followed by `#` and the index of the element (`…-1f#2`). It is what services receive in `X-Event-Id`, and what matches every result to its element.
+
+When all the elements have been processed, the node emits **one event** whose content is the list of their results, in the order of the elements, whatever order they finished in. It continues the original event: same ID, origin and named parts. In expressions it is a list: `zip(parts.detections, body).map(p, merge(p[0], {"label": p[1].breed}))` puts the result of each crop back on its detection. Serialized, it is a JSON array (results that are images are base64 strings).
+
+Because the node emits exactly one event for every event it receives, it can be used anywhere a service node can, including a graph that replies to its caller: one request, one reply.
+
+- **An empty list** gives an empty list (`[]`); the body is not run.
+- **`items` that is not a list**, or that cannot be evaluated, makes the event an error with status 422.
+- **An element that fails** (its processing ends in an event with status ≥ 400): with `fail_fast`, the event fails with the error of that element, as soon as it is known and without waiting for the others; the header `X-Foreach-Failed-Item` says which element it was. With `partial`, the failed elements are `null` in the list and the header `X-Foreach-Failed-Items` lists them; the event fails only if every element failed.
+- **Error events** from earlier nodes go around the node.
+
+The body may contain any node, including ensembles, switches and other foreach nodes, with two exceptions, both refused at start-up: a WebSocket service node, whose replies do not say which element they answer, and anything that may drop events (a [node queue](#node-queue) that drops, a media node with `vad`). Named parts set inside the body are not kept; the results are.
+
+The elements of one event are processed concurrently up to the `num_instances` of the nodes in the body, and share those workers with the elements of other events. The results of different events may leave the node in another order than the events arrived.
+
 ### Node queue
 
 Any node can have a bounded **queue** in front of it:
@@ -681,7 +766,7 @@ An image operation takes an image, or a list of images (it then works on each). 
 - **`to_tensor`** computes `(pixel × scale − mean) / std` per channel, with pixel values from 0 to 255: `scale: 0.00392156862745098` (1/255) gives what torchvision's `ToTensor` gives, and `mean`/`std` what its `Normalize` does. `scale` defaults to 1. A `UINT8` tensor holds the pixel values as they are. With a layout that starts with `N` the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first).
 - **`blur`** blurs each region on its own, so nothing outside a region bleeds into it. With `kernel` and no `sigma` the strength is the one OpenCV derives from the kernel size: `kernel: 51` is `cv2.GaussianBlur(roi, (51, 51), 0)`.
 
-A list of images is serialized as a JSON array of base64 strings, and in an expression it is a list: `{"images_b64": parts.crops}`.
+A list of images is serialized as a JSON array of base64 strings, and in an expression it is a list: `{"images_b64": parts.crops}`. To process its elements one by one, for example to call a service once per crop, put the nodes in a [foreach node](#foreach-node).
 
 The operations give what Pillow, OpenCV and torchvision give for the same input: cropping and the conversion to a tensor exactly, resizing, blurring and gray conversion within one or two levels out of 255 per pixel value. Decoding a JPEG differs slightly more from libjpeg, where colours change sharply (on photographs less than one level on average).
 
@@ -1197,7 +1282,7 @@ input:          # Input source configuration
     # ... source config
 
 flow:           # Processing flow
-  type: string  # Node type ("sequence", "ensemble", "switch", "service")
+  type: string  # Node type ("sequence", "ensemble", "switch", "foreach", "service")
   name: string  # Optional name
   # ... additional node config
 

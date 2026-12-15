@@ -98,6 +98,10 @@ import (
 )
 
 // OpenH264Decoder wraps OpenH264 decoder
+// Available reports whether this binary can decode H.264: it can when built
+// with the openh264 tag.
+const Available = true
+
 type OpenH264Decoder struct {
 	dec *C.ISVCDecoder
 }

@@ -7,7 +7,10 @@ package payload
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 )
@@ -25,6 +28,32 @@ type List struct {
 
 var _ streams.Part = (*List)(nil)
 
+// rawElement returns bytes of a content type as an element of a JSON array,
+// by the rules expressions read a body with: a JSON document (declared, or
+// an object or array that is not declared as anything else) as it is, text
+// as a string, an empty value as null, anything else as base64.
+func rawElement(data []byte, contentType string) []byte {
+	if len(data) == 0 {
+		return []byte("null")
+	}
+	mediaType := MediaType(contentType)
+	declaredJSON := mediaType == ContentTypeJSON || strings.HasSuffix(mediaType, "+json")
+	undeclared := mediaType == "" || mediaType == "text/plain"
+	if declaredJSON || undeclared {
+		trimmed := bytes.TrimLeft(data, " \t\r\n")
+		looksStructured := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+		if (declaredJSON || looksStructured) && json.Valid(data) {
+			return data
+		}
+	}
+	if (strings.HasPrefix(mediaType, "text/") || mediaType == "" || declaredJSON) && utf8.Valid(data) {
+		text, _ := json.Marshal(string(data))
+		return text
+	}
+	encoded, _ := json.Marshal(data) // a base64 string
+	return encoded
+}
+
 // NewList returns a list of the given parts. The slice must not be modified
 // afterwards.
 func NewList(items []streams.Part) *List {
@@ -40,8 +69,9 @@ func (l *List) Len() int { return len(l.items) }
 func (l *List) ContentType() string { return ContentTypeJSON }
 
 // Bytes returns the list as a JSON array, produced on first use: a tensor is
-// its JSON object, a nested list an array, and any other element (an image,
-// an audio buffer, bytes) its serialized form as a base64 string.
+// its JSON object, a nested list an array, a JSON document itself, a text a
+// string, and any other element (an image, an audio buffer, bytes) its
+// serialized form as a base64 string.
 func (l *List) Bytes() ([]byte, error) {
 	l.jsonOnce.Do(func() {
 		var buf bytes.Buffer
@@ -55,9 +85,11 @@ func (l *List) Bytes() ([]byte, error) {
 				l.jsonErr = err
 				return
 			}
-			switch item.(type) {
+			switch part := item.(type) {
 			case *Tensor, *List:
 				buf.Write(data)
+			case *Raw:
+				buf.Write(rawElement(data, part.ContentType()))
 			default:
 				buf.WriteByte('"')
 				buf.WriteString(base64.StdEncoding.EncodeToString(data))

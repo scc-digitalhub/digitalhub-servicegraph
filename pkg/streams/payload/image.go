@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/jpeg"
-	_ "image/png" // PNG images can be decoded
+	_ "image/jpeg" // JPEG and PNG images can be decoded
+	_ "image/png"
 	"sync"
 	"sync/atomic"
 
@@ -103,12 +103,12 @@ func (img *Image) ContentType() string {
 // its pixels, produced on first use.
 func (img *Image) Bytes() ([]byte, error) {
 	img.encodeOnce.Do(func() {
-		var buf bytes.Buffer
-		if err := jpeg.Encode(&buf, img.decoded, &jpeg.Options{Quality: img.quality}); err != nil {
+		encoded, err := EncodeJPEG(img.decoded, img.quality)
+		if err != nil {
 			img.encodeErr = fmt.Errorf("encoding the image as JPEG: %w", err)
 			return
 		}
-		img.encoded = buf.Bytes()
+		img.encoded = encoded
 		img.serialized.Store(true)
 	})
 	return img.encoded, img.encodeErr
@@ -118,7 +118,7 @@ func (img *Image) Bytes() ([]byte, error) {
 // The result must not be modified.
 func (img *Image) Decode() (image.Image, error) {
 	img.decodeOnce.Do(func() {
-		decoded, _, err := image.Decode(bytes.NewReader(img.encoded))
+		decoded, err := decodeImage(img.encoded)
 		if err != nil {
 			img.decodeErr = fmt.Errorf("decoding the image: %w", err)
 			return

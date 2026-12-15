@@ -17,6 +17,8 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/app"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/h264"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 
 	_ "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/httpclient"
 	_ "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/media"
@@ -112,6 +114,12 @@ func initLogger() {
 }
 
 func simpleYaml(path string, params map[string]string) {
+	// What this binary was built with: the media variant (build tags
+	// openh264 and libjpegturbo) differs from the default one in these two.
+	slog.Info("Service Graph starting",
+		slog.String("jpeg_codec", payload.JPEGCodec),
+		slog.Bool("h264", h264.Available))
+
 	modelReader, err := model.NewReader()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create model reader: %v\n", err)

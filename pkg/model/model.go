@@ -18,6 +18,7 @@ const (
 	Ensemble NodeType = "ensemble"
 	Switch   NodeType = "switch"
 	Service  NodeType = "service"
+	ForEach  NodeType = "foreach"
 )
 
 type WSMsgType string

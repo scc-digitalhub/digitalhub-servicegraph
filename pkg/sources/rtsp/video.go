@@ -5,12 +5,10 @@
 package rtsp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
 	"log/slog"
 	"time"
 
@@ -248,12 +246,8 @@ func EncodeFrameToJPEG(yuv []byte, width, height int, quality int) ([]byte, erro
 	copy(img.Cb, yuv[ySize:ySize+uvSize])
 	copy(img.Cr, yuv[ySize+uvSize:])
 
-	var buf bytes.Buffer
-	err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
-	if err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	// The JPEG codec of the build: the standard library's, or libjpeg-turbo.
+	return payload.EncodeJPEG(img, quality)
 }
 
 // containsIDR checks whether any of the supplied NALUs is an IDR frame

@@ -38,6 +38,8 @@ go build -o servicegraph .
 
 The commands in the example READMEs assume you run them from the repository root, so the binary is `./servicegraph` and the pipelines are under `examples/`.
 
+This is the default build, which is all the examples need. For H.264 cameras, or faster JPEG handling, see [Build Variants](../README.md#build-variants) in the main README.
+
 ## Things every example has in common
 
 **Ports.** Besides its own services, each example uses:

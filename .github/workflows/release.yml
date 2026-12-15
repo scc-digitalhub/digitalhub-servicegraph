@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Build and publish a multi-arch Docker image to ghcr.io on every release.
+# Build and publish the multi-arch Docker images to ghcr.io on every release:
+# the default image, and the media variant (H.264 and libjpeg-turbo, tagged
+# with the suffix "-media").
 name: Release – build & publish image
 
 on:
@@ -62,6 +64,25 @@ jobs:
             ${{ env.IMAGE_NAME }}:latest
           labels: ${{ steps.meta.outputs.labels }}
 
-      # Print the full image digest for traceability in the release notes
-      - name: Print image digest
-        run: echo "Image digest ${{ steps.build-and-push.outputs.digest }}"
+      # The media variant: built with cgo against OpenH264 and libjpeg-turbo.
+      # Its builder cross-compiles, so no emulation is involved here either.
+      - name: Build and push media image
+        id: build-and-push-media
+        uses: docker/build-push-action@v6
+        with:
+          context: ./
+          file: ./Dockerfile.media
+          platforms: linux/amd64,linux/arm64
+          push: true
+          cache-from: type=gha,scope=media
+          cache-to: type=gha,mode=max,scope=media
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}-media
+            ${{ env.IMAGE_NAME }}:latest-media
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # Print the full image digests for traceability in the release notes
+      - name: Print image digests
+        run: |
+          echo "Image digest ${{ steps.build-and-push.outputs.digest }}"
+          echo "Media image digest ${{ steps.build-and-push-media.outputs.digest }}"
