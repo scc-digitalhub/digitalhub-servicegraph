@@ -6,6 +6,7 @@ package openinferenceclient
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"text/template"
 
@@ -21,7 +22,9 @@ type Configuration struct {
 	ModelName string `json:"model_name"`
 	// ModelVersion is the version of the model (optional)
 	ModelVersion string `json:"model_version,omitempty"`
-	// Params are additional parameters to pass to the model
+	// Params are additional parameters to pass to the model. Values may be
+	// strings, booleans or numbers; whole numbers are sent as integers,
+	// fractional numbers as text (see inferParameter).
 	Params map[string]any `json:"params,omitempty"`
 	// NumInstances specifies the number of parallel worker goroutines
 	NumInstances int `json:"num_instances,omitempty"`
@@ -129,6 +132,11 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	}
 	if conf.MaxRetries < 0 {
 		return nil, errors.New("openinference node requires a non-negative max_retries")
+	}
+	for key, value := range conf.Params {
+		if _, err := inferParameter(value); err != nil {
+			return nil, fmt.Errorf("openinference node: params.%s: %w", key, err)
+		}
 	}
 	if err := conf.CircuitBreaker.Validate(); err != nil {
 		return nil, errors.New("openinference node: " + err.Error())

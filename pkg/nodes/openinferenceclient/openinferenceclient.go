@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -604,29 +606,16 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 		Id: string(msg.GetID()),
 	}
 
-	// Add parameters if specified
-	if oic.conf.Params != nil {
-		request.Parameters = make(map[string]*pb.InferParameter)
+	// Add parameters if specified. Their values were checked when the
+	// configuration was parsed (see inferParameter).
+	if len(oic.conf.Params) > 0 {
+		request.Parameters = make(map[string]*pb.InferParameter, len(oic.conf.Params))
 		for key, value := range oic.conf.Params {
-			if strVal, ok := value.(string); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_StringParam{
-						StringParam: strVal,
-					},
-				}
-			} else if intVal, ok := value.(int); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_Int64Param{
-						Int64Param: int64(intVal),
-					},
-				}
-			} else if boolVal, ok := value.(bool); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_BoolParam{
-						BoolParam: boolVal,
-					},
-				}
+			param, err := inferParameter(value)
+			if err != nil {
+				return nil, fmt.Errorf("parameter %q: %w", key, err)
 			}
+			request.Parameters[key] = param
 		}
 	}
 
@@ -707,10 +696,10 @@ type RESTInferInput struct {
 }
 
 type RESTInferRequest struct {
-	ModelName    string            `json:"model_name"`
-	ModelVersion string            `json:"model_version,omitempty"`
-	Parameters   map[string]string `json:"parameters,omitempty"`
-	Inputs       []RESTInferInput  `json:"inputs,omitempty"`
+	ModelName    string           `json:"model_name"`
+	ModelVersion string           `json:"model_version,omitempty"`
+	Parameters   map[string]any   `json:"parameters,omitempty"`
+	Inputs       []RESTInferInput `json:"inputs,omitempty"`
 }
 
 type RESTInferOutput struct {
@@ -728,18 +717,79 @@ type RESTInferResponse struct {
 	Outputs      []RESTInferOutput `json:"outputs,omitempty"`
 }
 
+// inferParameter converts a configured parameter value to an inference
+// parameter. The protocol version used here has three parameter types:
+// string, boolean and 64-bit integer. Whole numbers (however they were
+// decoded: YAML and JSON give floating-point values) are sent as integers;
+// other numbers, which the protocol cannot carry as such, are sent as their
+// text form ("0.75"), which is how servers that accept fractional values
+// expect them. Lists, maps and null are rejected.
+func inferParameter(value any) (*pb.InferParameter, error) {
+	str := func(s string) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_StringParam{StringParam: s}}
+	}
+	integer := func(i int64) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: i}}
+	}
+	number := func(f float64) (*pb.InferParameter, error) {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("value %v is not a finite number", f)
+		}
+		if f == math.Trunc(f) && math.Abs(f) < 1<<63 {
+			return integer(int64(f)), nil
+		}
+		return str(strconv.FormatFloat(f, 'f', -1, 64)), nil
+	}
+	switch v := value.(type) {
+	case string:
+		return str(v), nil
+	case bool:
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_BoolParam{BoolParam: v}}, nil
+	case int:
+		return integer(int64(v)), nil
+	case int32:
+		return integer(int64(v)), nil
+	case int64:
+		return integer(v), nil
+	case float32:
+		return number(float64(v))
+	case float64:
+		return number(v)
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return integer(i), nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return nil, err
+		}
+		return number(f)
+	}
+	return nil, fmt.Errorf("unsupported value %v (%T): parameters must be strings, booleans or numbers", value, value)
+}
+
 // buildRESTRequestFromProto builds a REST request using the proto request as a source.
 func buildRESTRequestFromProto(req *pb.ModelInferRequest) *RESTInferRequest {
 	r := &RESTInferRequest{
 		ModelName:    req.ModelName,
 		ModelVersion: req.ModelVersion,
-		Parameters:   make(map[string]string),
 	}
+	// The REST protocol carries parameters as JSON values of the same types
+	// as the gRPC ones: string, boolean or integer.
 	for k, v := range req.Parameters {
-		if v != nil {
-			if s := v.GetStringParam(); s != "" {
-				r.Parameters[k] = s
-			}
+		if v == nil {
+			continue
+		}
+		if r.Parameters == nil {
+			r.Parameters = make(map[string]any, len(req.Parameters))
+		}
+		switch choice := v.GetParameterChoice().(type) {
+		case *pb.InferParameter_StringParam:
+			r.Parameters[k] = choice.StringParam
+		case *pb.InferParameter_BoolParam:
+			r.Parameters[k] = choice.BoolParam
+		case *pb.InferParameter_Int64Param:
+			r.Parameters[k] = choice.Int64Param
 		}
 	}
 

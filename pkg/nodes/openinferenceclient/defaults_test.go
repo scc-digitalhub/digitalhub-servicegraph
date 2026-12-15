@@ -13,6 +13,7 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	pb "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/proto/inference/v2"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 )
@@ -161,5 +162,78 @@ func TestGRPCErrorStatus(t *testing.T) {
 		if status != tc.status || serviceFailed != tc.serviceFailed {
 			t.Errorf("%s: got (%d, %v), want (%d, %v)", tc.code, status, serviceFailed, tc.status, tc.serviceFailed)
 		}
+	}
+}
+
+// Numeric parameters reach the model. They used to be dropped silently,
+// because YAML and JSON numbers are decoded as float64 and only int was
+// handled: blur_factor: 75 had no effect.
+func TestInferParameter(t *testing.T) {
+	cases := []struct {
+		value any
+		want  any
+	}{
+		{"blur", "blur"},
+		{true, true},
+		{75.0, int64(75)},      // a YAML integer
+		{int64(60), int64(60)}, // a key=value override
+		{3, int64(3)},
+		{0.75, "0.75"}, // the protocol has no floating-point parameter
+		{-2.0, int64(-2)},
+	}
+	for _, tc := range cases {
+		param, err := inferParameter(tc.value)
+		if err != nil {
+			t.Fatalf("%v: %v", tc.value, err)
+		}
+		var got any
+		switch choice := param.GetParameterChoice().(type) {
+		case *pb.InferParameter_StringParam:
+			got = choice.StringParam
+		case *pb.InferParameter_BoolParam:
+			got = choice.BoolParam
+		case *pb.InferParameter_Int64Param:
+			got = choice.Int64Param
+		}
+		if got != tc.want {
+			t.Errorf("inferParameter(%v) = %#v, want %#v", tc.value, got, tc.want)
+		}
+	}
+	for _, bad := range []any{nil, []any{1.0}, map[string]any{"a": 1.0}} {
+		if _, err := inferParameter(bad); err == nil {
+			t.Errorf("inferParameter(%v) must fail", bad)
+		}
+	}
+}
+
+func TestParams_SentOverGRPCAndREST(t *testing.T) {
+	spec := minimalSpec()
+	spec["params"] = map[string]any{"method": "blur", "blur_factor": 75.0, "draw_boxes": true, "ratio": 0.5}
+	conf, err := parseConfiguration(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oic := &OpenInferenceClient{conf: *conf}
+	ev, _ := streams.NewGenericEvent(context.Background(), []byte{0, 0, 0, 0}, "", "", nil, nil, 200)
+	request, err := oic.buildInferRequest(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.Parameters["blur_factor"].GetInt64Param() != 75 || request.Parameters["method"].GetStringParam() != "blur" ||
+		!request.Parameters["draw_boxes"].GetBoolParam() || request.Parameters["ratio"].GetStringParam() != "0.5" {
+		t.Errorf("gRPC parameters: %v", request.Parameters)
+	}
+
+	rest := buildRESTRequestFromProto(request)
+	body, _ := json.Marshal(rest.Parameters)
+	var decoded map[string]any
+	_ = json.Unmarshal(body, &decoded)
+	if decoded["blur_factor"] != 75.0 || decoded["method"] != "blur" || decoded["draw_boxes"] != true || decoded["ratio"] != "0.5" {
+		t.Errorf("REST parameters: %s", body)
+	}
+
+	spec["params"] = map[string]any{"bad": []any{1.0}}
+	if _, err := parseConfiguration(spec); err == nil {
+		t.Error("a list parameter must be rejected at start-up")
 	}
 }

@@ -787,3 +787,68 @@ func TestConvertTensorData_ChecksElementTypes(t *testing.T) {
 		}
 	}
 }
+
+// Numbers and booleans given for string fields are accepted as text: values
+// written without quotes in YAML, or typed by a key=value override, used to
+// make decoding fail.
+func TestConvert_NumbersAndBooleansForStringFields(t *testing.T) {
+	type nested struct {
+		Name string `json:"name"`
+	}
+	type embedded struct {
+		Label string `json:"label"`
+	}
+	type config struct {
+		embedded
+		URL      string            `json:"url"`
+		Params   map[string]string `json:"params"`
+		Names    []string          `json:"names"`
+		Inner    *nested           `json:"inner"`
+		Count    int               `json:"count"`
+		Ratio    float64           `json:"ratio"`
+		Enabled  bool              `json:"enabled"`
+		Any      map[string]any    `json:"any"`
+		Untagged string
+	}
+	in := map[string]any{
+		"url":      "http://x",
+		"params":   map[string]any{"threshold": 0.8, "top_k": int64(3), "debug": true, "mode": "fast"},
+		"names":    []any{"a", 7.0},
+		"inner":    map[string]any{"name": 12.0},
+		"label":    false,
+		"count":    5.0,
+		"ratio":    0.5,
+		"enabled":  true,
+		"any":      map[string]any{"n": 1.5},
+		"untagged": 42.0,
+	}
+	var out config
+	if err := util.Convert(in, &out); err != nil {
+		t.Fatal(err)
+	}
+	wantParams := map[string]string{"threshold": "0.8", "top_k": "3", "debug": "true", "mode": "fast"}
+	for k, v := range wantParams {
+		if out.Params[k] != v {
+			t.Errorf("params[%s] = %q, want %q", k, out.Params[k], v)
+		}
+	}
+	if len(out.Names) != 2 || out.Names[1] != "7" || out.Inner.Name != "12" || out.Label != "false" || out.Untagged != "42" {
+		t.Errorf("strings not converted: %+v", out)
+	}
+	// Non-string fields keep their types; map[string]any is left alone.
+	if out.Count != 5 || out.Ratio != 0.5 || !out.Enabled || out.Any["n"] != 1.5 {
+		t.Errorf("other fields changed: %+v", out)
+	}
+	// The input is not modified.
+	if in["params"].(map[string]any)["threshold"] != 0.8 {
+		t.Error("the input map was modified")
+	}
+
+	// Text for a number is still an error, and so is an unknown field.
+	if err := util.Convert(map[string]any{"count": "five"}, &out); err == nil {
+		t.Error("text for a number field must be rejected")
+	}
+	if err := util.Convert(map[string]any{"unknown": 1.0}, &out); err == nil {
+		t.Error("unknown fields must still be rejected")
+	}
+}

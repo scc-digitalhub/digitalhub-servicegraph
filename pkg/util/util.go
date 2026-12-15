@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -406,7 +408,18 @@ func float16ToFloat32(bits uint16) float32 {
 // Convert serialises in to JSON and decodes it into out. Decoding rejects
 // unknown fields so that misspelled or unsupported configuration keys are
 // surfaced to the caller instead of being silently ignored.
+//
+// Numbers and booleans given for a field of string type are converted to
+// their text form (0.8 becomes "0.8", true becomes "true"), including inside
+// maps and lists of strings. Configuration values can come from YAML written
+// without quotes or from key=value command-line overrides, which are typed by
+// their appearance; a query parameter such as threshold: 0.8 must still reach
+// a map[string]string. Other mismatches (text for a number, for instance)
+// remain errors.
 func Convert(in, out any) error {
+	if t := reflect.TypeOf(out); t != nil {
+		in = coerceToStrings(in, t)
+	}
 	data, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -417,6 +430,136 @@ func Convert(in, out any) error {
 		return err
 	}
 	return nil
+}
+
+var jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+
+// coerceToStrings returns value with every number or boolean that the target
+// type t expects as a string replaced by its text form. value is the generic
+// form of a configuration (maps, slices and scalars, as decoded from YAML or
+// JSON); it is not modified. Parts of value that t does not describe are
+// returned unchanged, so decoding still reports them.
+func coerceToStrings(value any, t reflect.Type) any {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	// A type that decodes itself decides what it accepts.
+	if t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+		return value
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return scalarText(value)
+	case reflect.Map:
+		m, ok := value.(map[string]any)
+		if !ok || t.Key().Kind() != reflect.String {
+			return value
+		}
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			out[k] = coerceToStrings(v, t.Elem())
+		}
+		return out
+	case reflect.Slice, reflect.Array:
+		list, ok := value.([]any)
+		if !ok {
+			return value
+		}
+		out := make([]any, len(list))
+		for i, v := range list {
+			out[i] = coerceToStrings(v, t.Elem())
+		}
+		return out
+	case reflect.Struct:
+		m, ok := value.(map[string]any)
+		if !ok {
+			return value
+		}
+		fields := jsonFields(t)
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if field, ok := lookupJSONField(fields, k); ok {
+				v = coerceToStrings(v, field)
+			}
+			out[k] = v
+		}
+		return out
+	}
+	return value
+}
+
+// scalarText returns the text form of a number or boolean, and any other
+// value unchanged.
+func scalarText(value any) any {
+	switch v := value.(type) {
+	case bool:
+		return strconv.FormatBool(v)
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case json.Number:
+		return v.String()
+	}
+	return value
+}
+
+// jsonFields maps the JSON names of the exported fields of struct type t,
+// including those promoted from embedded structs, to their types.
+func jsonFields(t reflect.Type) map[string]reflect.Type {
+	fields := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" {
+			embedded := f.Type
+			for embedded.Kind() == reflect.Pointer {
+				embedded = embedded.Elem()
+			}
+			if embedded.Kind() == reflect.Struct {
+				for k, v := range jsonFields(embedded) {
+					if _, taken := fields[k]; !taken {
+						fields[k] = v
+					}
+				}
+				continue
+			}
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+// lookupJSONField finds a field by JSON name the way encoding/json does: an
+// exact match first, then a case-insensitive one.
+func lookupJSONField(fields map[string]reflect.Type, name string) (reflect.Type, bool) {
+	if t, ok := fields[name]; ok {
+		return t, true
+	}
+	for k, t := range fields {
+		if strings.EqualFold(k, name) {
+			return t, true
+		}
+	}
+	return nil, false
 }
 
 func ValidateJSONPath(jsonPath string) error {
