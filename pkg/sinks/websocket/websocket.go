@@ -27,11 +27,9 @@ type WebSocketSink struct {
 	// (the peer closed it or it broke).
 	lost chan struct{}
 	in   chan any
-	// queue hands the input to process; reading the input in a goroutine of
-	// its own is what notices the input ending while process is busy.
-	queue chan any
-	// ctx ends when the input has ended: from then on the sink does not wait
-	// to reconnect (a dial or backoff in progress is interrupted), so it
+	// ctx ends when the sink is aborted (Abort, called when the
+	// application's stop budget is spent): from then on it does not wait to
+	// reconnect (a dial or backoff in progress is interrupted), so it
 	// finishes even when the peer is gone for good.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -40,7 +38,10 @@ type WebSocketSink struct {
 	logger *slog.Logger
 }
 
-var _ streams.Sink = (*WebSocketSink)(nil)
+var (
+	_ streams.Sink    = (*WebSocketSink)(nil)
+	_ streams.Aborter = (*WebSocketSink)(nil)
+)
 
 // NewWebSocketSink creates and returns a new [WebSocketSink] using the default dialer.
 func NewWebSocketSink(conf Configuration) (*WebSocketSink, error) {
@@ -59,7 +60,6 @@ func NewWebSocketSinkWithDialer(conf Configuration, dialer *ws.Dialer) (*WebSock
 		conf:   conf,
 		dialer: dialer,
 		in:     make(chan any),
-		queue:  make(chan any),
 		ctx:    ctx,
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -72,7 +72,6 @@ func NewWebSocketSinkWithDialer(conf Configuration, dialer *ws.Dialer) (*WebSock
 	}
 
 	// begin processing upstream data
-	go sink.pump()
 	go sink.process()
 
 	return sink, nil
@@ -118,14 +117,14 @@ func (s *WebSocketSink) reconnect() error {
 			return nil
 		}
 		if s.ctx.Err() != nil {
-			return errors.New("gave up reconnecting: the sink's input has ended")
+			return errors.New("gave up reconnecting: the sink was aborted")
 		}
 		s.logger.Warn("WebSocket sink reconnection failed",
 			slog.Int("attempt", attempt), slog.Duration("backoff", backoff), slog.Any("error", err))
 		select {
 		case <-time.After(backoff):
 		case <-s.ctx.Done():
-			return errors.New("gave up reconnecting: the sink's input has ended")
+			return errors.New("gave up reconnecting: the sink was aborted")
 		}
 		backoff = min(backoff*2, 30*time.Second)
 	}
@@ -160,20 +159,11 @@ func (s *WebSocketSink) write(payload []byte) error {
 	return s.connection.WriteMessage(s.conf.MsgType, payload)
 }
 
-// pump hands the input to process and, once the input has ended, cancels
-// ctx so that process does not wait on reconnection any more.
-func (s *WebSocketSink) pump() {
-	for msg := range s.in {
-		s.queue <- msg
-	}
-	s.cancel()
-	close(s.queue)
-}
-
 func (s *WebSocketSink) process() {
 	defer close(s.done) // signal data processing completion
+	defer s.cancel()
 
-	for msg := range s.queue {
+	for msg := range s.in {
 		var err error
 		switch message := msg.(type) {
 		case streams.Event:
@@ -203,6 +193,13 @@ func (s *WebSocketSink) process() {
 // In returns the input channel of the Sink connector.
 func (s *WebSocketSink) In() chan<- any {
 	return s.in
+}
+
+// Abort makes the sink give up reconnecting: the message being delivered and
+// those still to come are discarded (and logged) while the connection is
+// down. With max_retries: -1 reconnection otherwise goes on until Abort.
+func (s *WebSocketSink) Abort() {
+	s.cancel()
 }
 
 // AwaitCompletion blocks until the Sink connector has completed

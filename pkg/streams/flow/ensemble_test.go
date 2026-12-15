@@ -538,39 +538,125 @@ func TestEnsemble_FailFastOutOfOrderKeepsArrivalOrderAligned(t *testing.T) {
 	close(in)
 }
 
-// A reply the arrival-order branch never sends (lost, or the service did not
-// answer) must not cost every later event its reply. Once its event has
-// timed out and a further join timeout has passed, it is presumed lost. This
-// holds after a long outage too: the branch used to discard as many later
-// replies as there had been events during the outage.
-func TestEnsemble_ArrivalOrderBranchRecoversFromLostReplies(t *testing.T) {
+// The WebSocket node passes an upstream error on at once, ahead of the
+// replies it still owes for earlier events. The error fills its own event's
+// slot only; it used to move the branch past the earlier events, so their
+// replies were joined with later ones (34 of 40 events wrong).
+func TestEnsemble_UpstreamErrorDoesNotShiftArrivalOrder(t *testing.T) {
+	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat", "join_timeout_ms": 2000})
+
+	var events []streams.Event
+	for n := 1; n <= 4; n++ {
+		ev := textEvent(fmt.Sprint(n))
+		events = append(events, ev)
+		in <- ev
+		a.emit(mustDerive(<-a.inputs, fmt.Sprint("a", n, ";")))
+		<-b.inputs // b's replies are still owed
+	}
+	failed := streams.NewErrorEventFrom(textEvent("5"), errors.New("upstream failure"), 502)
+	in <- failed
+	a.emit(<-a.inputs)
+	b.emit(<-b.inputs) // passed on ahead of the owed replies
+	if r := expectResult(t, joined, time.Second); r.GetStatus() != 502 {
+		t.Fatalf("expected the upstream error first, got %d %s", r.GetStatus(), r.GetBody())
+	}
+	for n := 1; n <= 4; n++ {
+		b.emit(anonymous(fmt.Sprint("b", n, ";")))
+		want := fmt.Sprint("a", n, ";b", n, ";")
+		if r := expectResult(t, joined, time.Second); r.GetID() != events[n-1].GetID() || string(r.GetBody()) != want {
+			t.Fatalf("event %d: got %q, want %q", n, r.GetBody(), want)
+		}
+	}
+	ev := textEvent("6")
+	in <- ev
+	a.emit(mustDerive(<-a.inputs, "a6;"))
+	<-b.inputs
+	b.emit(anonymous("b6;"))
+	if r := expectResult(t, joined, time.Second); r.GetID() != ev.GetID() || string(r.GetBody()) != "a6;b6;" {
+		t.Fatalf("event 6: got %q, want %q", r.GetBody(), "a6;b6;")
+	}
+	close(in)
+}
+
+// A reply later than twice the join timeout is discarded as late, however
+// late it is. It used to be presumed lost, and joined with the next event.
+func TestEnsemble_SlowReplyIsNotJoinedWithAnotherEvent(t *testing.T) {
 	in, a, b, joined := newManualEnsemble(t, map[string]any{"merge_mode": "concat", "join_timeout_ms": 50})
 
-	for _, outage := range []int{1, 20} {
-		for i := 0; i < outage; i++ { // b never answers these
-			ev := textEvent(fmt.Sprint("lost", i))
-			in <- ev
-			a.emit(mustDerive(<-a.inputs, "a;"))
-			<-b.inputs
-			if r := expectResult(t, joined, 2*time.Second); r.GetID() != ev.GetID() || r.GetStatus() != 504 {
-				t.Fatalf("expected the join timeout, got %d %s", r.GetStatus(), r.GetBody())
-			}
-		}
-		time.Sleep(120 * time.Millisecond) // more than twice the join timeout
+	start := time.Now()
+	e1 := textEvent("1")
+	in <- e1
+	a.emit(mustDerive(<-a.inputs, "a1;"))
+	<-b.inputs
+	if r := expectResult(t, joined, 2*time.Second); r.GetID() != e1.GetID() || r.GetStatus() != 504 {
+		t.Fatalf("expected the join timeout for event 1, got %d %s", r.GetStatus(), r.GetBody())
+	}
+	time.Sleep(time.Until(start.Add(150 * time.Millisecond))) // three join timeouts
 
-		for n := 0; n < 10; n++ {
-			ev := textEvent(fmt.Sprint(n))
-			in <- ev
-			a.emit(mustDerive(<-a.inputs, fmt.Sprint("a", n, ";")))
-			<-b.inputs
-			b.emit(anonymous(fmt.Sprint("b", n, ";")))
-			want := fmt.Sprint("a", n, ";b", n, ";")
-			if r := expectResult(t, joined, 2*time.Second); r.GetID() != ev.GetID() || string(r.GetBody()) != want {
-				t.Fatalf("after an outage of %d: event %d got %d %q, want %q", outage, n, r.GetStatus(), r.GetBody(), want)
-			}
+	e2 := textEvent("2")
+	in <- e2
+	a.emit(mustDerive(<-a.inputs, "a2;"))
+	<-b.inputs
+	b.emit(anonymous("b1;")) // event 1's reply, very late
+	b.emit(anonymous("b2;"))
+	if r := expectResult(t, joined, 2*time.Second); r.GetID() != e2.GetID() || string(r.GetBody()) != "a2;b2;" {
+		t.Fatalf("event 2: got %d %q, want %q", r.GetStatus(), r.GetBody(), "a2;b2;")
+	}
+	close(in)
+}
+
+// Nothing is guessed: after a reply that never comes, every later reply of
+// the branch belongs to the event before its own. With events spaced out,
+// that slot is already resolved, so the replies are discarded and the events
+// fail - they are never joined with the wrong reply. Every event resolved
+// without the branch's reply is reported.
+func TestEnsemble_LostReplyFailsLaterEventsRatherThanGuessing(t *testing.T) {
+	parsed, err := flow.ParseEnsembleSpec(map[string]any{"merge_mode": "concat", "join_timeout_ms": 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan any)
+	ens := flow.NewEnsemble(extension.NewChanSource(in), 2, parsed.MergeFunction(), parsed, []string{"a", "b"})
+	var unanswered []string
+	ens.OnUnanswered(func(branch string) { unanswered = append(unanswered, branch) })
+	a, b := newManualBranch(), newManualBranch()
+	joined := ens.Join(a.attach(ens.Branch(0)), b.attach(ens.Branch(1)))
+
+	e0 := textEvent("0") // answered: b is now known to be matched by arrival order
+	in <- e0
+	a.emit(mustDerive(<-a.inputs, "a0;"))
+	<-b.inputs
+	b.emit(anonymous("b0;"))
+	if r := expectResult(t, joined, time.Second); string(r.GetBody()) != "a0;b0;" {
+		t.Fatalf("event 0: got %q", r.GetBody())
+	}
+
+	e1 := textEvent("1") // b's reply is lost
+	in <- e1
+	a.emit(mustDerive(<-a.inputs, "a1;"))
+	<-b.inputs
+	if r := expectResult(t, joined, 2*time.Second); r.GetID() != e1.GetID() || r.GetStatus() != 504 {
+		t.Fatalf("event 1: expected the join timeout, got %d %s", r.GetStatus(), r.GetBody())
+	}
+	for n := 2; n <= 4; n++ {
+		ev := textEvent(fmt.Sprint(n))
+		in <- ev
+		a.emit(mustDerive(<-a.inputs, fmt.Sprint("a", n, ";")))
+		<-b.inputs
+		b.emit(anonymous(fmt.Sprint("b", n, ";")))
+		r := expectResult(t, joined, 2*time.Second)
+		if r.GetID() != ev.GetID() || r.GetStatus() != 504 {
+			t.Fatalf("event %d: expected a failure, got %d %q", n, r.GetStatus(), r.GetBody())
 		}
 	}
 	close(in)
+	close(a.out.In()) // the branches end, so the ensemble finishes
+	close(b.out.In())
+	for range joined.Out() {
+	}
+	if len(unanswered) != 4 || unanswered[0] != "b" {
+		t.Errorf("unanswered reports: got %v, want b for events 1 to 4", unanswered)
+	}
 }
 
 // An upstream error passes through both branches. When the branch matched by

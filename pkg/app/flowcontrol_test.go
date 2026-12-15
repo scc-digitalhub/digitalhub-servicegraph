@@ -336,3 +336,46 @@ func TestResilience_SlowEarlierStepDoesNotOpenTheNextCircuit(t *testing.T) {
 	r := postTo(t, port, `{}`, nil)
 	assert.Equal(t, http.StatusOK, r.status, "the healthy service's circuit was opened: %s", r.body)
 }
+
+// The event's time budget starts when the request arrives, before its body
+// is read. It used to be measured from when the body had been read, so a
+// slow upload made the budget look short, and a call that started with
+// little time left was blamed on the service.
+func TestResilience_SlowUploadDoesNotOpenTheCircuit(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "slow") {
+			select { // longer than what the slow upload leaves
+			case <-time.After(600 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer service.Close()
+
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 2\nflow:\n" +
+		httpNode("  ", "svc", service.URL, "circuit_breaker:\n  failure_threshold: 2\n  reset_timeout: 60\n")
+	port := startYAML(t, y)
+
+	slowUpload := func() int {
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write([]byte(`{"slow":`))
+			time.Sleep(1600 * time.Millisecond) // most of process_timeout
+			_, _ = pw.Write([]byte(`true}`))
+			_ = pw.Close()
+		}()
+		resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/", port), "application/json", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < 2; i++ {
+		assert.Equal(t, http.StatusGatewayTimeout, slowUpload())
+	}
+	r := postTo(t, port, `{}`, nil)
+	assert.Equal(t, http.StatusOK, r.status, "the service's circuit was opened: %s", r.body)
+}

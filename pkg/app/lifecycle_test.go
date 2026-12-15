@@ -402,35 +402,49 @@ func TestLifecycle_ShutdownTimeoutBoundsTheWholeStop(t *testing.T) {
 }
 
 // Error events waiting for room in front of a stuck error sink must not hold
-// the stop: they used to block the closing of the error channel for ever.
-func TestLifecycle_StuckErrorSinkDoesNotHangTheStop(t *testing.T) {
-	t.Setenv("SHUTDOWN_TIMEOUT", "1")
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
+// the stop. As soon as the stop begins they give up, so the flows drain and
+// the ordinary events queued behind them still reach the output. (They used
+// to wait until the drain was over: the stop hung for ever at first, then
+// took the whole budget with the flows blocked.) Every error event not handed
+// to the error sink is counted as lost.
+func TestLifecycle_StuckErrorSinkDoesNotHoldTheFlows(t *testing.T) {
+	t.Setenv("SHUTDOWN_TIMEOUT", "3")
+	var failed atomic.Int64
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "fail") {
+			failed.Add(1)
+			w.WriteHeader(http.StatusUnprocessableEntity) // an error event, not retried
+			return
+		}
+		_, _ = w.Write([]byte("good"))
 	}))
-	defer failing.Close()
+	defer service.Close()
 
-	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 30\noutput:\n  kind: ignore\nerror:\n  kind: blocked\nflow:\n" +
-		httpNode("  ", "failing", failing.URL, "")
-	_, port, stop, result := runYAML(t, y)
+	y := "input:\n  kind: http\n  spec:\n    port: 0\n    process_timeout: 30\noutput:\n  kind: capture\n  spec:\n    id: stuck-error-sink\nerror:\n  kind: blocked\nflow:\n" +
+		httpNode("  ", "svc", service.URL, "")
+	a, port, stop, result := runYAML(t, y)
 	// Far more error events than the error channel holds. Once it is full
-	// the flows wait for the error sink, so later requests are not even
+	// the flow waits for the error sink, so later requests are not even
 	// acknowledged: they are sent concurrently, and their answers ignored.
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second}
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
-	for i := 0; i < 100; i++ {
-		go func() {
-			if resp, err := client.Post(url, "application/json", strings.NewReader(`{}`)); err == nil {
-				resp.Body.Close()
-			}
-		}()
+	post := func(body string) {
+		if resp, err := client.Post(url, "application/json", strings.NewReader(body)); err == nil {
+			resp.Body.Close()
+		}
 	}
-	time.Sleep(500 * time.Millisecond) // let the reports pile up
+	for i := 0; i < 100; i++ {
+		go post(`{"fail":true}`)
+	}
+	time.Sleep(500 * time.Millisecond) // the flow is now blocked
+	go post(`{}`)                      // an ordinary event, queued behind the errors
+	time.Sleep(200 * time.Millisecond)
 
-	start := time.Now()
 	stop()
-	_ = waitResult(t, result, 10*time.Second)
-	assert.Less(t, time.Since(start), 2500*time.Millisecond, "the stop must take about SHUTDOWN_TIMEOUT (1 s)")
+	require.NoError(t, waitResult(t, result, 10*time.Second))
+	assert.Contains(t, captured("stuck-error-sink"), "good", "the ordinary event did not reach the output")
+	assert.Equal(t, failed.Load(), a.errorsLost(), "every error event is lost, and counted")
 }
 
 // An App can be run more than once; the second run used to answer every

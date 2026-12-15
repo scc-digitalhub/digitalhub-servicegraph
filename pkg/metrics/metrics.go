@@ -69,6 +69,10 @@ var (
 		Name: "servicegraph_queue_dropped_total",
 		Help: "Events dropped by the queue in front of a node because it was full.",
 	}, []string{"node"})
+	ensembleUnanswered = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "servicegraph_ensemble_unanswered_total",
+		Help: "Events an ensemble resolved without a result from a branch matched by arrival order (the branch may be out of step).",
+	}, []string{"ensemble", "branch"})
 )
 
 func newRegistry() *prometheus.Registry {
@@ -79,7 +83,8 @@ func newRegistry() *prometheus.Registry {
 
 func init() {
 	Registry.MustRegister(EventsIn, EventsError, SinkDrops,
-		nodeEvents, nodeDuration, nodeInFlight, breakerState, breakerRejected, queueDepth, queueDropped)
+		nodeEvents, nodeDuration, nodeInFlight, breakerState, breakerRejected, queueDepth, queueDropped,
+		ensembleUnanswered)
 }
 
 // Handler serves the metrics in the Prometheus text format.
@@ -167,4 +172,10 @@ func (q *Queue) Dropped() {
 	if q != nil {
 		q.dropped.Inc()
 	}
+}
+
+// EnsembleUnanswered counts an event the named ensemble resolved without a
+// result from the named branch, which is matched by arrival order.
+func EnsembleUnanswered(ensemble, branch string) {
+	ensembleUnanswered.WithLabelValues(ensemble, branch).Inc()
 }

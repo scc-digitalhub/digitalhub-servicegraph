@@ -65,3 +65,12 @@ type Sink interface {
 	// input stream is closed by the upstream.
 	AwaitCompletion()
 }
+
+// Aborter is an optional capability of a Sink. Abort tells the sink to give
+// up what it is still trying to deliver (a reconnection in progress, say)
+// and to finish: it is called when the application's stop budget is spent.
+// Abort may be called at any time, more than once, and on a sink that has
+// already finished.
+type Aborter interface {
+	Abort()
+}

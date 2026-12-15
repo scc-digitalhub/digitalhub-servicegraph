@@ -120,19 +120,21 @@ func (s *EnsembleSpec) MergeFunction() func([]any) streams.Event {
 // each branch delivers them. This is what makes it safe to run branches with
 // several workers on a long-lived stream. A branch result that carries no
 // known ID (the branch produced an unrelated event, or the elements are not
-// events) is matched by arrival order instead, to the oldest element still
-// waiting for that branch.
+// events) is matched by arrival order instead.
 //
-// More precisely, such a branch is assumed to produce one result per element,
-// in order: every element gets a sequence number when it enters the
-// ensemble, and the branch's n-th result goes to the n-th element. A result
-// the ensemble can identify (an error event passed through, which keeps its
-// ID) moves the branch past its element. A result whose element is already
-// resolved (by fail_fast, join_timeout_ms or max_pending) is discarded as
-// late; when the element timed out more than one further join timeout ago,
-// its result is presumed lost instead, and the branch's result goes to the
-// next element. Without join_timeout_ms nothing is presumed lost: a branch
-// that loses results without reporting them stays one element behind.
+// Arrival-order matching uses strict slots: such a branch is assumed to
+// produce one result per element, in order. Every element gets a sequence
+// number when it enters the ensemble, and the branch's n-th result goes to
+// the n-th element, never to another one: if that element is already
+// resolved (by fail_fast, join_timeout_ms or max_pending) or forgotten, the
+// result is discarded as late, however late it is. A result the ensemble can
+// identify (an error event, which keeps its ID) fills its own element's slot
+// only; the branch's other results skip that slot. Nothing is guessed: a
+// result the branch never produces cannot be told apart from a late one, so
+// after a lost result every later result of the branch is one element off -
+// discarded as late when its slot is already resolved, joined with the
+// earlier element when that one is still waiting. Every element resolved
+// without the branch's result is reported (see OnUnanswered).
 //
 // Usage:
 //
@@ -178,8 +180,16 @@ type Ensemble struct {
 	// same size as the memory of resolved IDs).
 	seq     uint64
 	next    []uint64
+	inOrder []bool // branch i has delivered a result matched by arrival order
 	bySeq   map[uint64]*group
 	history []*group
+
+	// unanswered counts, since the last log line about it, the elements
+	// resolved without the result of a branch matched by arrival order;
+	// onUnanswered, if set, is called for each with the branch's name.
+	unanswered        uint64
+	unansweredLogTime time.Time
+	onUnanswered      func(branch string)
 
 	// evicted counts the events resolved by the pending limit since the
 	// last log line about it (see noteEviction).
@@ -232,6 +242,7 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 		resolved:    map[streams.ID]resolvedEntry{},
 		correlating: make([]bool, n),
 		next:        make([]uint64, n),
+		inOrder:     make([]bool, n),
 		bySeq:       map[uint64]*group{},
 		logger:      slog.Default().With(slog.String("node", "ensemble")),
 	}
@@ -252,6 +263,14 @@ func NewEnsemble(outlet streams.Outlet, n int, merge func([]any) streams.Event, 
 	}
 	go e.distribute(outlet)
 	return e
+}
+
+// OnUnanswered sets a function called, with the branch's name, for every
+// element resolved without the result of a branch matched by arrival order:
+// the branch is late, or has lost a result and is out of step. It must be
+// called before Join.
+func (e *Ensemble) OnUnanswered(fn func(branch string)) {
+	e.onUnanswered = fn
 }
 
 // Branch returns the stream feeding branch i.
@@ -349,8 +368,12 @@ func (e *Ensemble) Join(branches ...streams.Flow) streams.Flow {
 		for e.pending.Len() > 0 {
 			e.resolve(e.pending.Front().Value.(*group))
 		}
-		dropped, late, evicted := e.dropped, e.late, e.evicted
+		dropped, late, evicted, unanswered := e.dropped, e.late, e.evicted, e.unanswered
 		e.mu.Unlock()
+		if unanswered > 0 {
+			e.logger.Warn("Ensemble resolved events without the result of a branch matched by arrival order",
+				slog.Uint64("events_since_last_report", unanswered))
+		}
 		if evicted > 0 {
 			e.logger.Warn("Ensemble pending limit reached; resolved the oldest waiting events without all branch results",
 				slog.Int("max_pending", e.maxPending),
@@ -424,7 +447,6 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 			e.correlating[i] = e.correlating[i] || preservesIDs
 			for _, g := range waiting {
 				if !g.have[i] {
-					e.passed(i, g.seq)
 					return g, false
 				}
 			}
@@ -432,7 +454,11 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 		}
 		if entry, known := e.resolved[id]; known {
 			e.correlating[i] = e.correlating[i] || preservesIDs
-			e.passed(i, entry.seq)
+			// The branch's result for this element has come, late: its
+			// slot is filled, so the branch's other results skip it.
+			if g := e.slot(entry.seq); g != nil && g.id == id {
+				g.have[i] = true
+			}
 			return nil, true // late result for a resolved event
 		}
 		if e.correlating[i] || ev.GetOrigin() != nil {
@@ -442,39 +468,24 @@ func (e *Ensemble) match(i int, value any) (g *group, stale bool) {
 	return e.matchInOrder(i)
 }
 
-// passed records that branch i, if it is matched by arrival order, has
-// produced the result of element seq: its later results belong to later
-// elements. (Such a branch produces its results in order, so the elements
-// it skipped will get no result from it.)
-func (e *Ensemble) passed(i int, seq uint64) {
-	if !e.correlating[i] && e.next[i] <= seq {
-		e.next[i] = seq + 1
-	}
-}
-
 // matchInOrder matches a result of branch i by arrival order: it belongs to
-// element next[i]. The elements the branch can no longer owe a result to are
-// skipped: those that already have one, those resolved so long ago that
-// their result is presumed lost, and those the ensemble no longer
-// remembers. A result for an element that is resolved but may still be owed
-// one is late (stale); a result with no element left is extra (nil).
+// element next[i]. Slots already filled by a result carrying the element's ID
+// are skipped. A result whose element is resolved or forgotten is late
+// (stale); a result with no element left (the branch produced more results
+// than it received elements) matches nothing (nil).
 func (e *Ensemble) matchInOrder(i int) (g *group, stale bool) {
-	if oldest := e.seq - min(e.seq, uint64(len(e.history))); e.next[i] < oldest {
-		e.next[i] = oldest // forgotten
-	}
-	now := time.Now()
-	for ; e.next[i] < e.seq; e.next[i]++ {
+	e.inOrder[i] = true
+	for e.next[i] < e.seq {
 		g := e.slot(e.next[i])
-		switch {
-		case g == nil, g.have[i], g.resolved && e.presumedLost(g, now):
+		if g != nil && g.have[i] {
+			e.next[i]++
 			continue
-		case g.resolved:
-			e.next[i]++
-			return nil, true
-		default:
-			e.next[i]++
-			return g, false
 		}
+		e.next[i]++
+		if g == nil || g.resolved {
+			return nil, true
+		}
+		return g, false
 	}
 	return nil, false
 }
@@ -491,12 +502,26 @@ func (e *Ensemble) slot(seq uint64) *group {
 	return nil
 }
 
-// presumedLost reports whether the result a branch still owes the resolved
-// element g is presumed lost rather than late: a result is expected within
-// the join timeout, and one coming within a second join timeout is still
-// recognised as late. Without a join timeout nothing is presumed lost.
-func (e *Ensemble) presumedLost(g *group, now time.Time) bool {
-	return e.timeout > 0 && now.Sub(g.created) > 2*e.timeout
+// noteUnanswered reports the branches matched by arrival order that have not
+// delivered g's result as g is resolved. The log is a summary at most every
+// evictionLogInterval.
+func (e *Ensemble) noteUnanswered(g *group) {
+	for i := range g.have {
+		if g.have[i] || !e.inOrder[i] || e.correlating[i] {
+			continue
+		}
+		e.unanswered++
+		if e.onUnanswered != nil {
+			e.onUnanswered(e.names[i])
+		}
+		if time.Since(e.unansweredLogTime) >= evictionLogInterval {
+			e.logger.Warn("Ensemble resolved an event without the result of a branch matched by arrival order; the branch is late, or has lost a result and is now out of step",
+				slog.String("branch", e.names[i]),
+				slog.Uint64("events_since_last_report", e.unanswered))
+			e.unanswered = 0
+			e.unansweredLogTime = time.Now()
+		}
+	}
 }
 
 // remember records id as recently resolved, forgetting the oldest entry of
@@ -562,6 +587,7 @@ func (e *Ensemble) resolve(g *group) {
 		e.remember(g.id, g.seq)
 	}
 	delete(e.bySeq, g.seq)
+	e.noteUnanswered(g)
 	result := e.result(g)
 	// Keep what arrival-order matching needs (which branches delivered),
 	// not the element and its results.

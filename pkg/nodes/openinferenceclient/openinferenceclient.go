@@ -282,7 +282,7 @@ func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event
 			Ticket:         ticket,
 			Ctx:            msg.GetContext(),
 			Started:        started,
-			BudgetStart:    budgetStart(msg),
+			BudgetStart:    streams.BudgetStart(msg.GetContext(), msg),
 			AttemptTimeout: time.Duration(oic.conf.Timeout) * time.Second,
 		}, serviceFailed)
 		end(!streams.IsError(result))
@@ -313,15 +313,6 @@ func waitBackoff(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
-}
-
-// budgetStart is when the time budget of msg's deadline began: when the
-// event it continues entered the flow.
-func budgetStart(msg streams.Event) time.Time {
-	if origin := msg.GetOrigin(); origin != nil {
-		return origin.Timestamp
-	}
-	return time.Time{}
 }
 
 // transportErrorStatus maps a failed round trip (no response received) to the

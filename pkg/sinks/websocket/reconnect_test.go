@@ -94,9 +94,11 @@ func connectionLost(s *WebSocketSink) bool {
 	}
 }
 
-// With unlimited reconnection and the peer gone for good, the sink must still
-// finish when its input ends; it used to retry for ever.
-func TestWebSocketSink_FinishesWhenInputEndsWhileReconnecting(t *testing.T) {
+// With unlimited reconnection and the peer gone for good, the sink retries
+// until it is aborted (the application does it when its stop budget is
+// spent), however many messages are waiting. Ending the input used to stop
+// it, but that was missed when a second message was waiting.
+func TestWebSocketSink_AbortEndsReconnection(t *testing.T) {
 	upgrader := ws.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -118,15 +120,76 @@ func TestWebSocketSink_FinishesWhenInputEndsWhileReconnecting(t *testing.T) {
 	for !connectionLost(sink) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	sink.In() <- "undeliverable" // the sink starts reconnecting
-	time.Sleep(200 * time.Millisecond)
-	close(sink.In())
+	sent := make(chan struct{})
+	go func() {
+		sink.In() <- "first"  // the sink starts reconnecting
+		sink.In() <- "second" // waits for the first
+		close(sink.In())
+		close(sent)
+	}()
 
 	done := make(chan struct{})
 	go func() { sink.AwaitCompletion(); close(done) }()
 	select {
 	case <-done:
+		t.Fatal("the sink gave up although it may reconnect without limit")
+	case <-time.After(300 * time.Millisecond):
+	}
+	sink.Abort()
+	select {
+	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("the sink did not finish after its input ended")
+		t.Fatal("the sink did not finish after it was aborted")
+	}
+	<-sent
+}
+
+// A message that comes just before the input ends, and needs an ordinary
+// reconnection, is delivered: ending the input used to cancel the
+// reconnection, and the message was lost although the peer was there.
+func TestWebSocketSink_DeliversTheLastMessageAfterReconnecting(t *testing.T) {
+	received := make(chan string, 4)
+	var connections atomic.Int32
+	upgrader := ws.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if connections.Add(1) == 1 {
+			return // the first connection is closed by the peer at once
+		}
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			received <- string(msg)
+		}
+	}))
+	defer srv.Close()
+
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.TextMessage)
+	conf.MaxRetries = 3
+	conf.RetryBackoffMs = 10
+	sink, err := NewWebSocketSink(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !connectionLost(sink) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	sink.In() <- "last"
+	close(sink.In())
+	sink.AwaitCompletion()
+	select {
+	case got := <-received:
+		if got != "last" {
+			t.Fatalf("received %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the last message was not delivered")
 	}
 }

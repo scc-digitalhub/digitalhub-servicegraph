@@ -215,6 +215,8 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 		// The ensemble joins branch results by event ID, so branches may
 		// reorder or delay their outputs without mixing up events.
 		ensemble := flow.NewEnsemble(outlet, len(inst.children), spec.MergeFunction(), spec, names)
+		ensembleLabel := inst.label
+		ensemble.OnUnanswered(func(branch string) { metrics.EnsembleUnanswered(ensembleLabel, branch) })
 		branches := make([]streams.Flow, len(inst.children))
 		for i, child := range inst.children {
 			branches[i] = a.wire(ensemble.Branch(i), child)
@@ -596,6 +598,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		defer errFlushed.Done()
 		for e := range errorCh {
 			errSink.In() <- e
+			a.errHanded.Add(1)
 		}
 		close(errSink.In())
 		errSink.AwaitCompletion()
@@ -613,6 +616,11 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		case <-flushed:
 		case <-time.After(stopRemaining(runCtx)):
 			slog.Warn("The error sink did not finish in time; error events still being delivered are lost")
+			abortSink(errSink)
+		}
+		if lost := a.errorsLost(); lost > 0 {
+			slog.Warn("Error events were counted but not delivered to the error sink",
+				slog.Int64("events", lost))
 		}
 	}()
 
@@ -631,6 +639,8 @@ func (a *App) RunWithContext(ctx context.Context) error {
 			// even if the run has not reached the running state yet.
 			sources.DrainDeadline(runCtx)
 			a.stopRequested.Store(true)
+			// Flows blocked on a full error channel must be able to drain.
+			a.releaseErrorReports()
 			a.state.CompareAndSwap(stateRunning, stateStopping)
 		case <-running:
 		}
@@ -641,7 +651,11 @@ func (a *App) RunWithContext(ctx context.Context) error {
 	}
 	a.state.Store(stateRunning)
 	if async {
-		return source.StartAsync(runCtx, a, sink)
+		err := source.StartAsync(runCtx, a, sink)
+		// The source has drained its flows, or the stop budget is spent:
+		// what the output sinks are still trying to deliver is given up.
+		abortSink(sink)
+		return err
 	}
 	// Request/reply mode: results go back to whoever sent the request.
 	return source.Start(runCtx, a)

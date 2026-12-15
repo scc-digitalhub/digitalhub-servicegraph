@@ -308,3 +308,123 @@ func TestWebSocketClient_ReconnectsOnceWhenBothSidesSeeTheDrop(t *testing.T) {
 		t.Fatalf("expected one reconnection (2 sessions), got %d sessions", got)
 	}
 }
+
+// When the session ends for good (the reconnection fails), the inputs that
+// still come become error events. The read loop used to close the output
+// while the writer could still send on it: a data race, and the error event
+// was lost.
+func TestWebSocketClient_InputsAfterTheSessionEndBecomeErrors(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	conf := NewConfiguration("ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil, ws.TextMessage)
+	conf.MaxRetries = 1
+	conf.RetryBackoffMs = 10
+	client, err := NewWebSocketClient(*conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Close() // the reconnection fails: the session is over
+
+	outputs := make(chan any, 64)
+	go func() {
+		for v := range client.Out() {
+			outputs <- v
+		}
+		close(outputs)
+	}()
+	for i := 0; i < 20; i++ {
+		client.In() <- fmt.Sprint("m", i)
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(client.In())
+
+	errorsSeen := 0
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case v, open := <-outputs:
+			if !open {
+				if errorsSeen == 0 {
+					t.Fatal("no input was reported as failed")
+				}
+				return
+			}
+			if streams.IsError(v) {
+				errorsSeen++
+			}
+		case <-timeout:
+			t.Fatal("the node did not finish")
+		}
+	}
+}
+
+// With max_retries: -1, a node still reconnecting when its input ends would
+// wait for ever. Closing its factory (the application does it when the run
+// ends) aborts the session.
+func TestWebSocketFactory_CloseAbortsReconnection(t *testing.T) {
+	upgrader := ws.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	factory, err := (&WSProcessor{}).NewFactory(&model.NodeConfig{Spec: map[string]any{
+		"url":              "ws" + strings.TrimPrefix(srv.URL, "http"),
+		"max_retries":      -1,
+		"retry_backoff_ms": 50,
+		"msg_type":         1,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := factory.NewFlow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Close() // the service is gone: every reconnection fails
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		// A write to the dropped connection can still succeed (the operating
+		// system buffers it); a later one fails, and the writer then waits
+		// for the reconnection.
+		for i := 0; i < 5; i++ {
+			node.In() <- fmt.Sprint("m", i)
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(node.In())
+	}()
+
+	finished := make(chan struct{})
+	go func() {
+		for range node.Out() {
+		}
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		t.Fatal("the node gave up although it may reconnect without limit")
+	case <-time.After(500 * time.Millisecond):
+	}
+	select {
+	case <-sent:
+		t.Fatal("the writer was not held by the reconnection")
+	default:
+	}
+	if err := factory.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the node did not finish after its factory was closed")
+	}
+}

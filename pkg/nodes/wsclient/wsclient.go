@@ -160,6 +160,18 @@ func (wsc *WebSocketClient) reconnect(failed *ws.Conn) error {
 	return nil
 }
 
+// abort ends the session at once: dialling and reconnection stop, and the
+// connection is closed. Inputs still to come become error events.
+func (wsc *WebSocketClient) abort() {
+	wsc.cancel()
+	wsc.mu.RLock()
+	conn := wsc.connection
+	wsc.mu.RUnlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
 // Via asynchronously streams data to the given Flow and returns it.
 func (wsc *WebSocketClient) Via(flow streams.Flow) streams.Flow {
 	go wsc.transmit(flow)
@@ -199,8 +211,10 @@ const closeGrace = 5 * time.Second
 //
 // When the input closes the session is over: the node tells the remote
 // endpoint (normal closure) and closes the connection once the endpoint has
-// answered or closeGrace has passed. That ends sink, which closes the output,
-// so the flow the node belongs to can complete.
+// answered or closeGrace has passed. That ends sink; stream then closes the
+// output, so the flow the node belongs to can complete. stream is the only
+// goroutine that closes the output, after both writers to it (itself and
+// sink) are done.
 func (wsc *WebSocketClient) stream() {
 	for element := range wsc.in {
 		wsc.forward(element)
@@ -231,28 +245,30 @@ func (wsc *WebSocketClient) stream() {
 	})
 	<-wsc.sinkDone
 	timer.Stop()
+	close(wsc.out)
 }
 
-// forward handles one input element. A panic (for instance a pass-through
-// racing with the output closing because the remote endpoint went away) costs
-// that element, not the worker.
+// forward handles one input element. A panic costs that element, not the
+// worker.
 func (wsc *WebSocketClient) forward(element any) {
 	defer func() {
 		if r := recover(); r != nil {
 			wsc.logger.Error("Element dropped after a panic", slog.Any("panic", r))
 		}
 	}()
-	if wsc.ctx.Err() != nil {
-		// The remote endpoint is gone and the output is closed: nothing can
-		// be done with the element, but the input must keep being consumed.
-		wsc.logger.Warn("WebSocket session is closed; dropping element")
-		return
-	}
 	// Pass error events downstream without forwarding over the wire.
 	if ev, ok := element.(streams.Event); ok && ev.GetStatus() >= 400 {
 		wsc.logger.Debug("Passing through error event",
 			slog.Int("status", ev.GetStatus()))
 		wsc.out <- element
+		return
+	}
+	if wsc.ctx.Err() != nil {
+		// The session is over (the remote endpoint is gone, or the node was
+		// aborted): the element cannot be sent, which is reported like any
+		// failed send. The output stays open until the input ends.
+		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
+			errors.New("websocket node: the session with the service is closed"), http.StatusBadGateway)
 		return
 	}
 	// An element that cannot be sent becomes an error event for it: the
@@ -285,7 +301,6 @@ func (wsc *WebSocketClient) sink() {
 			_ = conn.Close()
 		}
 		wsc.logger.Info("WebSocket sink closed")
-		close(wsc.out)
 		close(wsc.sinkDone)
 	}()
 
@@ -371,6 +386,69 @@ func init() {
 type WSProcessor struct {
 	nodes.Converter
 	nodes.Validator
+}
+
+// NewFactory implements nodes.FactoryProvider. The factory keeps track of
+// the node's live sessions, so that Close (called when the application's run
+// ends, after its flows have drained or its stop budget is spent) can abort
+// them: a session still reconnecting, with max_retries: -1, gives up.
+func (c *WSProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) {
+	conf, err := parseConfiguration(spec.Spec)
+	if err != nil {
+		return nil, err
+	}
+	return &wsFactory{conf: conf, live: map[*WebSocketClient]struct{}{}}, nil
+}
+
+// wsFactory creates the sessions (flows) of one WebSocket node.
+type wsFactory struct {
+	conf   *Configuration
+	mu     sync.Mutex
+	live   map[*WebSocketClient]struct{}
+	closed bool
+}
+
+func (f *wsFactory) NewFlow() (streams.Flow, error) {
+	f.mu.Lock()
+	closed := f.closed
+	f.mu.Unlock()
+	if closed {
+		return nil, errors.New("websocket node: the application has stopped")
+	}
+	client, err := NewWebSocketClient(*f.conf)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		client.abort()
+		return client, nil
+	}
+	f.live[client] = struct{}{}
+	f.mu.Unlock()
+	go func() {
+		<-client.sinkDone
+		f.mu.Lock()
+		delete(f.live, client)
+		f.mu.Unlock()
+	}()
+	return client, nil
+}
+
+// Close aborts the sessions still open.
+func (f *wsFactory) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	live := make([]*WebSocketClient, 0, len(f.live))
+	for client := range f.live {
+		live = append(live, client)
+	}
+	f.mu.Unlock()
+	for _, client := range live {
+		client.abort()
+	}
+	return nil
 }
 
 func (c *WSProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {

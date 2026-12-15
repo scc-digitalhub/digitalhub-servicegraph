@@ -37,15 +37,20 @@ type App struct {
 	source  sources.Source
 
 	// errMu guards errorCh against being closed (at shutdown) while a flow is
-	// still reporting an error event. errStop is closed when shutdown starts
-	// closing errorCh: a report still waiting for room on the channel gives
-	// up (and is counted in errLost) instead of holding errMu, which would
-	// keep shutdown waiting on an error sink that does not keep up.
+	// still reporting an error event. errStop is closed as soon as the stop
+	// begins (releaseErrorReports): from then on a report that finds no room
+	// on the channel gives up at once, so that flows blocked on an error
+	// sink that does not keep up can drain. errDropped counts those reports,
+	// errQueued the reports put on the channel, errHanded those the
+	// forwarder handed to the error sink: what was queued but not handed is
+	// lost too when the error sink does not finish.
 	errMu       sync.RWMutex
 	errorClosed bool
 	errStop     chan struct{}
 	errStopped  atomic.Bool
-	errLost     atomic.Int64
+	errDropped  atomic.Int64
+	errQueued   atomic.Int64
+	errHanded   atomic.Int64
 
 	// srcMu guards source, which is set by RunWithContext and read by
 	// SourcePort from other goroutines.
@@ -101,12 +106,37 @@ func (a *App) reportError(e any) {
 		return
 	}
 	// While the application runs, a slow error sink slows the flows down
-	// (back-pressure); once shutdown has begun, it can no longer hold them.
+	// (back-pressure); once the stop has begun, it can no longer hold them.
 	select {
 	case a.errorCh <- e:
-	case <-a.errStop:
-		a.errLost.Add(1)
+		a.errQueued.Add(1)
+		return
+	default:
 	}
+	select {
+	case a.errorCh <- e:
+		a.errQueued.Add(1)
+	case <-a.errStop:
+		a.errDropped.Add(1)
+	}
+}
+
+// releaseErrorReports makes reports that find the error channel full give up
+// instead of waiting (see reportError). It is called when the stop begins.
+func (a *App) releaseErrorReports() {
+	a.errMu.RLock()
+	stop := a.errStop
+	a.errMu.RUnlock()
+	if stop != nil && a.errStopped.CompareAndSwap(false, true) {
+		close(stop)
+	}
+}
+
+// errorsLost returns how many error events were reported but not handed to
+// the error sink: dropped during the stop, or still queued when the error
+// sink stopped taking them.
+func (a *App) errorsLost() int64 {
+	return a.errDropped.Load() + a.errQueued.Load() - a.errHanded.Load()
 }
 
 // openErrors creates the error fan-in channel for a run.
@@ -117,31 +147,21 @@ func (a *App) openErrors() chan any {
 	a.errStop = make(chan struct{})
 	a.errorClosed = false
 	a.errStopped.Store(false)
-	a.errLost.Store(0)
+	a.errDropped.Store(0)
+	a.errQueued.Store(0)
+	a.errHanded.Store(0)
 	return a.errorCh
 }
 
 // closeErrors closes the error fan-in channel exactly once. Reports still
 // waiting for room on it are released first (see reportError).
 func (a *App) closeErrors() {
-	a.errMu.RLock()
-	stop, closed := a.errStop, a.errorClosed
-	a.errMu.RUnlock()
-	if stop == nil || closed {
-		return
-	}
-	if a.errStopped.CompareAndSwap(false, true) {
-		close(stop)
-	}
+	a.releaseErrorReports()
 	a.errMu.Lock()
 	defer a.errMu.Unlock()
 	if a.errorCh != nil && !a.errorClosed {
 		a.errorClosed = true
 		close(a.errorCh)
-	}
-	if lost := a.errLost.Load(); lost > 0 {
-		slog.Warn("Error events reported during shutdown could not be handed to the error sink; they were counted but not delivered",
-			slog.Int64("events", lost))
 	}
 }
 
@@ -391,8 +411,23 @@ func validateQueue(node *model.Node, insideEnsemble bool) error {
 // producer: when its buffer is full, new events for that sink are dropped and
 // counted; the count is logged once when the sink is closed.
 type multiSink struct {
-	in   chan any
-	done chan struct{}
+	in    chan any
+	done  chan struct{}
+	sinks []streams.Sink
+}
+
+// Abort passes the abort on to the sinks that support it.
+func (ms *multiSink) Abort() {
+	for _, s := range ms.sinks {
+		abortSink(s)
+	}
+}
+
+// abortSink aborts s if it supports it (see streams.Aborter).
+func abortSink(s streams.Sink) {
+	if a, ok := s.(streams.Aborter); ok {
+		a.Abort()
+	}
 }
 
 // multiSinkBuffer is the per-sink buffer depth used by newMultiSink. Events
@@ -408,8 +443,9 @@ func newMultiSink(ss []streams.Sink) streams.Sink {
 		return ss[0]
 	}
 	ms := &multiSink{
-		in:   make(chan any),
-		done: make(chan struct{}),
+		in:    make(chan any),
+		done:  make(chan struct{}),
+		sinks: ss,
 	}
 	go ms.process(ss)
 	return ms

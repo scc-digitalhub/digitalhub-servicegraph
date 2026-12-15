@@ -170,8 +170,9 @@ func (s *HTTPSource) handleHttp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
+	// The event's time budget starts now, before the body is read: a slow
+	// upload uses part of it (see streams.BudgetStart).
+	ctx, cancel := streams.WithTimeBudget(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
 	defer cancel()
 
 	// Create channels for processing. The output channel is buffered so a
@@ -349,8 +350,9 @@ func (s *HTTPSource) handleHttpAsync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
+	// The event's time budget starts now, before the body is read: a slow
+	// upload uses part of it (see streams.BudgetStart).
+	ctx, cancel := streams.WithTimeBudget(r.Context(), time.Duration(s.Conf.ProcessTimeout)*time.Second)
 	defer cancel()
 
 	// The event outlives the request, so its span is not a child of the
