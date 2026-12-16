@@ -531,7 +531,7 @@ Without a queue, each node hands its event directly to the next one, so the slow
 
 Dropped events are not errors: they are counted in the `servicegraph_queue_dropped_total` metric and summarised in the log at most every 10 seconds per queue. Error events have priority: an arriving error event takes the place of the oldest ordinary event, and ordinary events never displace error events. Only a queue full of error events drops them, according to its policy, so the queue never holds more than its size.
 
-A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own.
+A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. Nor can it be used in a graph that replies to its caller (no `output`): a dropped event would leave its caller waiting for a reply. The application refuses both at start-up. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own.
 
 ### Service Node
 Applies a specific service transformation (e.g., HTTP call, WebSocket message).
@@ -556,7 +556,7 @@ Makes HTTP requests.
 - `num_instances` (int): Number of concurrent instances (default: 1)
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data; applied to successful responses only
-- `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the request body, as an alternative to `input_template`. The request's `Content-Type` follows the result (JSON or text) unless `headers` sets one.
+- `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the request body, as an alternative to `input_template`. The request's `Content-Type` follows the result (JSON or text) unless `headers` sets one. Bytes (`base64.decode(body.image_b64)`) are sent as `image/jpeg` or `image/png` when they are such an image, read from their header, and as `application/octet-stream` otherwise.
 - `output_expr` (string): Optional [expression](#expressions) over the service's response (its body, headers and status) that produces the body of the resulting event, as an alternative to `output_template`; applied to successful responses only
 - `max_retries` (int): Retries after a connection failure or a retryable status (default: 0)
 - `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`)
@@ -767,25 +767,25 @@ A picture with no detection gives no crops, and `to_tensor` refuses an empty bat
 
 ##### Image operations
 
-An image operation takes an image, or a list of images (it then works on each). The exception is `crop`, which cuts boxes out of one image: a `crop` after a `crop` with `boxes` (directly or through operations that keep the list, such as `resize`) is refused at start-up. To cut the crops further, process them one by one in a [foreach node](#foreach-node). Bytes that encode an image (JPEG, PNG) are decoded when an operation needs the pixels.
+An image operation takes an image, or a list of images (it then works on each). The exceptions are the parameters given for the event, in the coordinates of one picture: the boxes of `crop`, the `regions` of `blur` and `pixelate`, and the `boxes` and `labels` of `draw_boxes`. They cannot apply to each image of a list, so an operation with one of them after a `crop` with `boxes` (directly or through operations that keep the list, such as `resize`) is refused at start-up, and a list that arrives only with the event makes it fail (422). `blur` and `pixelate` without `regions` work on each image of a list whole. To cut, blur or annotate the crops one by one, process them in a [foreach node](#foreach-node). Bytes that encode an image (JPEG, PNG) are decoded when an operation needs the pixels.
 
 | Operation | Parameters | Result |
 |---|---|---|
 | `decode` | — | The image, decoded. Rarely needed: it reports bytes that are not an image here instead of at the first operation that needs the pixels. |
 | `encode` | `format`: `jpeg` (default) or `png`; `quality`: 1–100 for JPEG (default 80) | The image in that format |
-| `crop` | `box`, or `boxes`; `format`; `normalized` | With `box`, one image; with `boxes`, a list of images, one per box. Takes one image, not a list |
+| `crop` | `box`, or `boxes`; `format`; `normalized`; `max_boxes` | With `box`, one image; with `boxes`, a list of images, one per box. Takes one image, not a list |
 | `resize` | `width`, `height` (one may be omitted and then follows from the other); `mode`; `interpolation`: `bilinear` (default), `nearest`, `bicubic`; `pad_color`: `[r, g, b]` | The image at the new size |
 | `color` | `to`: `gray` or `rgb` | The image in gray, or in colour |
-| `blur` | `sigma` (pixels) or `kernel` (odd size, as in OpenCV); `regions`; `format`; `normalized` | The image with the regions (default: all of it) blurred |
-| `pixelate` | `block`: size of the blocks (default 16); `regions`; `format`; `normalized` | The image with the regions (default: all of it) in blocks of one colour |
-| `draw_boxes` | `boxes`; `labels`: one text per box; `color`: `[r, g, b]` (default green); `thickness` (default 2); `format`; `normalized` | The image with the boxes outlined and labelled |
+| `blur` | `sigma` (pixels) or `kernel` (odd size, as in OpenCV); `regions`; `format`; `normalized`; `max_boxes` | The image with the regions (default: all of it) blurred |
+| `pixelate` | `block`: size of the blocks (default 16); `regions`; `format`; `normalized`; `max_boxes` | The image with the regions (default: all of it) in blocks of one colour |
+| `draw_boxes` | `boxes`; `labels`: one text per box; `color`: `[r, g, b]` (default green); `thickness` (default 2); `format`; `normalized`; `max_boxes` | The image with the boxes outlined and labelled |
 | `to_tensor` | `name`; `dtype`: `FP32` (default), `FP16`, `UINT8`; `layout`: `NCHW` (default), `NHWC`, `CHW`, `HWC`; `order`: `rgb` (default), `bgr`, `gray`; `scale`; `mean`; `std` | A tensor |
 | `from_tensor` | `layout`; `order`: `rgb` (default) or `bgr`; `scale` | The image a tensor holds (the output of a model that produces a picture) |
 
-- **Boxes** (`box`, `boxes`, `regions`) are given literally or, as a string, as an expression: `boxes: 'body.detections.map(d, d.box)'`. A box is a list of four numbers, `[left, top, right, bottom]` (`format: xyxy`, the default) or `[left, top, width, height]` (`format: xywh`), or a map with the keys `xmin, ymin, xmax, ymax`, `x1, y1, x2, y2` or `x, y, width, height`. With `normalized: true` the numbers are fractions of the size of the image. A box is cut to the image; one that lies outside it is an error for `crop` and is ignored by the others.
+- **Boxes** (`box`, `boxes`, `regions`) are given literally or, as a string, as an expression: `boxes: 'body.detections.map(d, d.box)'`. A box is a list of four numbers, `[left, top, right, bottom]` (`format: xyxy`, the default) or `[left, top, width, height]` (`format: xywh`), or a map with the keys `xmin, ymin, xmax, ymax`, `x1, y1, x2, y2` or `x, y, width, height`. With `normalized: true` the numbers are fractions of the size of the image. A box is cut to the image; one that lies outside it is an error for `crop` and is ignored by the others. A box whose right or bottom edge comes before its left or top edge (in `xywh`, a negative width or height) is an error for every operation: it is not swapped. One operation takes at most `max_boxes` boxes for one event (default 1024); more makes the event fail (422).
 - **`resize` modes** for an image of another shape than `width` × `height`: `stretch` (default) distorts it; `fit` makes it as large as fits inside; `fill` makes it cover the size and cuts what sticks out; `letterbox` fits it and pads to the size with `pad_color` (default black).
 - **`to_tensor`** computes `(pixel × scale − mean) / std` per channel, with pixel values from 0 to 255: `scale: 0.00392156862745098` (1/255) gives what torchvision's `ToTensor` gives, and `mean`/`std` what its `Normalize` does. `scale` defaults to 1. A `UINT8` tensor holds the pixel values as they are. With a layout that starts with `N` the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first).
-- **`blur`** blurs each region on its own, so nothing outside a region bleeds into it. With `kernel` and no `sigma` the strength is the one OpenCV derives from the kernel size: `kernel: 51` is `cv2.GaussianBlur(roi, (51, 51), 0)`.
+- **`blur`** blurs each region on its own, so nothing outside a region bleeds into it. With `kernel` and no `sigma` the blur is OpenCV's for that kernel size: `kernel: 51` is `cv2.GaussianBlur(roi, (51, 51), 0)`. For a kernel of 3, 5 or 7 that means OpenCV's fixed kernels (`[1, 2, 1] / 4` for 3), as OpenCV uses them, and not a kernel computed from a sigma.
 
 A list of images is serialized as a JSON array of base64 strings, and in an expression it is a list: `{"images_b64": parts.crops}`. To process its elements one by one, for example to call a service once per crop, put the nodes in a [foreach node](#foreach-node).
 
@@ -804,7 +804,7 @@ Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which
 | `wav` | — | The audio as a WAV file (bytes), for a service that expects one. No operation takes a WAV file: `wav` comes last |
 | `to_tensor` | `name`; `dtype`: `FP32` (default; samples from −1 to 1) or `INT16` | A tensor of shape `[frames]`, or `[frames, channels]` |
 
-- **`resample`** uses a polyphase filter and gives the result of `scipy.signal.resample_poly`. Every event is resampled on its own, with silence assumed before and after it.
+- **`resample`** uses a polyphase filter and gives the result of `scipy.signal.resample_poly`. Every event is resampled on its own, with silence assumed before and after it. The result is 16-bit integer PCM whatever the size of integer samples it was given (8, 24 or 32 bits), and 32-bit floats when it was given floats: follow it with `pcm` for another format.
 - **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Audio without a single speech frame is always dropped: `min_speech_ms: 0` passes any audio with some speech in it. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`) or an ensemble branch that contains one.
 - The `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, `X-Audio-Sample-Format` (`int` or `float`) and `X-Audio-Channels` headers of the event describe the last audio of the operations, also when the result is no longer audio: after `resample` then `wav` or `to_tensor`, they give the new sample rate.
 
@@ -899,7 +899,7 @@ An expression does not look inside a part. It reads its properties, converts it,
 
 `pixels` also accepts bytes. A `body` with an image content type is an image whatever its source, so `{"image_b64": body}` wraps a picture in JSON and `body.width > 1000` tests its size without decoding it (only the header is read).
 
-**Size limit.** Decoding an image allocates the memory its header declares, so a few bytes could claim a huge picture. An image whose width times height is above the limit is refused with status 422 before anything is allocated, wherever it is decoded (a media node, `pixels`). Reading its size (`body.width`) is still allowed. The limit is 25,000,000 pixels (25 megapixels, enough for a 6K frame) by default, and is set for the whole graph:
+**Size limit.** Decoding an image allocates the memory its header declares, so a few bytes could claim a huge picture. An image whose width times height is above the limit is refused with status 422 before anything is allocated, wherever it is decoded (a media node, `pixels`), and so is an image `from_tensor` would build. Reading its size (`body.width`) is still allowed. The limit is 25,000,000 pixels (25 megapixels, enough for a 6K frame) by default, and is set for the whole graph:
 
 ```yaml
 media:
@@ -938,7 +938,7 @@ A decoded 1080p frame takes about 3 MB while it waits in a [node queue](#node-qu
 
 ### Functions
 
-The CEL [standard functions and macros](https://github.com/google/cel-spec/blob/master/doc/langdef.md) are available (`size`, `has`, `in`, `filter`, `map`, `exists`, `all`, `matches`, `int`, `double`, `string`, `bytes`, ...), with these [extensions](https://pkg.go.dev/cel.dev/cel-go/ext): strings (`split`, `join`, `replace`, `lowerAscii`, `format`, ...), encoders (`base64.encode`, `base64.decode`, `json.parse`), math (`math.greatest`, `math.least`, `math.round`, ...), lists (`lists.range`, `sort`, `sortBy`, `distinct`, `flatten`, `slice`, ...), sets, `cel.bind`, two-variable comprehensions (`transformList`, `transformMap`) and optional values (`body.?field.orValue(default)`).
+The CEL [standard functions and macros](https://github.com/google/cel-spec/blob/master/doc/langdef.md) are available (`size`, `has`, `in`, `filter`, `map`, `exists`, `all`, `matches`, `int`, `double`, `string`, `bytes`, ...), with these [extensions](https://pkg.go.dev/cel.dev/cel-go/ext): strings (`split`, `join`, `replace`, `lowerAscii`, `format`, ...), encoders (`base64.encode`, `base64.decode`; `json.parse` and `yaml.parse`, which return an optional value, as in `json.parse(body.text).orValue({})`; `json.encode`, `yaml.encode`), math (`math.greatest`, `math.least`, `math.round`, ...), lists (`lists.range`, `sort`, `sortBy`, `distinct`, `flatten`, `slice`, ...), sets, `cel.bind`, two-variable comprehensions (`transformList`, `transformMap`) and optional values (`body.?field.orValue(default)`).
 
 Service Graph adds functions that return a modified copy of their argument, which the standard language cannot express:
 
@@ -948,7 +948,7 @@ Service Graph adds functions that return a modified copy of their argument, whic
 | `with(obj, path, value)` | `obj` with the value at the dotted `path` replaced, for example `with(body, "detections.0.label", "beagle")`. Missing map keys are created; list indexes must exist. |
 | `without(obj, keys)` | Map `obj` without the listed keys |
 | `group_by(list, path)` | Map from the value found at `path` in each element to the list of elements having it |
-| `sum(list)`, `avg(list)` | Sum and average of a list of numbers |
+| `sum(list)`, `avg(list)` | Sum and average of a list of numbers. The sum of integers is an exact integer, and an error when it overflows; JSON numbers are doubles, so a sum over a JSON body is a double |
 | `zip(a, b)` | List of `[a[i], b[i]]` pairs; the lists must have the same length |
 
 Example: replace the label of each `dog` detection with the breed a classifier found for it, keeping the other fields.
@@ -974,7 +974,7 @@ Every expression is checked when the application starts: a syntax error, an unkn
 
 An expression that fails for an event (a missing field, a value of the wrong type) makes that event an error with status **422**; the message names the node and the expression. See [Error handling](#error-handling).
 
-An expression cannot run for ever. It stops when the event's deadline passes (status 504) and when it exceeds its cost limit (status 422). Cost is CEL's measure of work, about one unit per operation and per element visited or copied; the default limit is 1,000,000 per expression and event. The limit also bounds the size of the result: turning the result into the content of the event costs one unit per value, and one per 100 bytes of text, bytes and images, against the same limit. `lists.range(1000).map(i, body)` is cheap to evaluate, because the thousand elements are the same body, but it fails when the body is large, as its result would hold a thousand copies of it. The limit is set for the whole graph:
+An expression cannot run for ever. It stops when the event's deadline passes (status 504), when its context is cancelled because the caller went away or the application is stopping (status 499: nothing was wrong with the event), and when it exceeds its cost limit (status 422). Cost is CEL's measure of work, about one unit per operation and per element visited or copied; the default limit is 1,000,000 per expression and event. The limit also bounds the size of the result: turning the result into the content of the event costs one unit per value, and one per 100 bytes of text, bytes and images, against the same limit. `lists.range(1000).map(i, body)` is cheap to evaluate, because the thousand elements are the same body, but it fails when the body is large, as its result would hold a thousand copies of it. The limit is set for the whole graph:
 
 ```yaml
 expressions:
@@ -1299,7 +1299,7 @@ What happens next depends on the execution mode:
 
 - **Asynchronous** (an `output`/`outputs` section is present): error events go to the error sink only and never reach the outputs.
 - **Synchronous** (request/reply, no output): the caller is told immediately.
-  - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout, `422` when an [expression](#expressions) could not be evaluated on the event — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
+  - HTTP source: the response status is the status of the error event — the status returned by the failing service, `502` if it could not be reached, `504` on a timeout, `422` when an [expression](#expressions) could not be evaluated on the event, `499` when its processing was abandoned because the caller went away — and the body is JSON. A JSON object returned by the failing service is passed through unchanged; anything else is wrapped as `{"error": "<text>"}`. Errors raised by Service Graph itself (invalid template, processing timeout, ...) use the same `{"error": "..."}` shape.
   - A node whose [circuit breaker](#circuit-breaker) is open reports status 503 without calling its service.
   - WebSocket source: the client receives a text message `{"status": <code>, "error": <message or the service's JSON error>}`.
 
