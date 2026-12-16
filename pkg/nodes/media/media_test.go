@@ -121,6 +121,9 @@ func TestConfiguration(t *testing.T) {
 		{"image operation after wav", `ops: [wav, decode]`, "decode cannot follow wav, which produces WAV bytes"},
 		{"tensor after wav", `ops: [wav, to_tensor]`, "to_tensor cannot follow wav"},
 		{"crop of a list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {crop: {box: [0, 0, 1, 1]}}]`, "crop cannot follow crop, which produces a list of images"},
+		{"regions on a list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {blur: {regions: "body.faces", sigma: 1}}]`, "blur with regions cannot follow crop, which produces a list of images: regions are given for the event"},
+		{"regions on a resized list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {resize: {width: 2, height: 2}}, {pixelate: {regions: [[0, 0, 1, 1]]}}]`, "pixelate with regions cannot follow resize"},
+		{"boxes drawn on a list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {draw_boxes: {boxes: [[0, 0, 1, 1]]}}]`, "draw_boxes with boxes cannot follow crop"},
 		{"crop of a resized list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {resize: {width: 2, height: 2}}, {crop: {boxes: [[0, 0, 1, 1]]}}]`, "crop cannot follow resize, which produces a list of images"},
 		{"from_tensor on an image", `ops: [decode, {from_tensor: {}}]`, "from_tensor cannot follow decode"},
 		{"crop without a box", `ops: [{crop: {}}]`, "requires a box or boxes"},
@@ -749,6 +752,98 @@ func TestToTensorOfNoCrops(t *testing.T) {
 	assert.Contains(t, string(out.GetBody()), "a switch in front of the node")
 }
 
+// from_tensor builds an image only within the pixel limit, as decoding does.
+func TestFromTensorRespectsThePixelLimit(t *testing.T) {
+	t.Cleanup(func() { payload.SetMaxImagePixels(0) })
+	payload.SetMaxImagePixels(100)
+	tensor, err := payload.NewTensor("image", "UINT8", []int64{3, 10, 11}, make([]byte, 3*10*11))
+	require.NoError(t, err)
+	ev, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(tensor).Build()
+	require.NoError(t, err)
+	out := run(t, `ops: [{from_tensor: {layout: CHW}}]`, ev)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "the image is too large")
+
+	payload.SetMaxImagePixels(0)
+	out = run(t, `ops: [{from_tensor: {layout: CHW}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+}
+
+// A box with reversed corners, or a negative width or height, is refused,
+// for every operation: it is a mistake upstream, not a rectangle. A huge
+// coordinate is beyond the edge of the image, on every processor.
+func TestInvalidBoxesAreRefused(t *testing.T) {
+	ev := pictureEvent(t, 8, 6)
+	for _, ops := range []string{
+		`ops: [{crop: {box: [6, 1, 2, 4]}}]`,
+		`ops: [{crop: {box: [1, 1, -3, 2], format: xywh}}]`,
+		`ops: [{blur: {regions: [[1, 5, 3, 2]], sigma: 1}}]`,
+		`ops: [{pixelate: {regions: [[1, 1, 0, 2]], block: 2}}]`,
+		`ops: [{draw_boxes: {boxes: [[4, 4, 1, 1]]}}]`,
+	} {
+		out := run(t, ops, ev)
+		assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus(), ops)
+		assert.Contains(t, string(out.GetBody()), "has its right or bottom edge before its left or top edge", ops)
+	}
+
+	out := run(t, `ops: [{crop: {box: [2, 1, 1e300, 1e300]}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	_, decoded := mustImage(t, streams.MainPart(out))
+	assert.Equal(t, image.Rect(0, 0, 6, 5), image.Rect(0, 0, decoded.Bounds().Dx(), decoded.Bounds().Dy()))
+	out = run(t, `ops: [{crop: {box: [-1e300, -1e300, 3, 2]}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	_, decoded = mustImage(t, streams.MainPart(out))
+	assert.Equal(t, 3, decoded.Bounds().Dx())
+}
+
+// The number of boxes one operation takes for one event is bounded:
+// max_boxes, 1024 by default.
+func TestMaxBoxes(t *testing.T) {
+	ev := pictureEvent(t, 8, 6)
+	three := `[[0, 0, 1, 1], [1, 1, 2, 2], [2, 2, 3, 3]]`
+	out := run(t, `ops: [{crop: {boxes: `+three+`, max_boxes: 2}}]`, ev)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "there are 3 boxes, more than max_boxes (2)")
+	out = run(t, `ops: [{blur: {regions: `+three+`, sigma: 1, max_boxes: 2}}]`, ev)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+
+	out = run(t, `ops: [{crop: {boxes: "lists.range(1025).map(i, [0, 0, 1, 1])"}}]`, ev)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "more than max_boxes (1024)")
+	out = run(t, `ops: [{crop: {boxes: "lists.range(1024).map(i, [0, 0, 1, 1])"}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, 1024, streams.MainPart(out).(*payload.List).Len())
+
+	err := (&Processor{}).Validate(&model.NodeConfig{Kind: Kind, Spec: map[string]any{
+		"ops": []any{map[string]any{"crop": map[string]any{"boxes": []any{}, "max_boxes": -1}}},
+	}})
+	require.ErrorContains(t, err, "max_boxes must not be negative")
+}
+
+// Operations without per-event boxes map over a list; with them they refuse
+// a list that arrives with the event, whose images have coordinates of their
+// own.
+func TestPerEventBoxesOnAList(t *testing.T) {
+	out := run(t, `ops: [{crop: {boxes: [[0, 0, 4, 4], [2, 2, 6, 6]]}}, {blur: {sigma: 1}}, {pixelate: {block: 2}}]`, pictureEvent(t, 8, 6))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, 2, streams.MainPart(out).(*payload.List).Len())
+
+	list := payload.NewList([]streams.Part{payload.ImageOf(pictureEvent(t, 4, 4)), payload.ImageOf(pictureEvent(t, 4, 4))})
+	ev, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(list).Build()
+	require.NoError(t, err)
+	for _, ops := range []string{
+		`ops: [{blur: {regions: [[0, 0, 1, 1]], sigma: 1}}]`,
+		`ops: [{pixelate: {regions: [[0, 0, 1, 1]]}}]`,
+		`ops: [{draw_boxes: {boxes: [[0, 0, 1, 1]]}}]`,
+	} {
+		out := run(t, ops, ev)
+		assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus(), ops)
+		assert.Contains(t, string(out.GetBody()), "are given for the event, not for each image of a list (of 2)", ops)
+	}
+	out = run(t, `ops: [{blur: {sigma: 1}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+}
+
 // A node keeps working after an operation panics, and reports the event.
 func TestPanicIsAnErrorEvent(t *testing.T) {
 	register("test_panic", opSpec{accepts: []kind{unknownKind}, produces: imageKind, build: func(map[string]any) (operation, error) {
@@ -758,4 +853,36 @@ func TestPanicIsAnErrorEvent(t *testing.T) {
 	out := run(t, `ops: [test_panic]`, pictureEvent(t, 2, 2))
 	assert.Equal(t, http.StatusInternalServerError, out.GetStatus())
 	assert.Contains(t, string(out.GetBody()), "failed unexpectedly")
+}
+
+// The filter of a resampler is built once per ratio of rates, not for every
+// event, and the cached one gives the same samples.
+func TestResamplerIsCached(t *testing.T) {
+	first := resamplerFor(8000, 16000)
+	assert.Same(t, first, resamplerFor(8000, 16000))
+	assert.Same(t, first, resamplerFor(22050, 44100), "the same ratio, 1:2")
+	assert.Equal(t, newResampler(8000, 16000).taps, first.taps)
+
+	ev := audioEvent(t, tone(8000, 0.5, 0.5))
+	a := run(t, `ops: [{resample: {rate: 16000}}]`, ev)
+	b := run(t, `ops: [{resample: {rate: 16000}}]`, ev)
+	assert.Equal(t, a.GetBody(), b.GetBody())
+}
+
+// With kernel 3, 5 or 7 and no sigma, blur uses OpenCV's fixed binomial
+// kernels, as cv2.GaussianBlur(img, (k, k), 0) does: one white pixel spreads
+// as [1, 2, 1] x [1, 2, 1] / 16 with kernel 3.
+func TestBlurSmallKernelsMatchOpenCV(t *testing.T) {
+	dot := image.NewGray(image.Rect(0, 0, 5, 5))
+	dot.SetGray(2, 2, color.Gray{Y: 255})
+	out := run(t, `ops: [{blur: {kernel: 3}}]`, eventOf(t, pngOf(t, dot), "image/png"))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	_, decoded := mustImage(t, streams.MainPart(out))
+	level := func(x, y int) float64 {
+		r, _, _, _ := decoded.At(x, y).RGBA()
+		return float64(r >> 8)
+	}
+	assert.InDelta(t, 255*0.25, level(2, 2), 1)
+	assert.InDelta(t, 255*0.125, level(1, 2), 1)
+	assert.InDelta(t, 255*0.0625, level(1, 1), 1)
 }

@@ -366,6 +366,16 @@ func validateGraph(graph *model.Graph) error {
 // an ensemble, which would wait for a result that never comes. The nodes
 // themselves were validated before.
 func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error {
+	// A queue that drops is refused in a branch by validateQueue; in a graph
+	// that replies, a dropped event leaves its caller waiting for a reply
+	// (on a WebSocket connection, whose flow carries many events) until the
+	// caller gives up.
+	if replies && node.Queue != nil {
+		if policy, err := flow.ParseOverflowPolicy(node.Queue.Overflow); err == nil && policy != flow.OverflowBlock {
+			return fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a graph that replies to its caller: "+
+				"add an 'output' or 'outputs' section, or use overflow %q", node.Name, policy, flow.OverflowBlock)
+		}
+	}
 	if node.Type == model.Service {
 		plugin, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {

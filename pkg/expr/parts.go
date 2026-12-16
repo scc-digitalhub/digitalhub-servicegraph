@@ -54,11 +54,6 @@ func newPartValue(part streams.Part) ref.Val {
 		items := list.Items()
 		values := make([]ref.Val, len(items))
 		for i, item := range items {
-			if img := payload.AsImage(item); img != nil {
-				// Bytes of an image content type are an image.
-				values[i] = partValue{part: img}
-				continue
-			}
 			if raw, isRaw := item.(*payload.Raw); isRaw {
 				// A plain value (a JSON result, a text): decoded like a body.
 				data, _ := raw.Bytes()

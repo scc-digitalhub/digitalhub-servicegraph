@@ -62,6 +62,13 @@ func MaxImagePixels() int64 {
 	return maxImagePixels.Load()
 }
 
+// CheckImageSize returns ErrImageTooLarge when an image of the given size has
+// more pixels than the limit (see SetMaxImagePixels). Code that builds an
+// image from other data (a tensor, say) checks it before allocating.
+func CheckImageSize(width, height int) error {
+	return checkPixels(width, height)
+}
+
 // checkPixels returns ErrImageTooLarge when an image of the given size has
 // more pixels than the limit.
 func checkPixels(width, height int) error {
@@ -148,20 +155,51 @@ func NewImage(decoded image.Image, quality int) *Image {
 
 // NewI420Image returns an image for a frame in planar YUV 4:2:0 layout (all
 // of Y, then U, then V, without padding), as video decoders produce it. The
-// frame is copied: decoders reuse their buffers.
+// frame is copied, for a caller that reuses its buffer; one that hands the
+// buffer over uses WrapI420Image.
 func NewI420Image(yuv []byte, width, height, quality int) (*Image, error) {
 	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("invalid frame size %dx%d", width, height)
 	}
-	frame := image.NewYCbCr(image.Rect(0, 0, width, height), image.YCbCrSubsampleRatio420)
-	luma, chroma := len(frame.Y), len(frame.Cb)
-	if len(yuv) < luma+2*chroma {
-		return nil, fmt.Errorf("a %dx%d frame needs %d bytes, got %d", width, height, luma+2*chroma, len(yuv))
+	size := i420Size(width, height)
+	if len(yuv) < size {
+		return nil, fmt.Errorf("a %dx%d frame needs %d bytes, got %d", width, height, size, len(yuv))
 	}
-	copy(frame.Y, yuv[:luma])
-	copy(frame.Cb, yuv[luma:luma+chroma])
-	copy(frame.Cr, yuv[luma+chroma:luma+2*chroma])
+	return WrapI420Image(append([]byte(nil), yuv[:size]...), width, height, quality)
+}
+
+// WrapI420Image is NewI420Image without the copy: the image uses yuv as its
+// pixels, so the caller hands the buffer over and must not modify it
+// afterwards. A decoder that returns a new buffer for every frame (the
+// OpenH264 wrapper of the RTSP source) saves a copy of the frame this way,
+// about 3 MB for a 1080p frame.
+func WrapI420Image(yuv []byte, width, height, quality int) (*Image, error) {
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid frame size %dx%d", width, height)
+	}
+	if size := i420Size(width, height); len(yuv) < size {
+		return nil, fmt.Errorf("a %dx%d frame needs %d bytes, got %d", width, height, size, len(yuv))
+	}
+	cw, ch := (width+1)/2, (height+1)/2
+	luma, chroma := width*height, cw*ch
+	frame := &image.YCbCr{
+		// Full slice expressions: no plane can grow into the next one.
+		Y:              yuv[:luma:luma],
+		Cb:             yuv[luma : luma+chroma : luma+chroma],
+		Cr:             yuv[luma+chroma : luma+2*chroma : luma+2*chroma],
+		YStride:        width,
+		CStride:        cw,
+		SubsampleRatio: image.YCbCrSubsampleRatio420,
+		Rect:           image.Rect(0, 0, width, height),
+	}
 	return NewImage(frame, quality), nil
+}
+
+// i420Size is the number of bytes of a width x height frame in planar YUV
+// 4:2:0 layout.
+func i420Size(width, height int) int {
+	cw, ch := (width+1)/2, (height+1)/2
+	return width*height + 2*cw*ch
 }
 
 // ContentType is the content type of Bytes: that of the encoded bytes the

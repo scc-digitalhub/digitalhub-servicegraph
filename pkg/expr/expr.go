@@ -229,12 +229,22 @@ func abbreviate(source string) string {
 	return source
 }
 
+// StatusClientClosedRequest is the status of an event whose processing was
+// abandoned because its context was cancelled (the caller went away, or the
+// application is stopping): 499, as nginx reports a closed request. Nothing
+// was wrong with the event.
+const StatusClientClosedRequest = 499
+
 // Status returns the status of the error event that reports err, the failure
 // of an evaluation: 504 when the event's deadline passed while evaluating,
-// and otherwise 422 - the event could not be processed as the graph asks.
+// 499 when its context was cancelled, and otherwise 422 - the event could not
+// be processed as the graph asks.
 func Status(err error) int {
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout
+	case errors.Is(err, context.Canceled):
+		return StatusClientClosedRequest
 	}
 	return http.StatusUnprocessableEntity
 }

@@ -12,7 +12,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { validateNode } from '../node_modules/.cache/servicegraph-test/validate.mjs'
+import { validateGraph, validateNode } from '../node_modules/.cache/servicegraph-test/validate.mjs'
 
 const messages = (node, ctx) => validateNode(node, ctx).map(e => e.message)
 
@@ -72,4 +72,22 @@ test('protocol is case-insensitive', () => {
   }
   assert.deepEqual(messages(openinference({ protocol: 'http' })).filter(m => m.startsWith('Protocol')),
     ['Protocol must be one of: grpc, rest'])
+})
+
+// A queue that drops events leaves a caller waiting in a graph that replies:
+// refused there, as the application does; allowed with an output.
+test('a dropping queue is refused in a graph that replies', () => {
+  const graph = (overflow, output) => ({
+    input: { kind: 'http', spec: { port: 8080 } },
+    flow: {
+      type: 'service', name: 'slow', queue: { size: 2, overflow },
+      config: { kind: 'transform', spec: { expr: 'body' } },
+    },
+    ...(output ? { output: { kind: 'stdout', spec: {} } } : {}),
+  })
+  const dropping = (g) => validateGraph(g).filter(e => e.message.includes('queue that drops events'))
+  assert.equal(dropping(graph('drop_oldest', false)).length, 1)
+  assert.equal(dropping(graph('drop_newest', false)).length, 1)
+  assert.deepEqual(dropping(graph('block', false)), [])
+  assert.deepEqual(dropping(graph('drop_oldest', true)), [])
 })

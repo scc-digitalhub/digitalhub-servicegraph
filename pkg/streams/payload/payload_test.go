@@ -349,7 +349,8 @@ func TestTensor(t *testing.T) {
 	require.NoError(t, err)
 	body, err = pixels.Bytes()
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"datatype": "UINT8", "shape": [2, 2], "data": [1, 2, 3, 250]}`, string(body))
+	// The name is always written, as Open Inference requires, even empty.
+	assert.JSONEq(t, `{"name": "", "datatype": "UINT8", "shape": [2, 2], "data": [1, 2, 3, 250]}`, string(body))
 }
 
 func TestTensor_Bytes(t *testing.T) {
@@ -373,6 +374,21 @@ func TestTensor_Bytes(t *testing.T) {
 	body, err = tensor.Bytes()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name": "caption", "datatype": "BYTES", "shape": [1], "data": ["plain text"]}`, string(body))
+
+	// An empty BYTES tensor has no element, not one empty string.
+	tensor, err = NewTensor("caption", "BYTES", []int64{0}, nil)
+	require.NoError(t, err)
+	body, err = tensor.Bytes()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name": "caption", "datatype": "BYTES", "shape": [0], "data": []}`, string(body))
+
+	// The number of elements must be the one the shape says.
+	_, err = NewTensor("caption", "BYTES", []int64{3}, framed("a", "b"))
+	assert.ErrorContains(t, err, "shape [3] of BYTES needs 3 elements, got 2")
+	_, err = NewTensor("caption", "BYTES", []int64{2}, []byte("plain text"))
+	assert.ErrorContains(t, err, "needs 2 elements, got 1")
+	_, err = NewTensor("caption", "BYTES", []int64{1}, nil)
+	assert.ErrorContains(t, err, "needs 1 elements, got 0")
 }
 
 func TestTensor_Validation(t *testing.T) {
@@ -385,6 +401,13 @@ func TestTensor_Validation(t *testing.T) {
 	_, err = NewTensor("x", "FP32", []int64{-1, 4}, make([]byte, 16))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid shape")
+
+	// A shape whose element count overflows wraps around to a small number:
+	// 3 x 2^31 x 2^33 is 3 x 2^64, which is 0 modulo 2^64.
+	_, err = NewTensor("x", "UINT8", []int64{1, 3, 1 << 31, 1 << 33}, nil)
+	require.ErrorContains(t, err, "too many elements")
+	_, err = NewTensor("x", "FP64", []int64{1 << 61}, nil)
+	require.ErrorContains(t, err, "too many elements")
 
 	empty, err := NewTensor("x", "INT64", []int64{0}, nil)
 	require.NoError(t, err)
@@ -609,4 +632,53 @@ func BenchmarkFrame_PixelsGray(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// The elements of a list that hold bytes of an image content type are images,
+// built once with the list: every reader shares one image and its decoded
+// form. The serialized list is the same.
+func TestList_RawImagesAreImages(t *testing.T) {
+	data := testJPEG(t, 6, 4)
+	items := []streams.Part{NewRaw(data, "image/jpeg"), NewRaw([]byte(`{"a": 1}`), ContentTypeJSON)}
+	list := NewList(items)
+	img, ok := list.Items()[0].(*Image)
+	require.True(t, ok, "got %T", list.Items()[0])
+	assert.Same(t, img, list.Items()[0].(*Image))
+	assert.Equal(t, "image/jpeg", img.ContentType())
+	_, isRaw := list.Items()[1].(*Raw)
+	assert.True(t, isRaw)
+	_, stillRaw := items[0].(*Raw)
+	assert.True(t, stillRaw, "the slice of the caller is not changed")
+
+	serialized, err := list.Bytes()
+	require.NoError(t, err)
+	expected, err := NewList([]streams.Part{NewEncodedImage(data, "image/jpeg"), items[1]}).Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, string(expected), string(serialized))
+}
+
+// WrapI420Image uses the buffer it is given, without a copy, and gives the
+// same image as NewI420Image, which copies it.
+func TestImage_WrapI420ImageSharesTheBuffer(t *testing.T) {
+	for _, size := range [][2]int{{8, 6}, {7, 5}} {
+		w, h := size[0], size[1]
+		yuv := testFrame(w, h)
+		copied, err := NewI420Image(yuv, w, h, 90)
+		require.NoError(t, err)
+		wrapped, err := WrapI420Image(yuv, w, h, 90)
+		require.NoError(t, err)
+		a, err := copied.Pixels(RGB)
+		require.NoError(t, err)
+		b, err := wrapped.Pixels(RGB)
+		require.NoError(t, err)
+		assert.Equal(t, a.Data(), b.Data(), "%dx%d", w, h)
+
+		decoded, err := wrapped.Decode()
+		require.NoError(t, err)
+		frame := decoded.(*image.YCbCr)
+		assert.Same(t, &yuv[0], &frame.Y[0], "no copy")
+		assert.Equal(t, len(frame.Y), cap(frame.Y), "a plane cannot grow into the next")
+	}
+	_, err := WrapI420Image(make([]byte, 10), 8, 6, 90)
+	assert.ErrorContains(t, err, "needs 72 bytes")
 }

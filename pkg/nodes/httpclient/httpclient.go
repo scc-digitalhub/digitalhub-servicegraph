@@ -23,6 +23,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -235,6 +236,15 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		requestBody, contentType, err = hc.conf.inExpr.EvalEvent(msg)
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: input_expr: %w", hc.name, err), expr.Status(err)), false
+		}
+		if contentType == "" {
+			// Bytes do not say what they are: an image says it in its
+			// header; anything else is sent as bytes. (The content type of
+			// the incoming event, often JSON, would be wrong.)
+			contentType = payload.ContentTypeOctetStream
+			if image, err := payload.ImageContentType(requestBody); err == nil {
+				contentType = image
+			}
 		}
 	default:
 		if body := msg.GetBody(); body != nil {

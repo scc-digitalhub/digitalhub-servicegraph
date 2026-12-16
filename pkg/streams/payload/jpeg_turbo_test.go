@@ -229,3 +229,27 @@ func TestTurbo_Concurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A transparent image is encoded the same way by both builds: its colour
+// premultiplied by its alpha, as if over black.
+func TestTurbo_TransparentImageAsTheStandardLibrary(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 240, G: 120, B: 60, A: uint8(x * 8)})
+		}
+	}
+	encoded, err := EncodeJPEG(img, 95)
+	require.NoError(t, err)
+	turbo, err := jpeg.Decode(bytes.NewReader(encoded))
+	require.NoError(t, err)
+
+	var reference bytes.Buffer
+	require.NoError(t, jpeg.Encode(&reference, img, &jpeg.Options{Quality: 95}))
+	standard, err := jpeg.Decode(bytes.NewReader(reference.Bytes()))
+	require.NoError(t, err)
+
+	difference := meanDifference(t, turbo, standard)
+	t.Logf("transparent image, libjpeg-turbo against the standard library: mean difference %.2f", difference)
+	assert.LessOrEqual(t, difference, 1.5)
+}

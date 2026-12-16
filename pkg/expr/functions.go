@@ -82,7 +82,34 @@ func functionCosts() []cel.ProgramOption {
 		cost.OverloadTracker(overloadSum, sizes(0)),
 		cost.OverloadTracker(overloadAvg, sizes(0)),
 		cost.OverloadTracker(overloadZip, sizes(0, 1)),
+		// The encoders extension of cel-go declares the JSON and YAML
+		// functions with an unbounded cost, so under any cost limit they
+		// always fail. They are charged here like the standard string
+		// functions: one unit per ten bytes of text read or written.
+		cost.OverloadTracker("json_parse_string", textCost(0)),
+		cost.OverloadTracker("json_parse_string_type", textCost(0)),
+		cost.OverloadTracker("yaml_parse_string", textCost(0)),
+		cost.OverloadTracker("yaml_parse_string_type", textCost(0)),
+		cost.OverloadTracker("json_encode_dyn", textCost(-1)),
+		cost.OverloadTracker("yaml_encode_dyn", textCost(-1)),
 	)}
+}
+
+// textCost is the cost of a function that reads or writes text: one unit,
+// and one per ten bytes of the string argument at index, or of the result
+// when index is -1.
+func textCost(index int) cost.FunctionTracker {
+	return func(args []ref.Val, result ref.Val) *uint64 {
+		value := result
+		if index >= 0 && index < len(args) {
+			value = args[index]
+		}
+		total := uint64(1)
+		if text, ok := value.(types.String); ok {
+			total += uint64(len(text)) / 10
+		}
+		return &total
+	}
 }
 
 // withCost is the cost of with(obj, path, value): one unit, and one per
@@ -365,18 +392,37 @@ func total(name string, list ref.Val) (sum float64, integers bool, count int, fa
 	return sum, integers, count, nil
 }
 
-// sum implements sum(list): an integer when every element is an integer (and
-// the total is exactly representable), a double otherwise. The sum of an
-// empty list is 0.
+// sum implements sum(list): an integer when every element is an integer, a
+// double otherwise. Integers are added exactly, as int64; a total that does
+// not fit is an error, as it is for the + of CEL. The sum of an empty list is
+// 0.
 func sum(list ref.Val) ref.Val {
 	result, integers, _, failure := total("sum", list)
 	if failure != nil {
 		return failure
 	}
-	if integers && math.Abs(result) < 1<<53 {
-		return types.Int(int64(result))
+	if !integers {
+		return types.Double(result)
 	}
-	return types.Double(result)
+	var exact int64
+	it := list.(traits.Lister).Iterator()
+	for i := 0; it.HasNext() == types.True; i++ {
+		var v int64
+		switch n := it.Next().(type) {
+		case types.Int:
+			v = int64(n)
+		case types.Uint:
+			if uint64(n) > math.MaxInt64 {
+				return types.NewErr("sum: element %d is too large for an integer sum", i)
+			}
+			v = int64(n)
+		}
+		if (v > 0 && exact > math.MaxInt64-v) || (v < 0 && exact < math.MinInt64-v) {
+			return types.NewErr("sum: the integer total overflows")
+		}
+		exact += v
+	}
+	return types.Int(exact)
 }
 
 // avg implements avg(list). The average of an empty list is an error.

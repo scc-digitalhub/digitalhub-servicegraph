@@ -55,9 +55,24 @@ func rawElement(data []byte, contentType string) []byte {
 }
 
 // NewList returns a list of the given parts. The slice must not be modified
-// afterwards.
+// afterwards. An element that holds bytes of an image content type becomes
+// an image here, once: every reader of the list then shares its decoded form.
 func NewList(items []streams.Part) *List {
-	return &List{items: items}
+	converted, copied := items, false
+	for i, item := range items {
+		raw, isRaw := item.(*Raw)
+		if !isRaw {
+			continue
+		}
+		if img := AsImage(raw); img != nil {
+			if !copied {
+				// Copied before the first change: the slice is the caller's.
+				converted, copied = append([]streams.Part(nil), items...), true
+			}
+			converted[i] = img
+		}
+	}
+	return &List{items: converted}
 }
 
 // Items returns the elements of the list. The result must not be modified.

@@ -311,6 +311,46 @@ func TestExpressions_CostLimitFromTheGraph(t *testing.T) {
 	assert.Contains(t, r.body, "the cost limit of 500 was exceeded")
 }
 
+// A queue that drops events leaves its caller waiting in a graph that
+// replies: refused at start-up, as nodes that drop events are. With an
+// output, or with overflow block, it is accepted.
+func TestQueue_DroppingQueueRefusedWhenTheGraphReplies(t *testing.T) {
+	reader, err := model.NewReader()
+	require.NoError(t, err)
+	node := func(overflow string) string {
+		return strings.Replace(transformNode("  - ", "slow", "expr: 'body'\n"), "    name: slow\n",
+			"    name: slow\n    queue:\n      size: 2\n      overflow: "+overflow+"\n", 1)
+	}
+	build := func(yaml string) error {
+		graph, err := reader.ReadYAML(strings.NewReader(yaml))
+		require.NoError(t, err)
+		_, err = NewApp(*graph)
+		return err
+	}
+	err = build(syncGraph("  type: sequence\n  nodes:\n" + node("drop_oldest")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `node "slow" has a queue that drops events (overflow "drop_oldest"), so it cannot be used in a graph that replies`)
+	require.NoError(t, build(syncGraph("  type: sequence\n  nodes:\n"+node("block"))))
+	require.NoError(t, build(syncGraph("  type: sequence\n  nodes:\n"+node("drop_oldest"))+"output:\n  kind: stdout\n  spec: {}\n"))
+}
+
+// Parts added inside the branches of an ensemble do not survive the merge;
+// those the event had when it entered the ensemble do (README, "Named
+// parts").
+func TestEnsemble_PartsOfBranchesAreDroppedAtTheMerge(t *testing.T) {
+	flowYAML := "  type: sequence\n  nodes:\n" +
+		transformNode("  - ", "keep", "parts:\n  kept: 'body.a'\n") +
+		"  - type: ensemble\n    name: both\n    config:\n      spec:\n        merge_mode: concat\n    nodes:\n" +
+		transformNode("    - ", "left", "parts:\n  left: 'body.a'\n") +
+		transformNode("    - ", "right", "parts:\n  right: 'body.a'\n") +
+		transformNode("  - ", "report", `expr: '{"kept": has(parts.kept), "left": has(parts.left), "right": has(parts.right)}'`+"\n")
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{"a": 1}`, jsonHeader)
+	require.Equal(t, http.StatusOK, r.status, r.body)
+	assert.JSONEq(t, `{"kept": true, "left": false, "right": false}`, r.body)
+}
+
 func TestExpressions_CostLimitMustNotBeNegative(t *testing.T) {
 	t.Cleanup(func() { expr.SetCostLimit(0) })
 	reader, err := model.NewReader()

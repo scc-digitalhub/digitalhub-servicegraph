@@ -33,9 +33,22 @@ func init() {
 	register("encode", mapped(buildEncode))
 	register("color", mapped(buildColor))
 	register("resize", mapped(buildResize))
-	register("blur", mapped(buildBlur))
-	register("pixelate", mapped(buildPixelate))
-	register("draw_boxes", mapped(buildDrawBoxes))
+	// The regions and boxes of these operations are given for the event:
+	// they do not map over a list when they are set.
+	withParam := func(spec opSpec, names ...string) opSpec {
+		spec.perEvent = func(params map[string]any) string {
+			for _, name := range names {
+				if _, set := params[name]; set {
+					return name
+				}
+			}
+			return ""
+		}
+		return spec
+	}
+	register("blur", withParam(mapped(buildBlur), "regions"))
+	register("pixelate", withParam(mapped(buildPixelate), "regions"))
+	register("draw_boxes", withParam(mapped(buildDrawBoxes), "boxes", "labels"))
 	register("crop", opSpec{
 		accepts: []kind{unknownKind, bytesKind, imageKind},
 		producesFor: func(params map[string]any) kind {
@@ -81,6 +94,18 @@ func describe(value streams.Part) string {
 		return "nothing"
 	}
 	return "a value of type " + value.ContentType()
+}
+
+// refuseList returns an error when value is a list of images: the parameter
+// is given for the event, in the coordinates of one picture, and cannot apply
+// to each image of a list. Start-up refuses the case when the list is known
+// then; this is for a list that arrives with the event.
+func refuseList(value streams.Part, param string) error {
+	if list, ok := value.(*payload.List); ok {
+		return fmt.Errorf("%s are given for the event, not for each image of a list (of %d): "+
+			"a foreach node processes the images of a list one by one", param, list.Len())
+	}
+	return nil
 }
 
 // eachImage applies fn to an image, or to every image of a list, and returns
@@ -260,7 +285,7 @@ func buildCrop(params map[string]any) (operation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("boxes: %w", err)
 		}
-		boxes, err := parseBoxes(raw, conf.Format)
+		boxes, err := parseBoxes(raw, conf.boxOptions)
 		if err != nil {
 			return nil, fmt.Errorf("boxes: %w", err)
 		}
@@ -425,7 +450,7 @@ func regions(c *call, param dynamic, options boxOptions, bounds image.Rectangle)
 	if err != nil {
 		return nil, fmt.Errorf("regions: %w", err)
 	}
-	boxes, err := parseBoxes(raw, options.Format)
+	boxes, err := parseBoxes(raw, options)
 	if err != nil {
 		return nil, fmt.Errorf("regions: %w", err)
 	}
@@ -472,11 +497,21 @@ func buildBlur(params map[string]any) (operation, error) {
 		radius = int(math.Ceil(3 * sigma))
 	}
 	kernel := gaussianKernel(sigma, radius)
+	if fixed, ok := openCVSmallKernels[conf.Kernel]; ok && conf.Sigma == 0 {
+		// OpenCV does not compute these from the sigma: it uses fixed
+		// binomial kernels, which this matches exactly.
+		kernel = fixed
+	}
 	where, err := newDynamic("regions", conf.Regions)
 	if err != nil {
 		return nil, err
 	}
 	return func(c *call, value streams.Part) (streams.Part, error) {
+		if where.set {
+			if err := refuseList(value, "regions"); err != nil {
+				return nil, err
+			}
+		}
 		return eachImage(value, func(img *payload.Image) (*payload.Image, error) {
 			decoded, err := img.Decode()
 			if err != nil {
@@ -497,6 +532,17 @@ func buildBlur(params map[string]any) (operation, error) {
 
 // gaussianKernel returns the weights of a Gaussian of the given standard
 // deviation from -radius to radius, summing to 1.
+// openCVSmallKernels are the kernels OpenCV's getGaussianKernel uses, by
+// size, when the size is at most 7 and no sigma is given
+// (cv2.GaussianBlur(img, (k, k), 0)), instead of computing them from the
+// sigma it derives from the size.
+var openCVSmallKernels = map[int][]float32{
+	1: {1},
+	3: {0.25, 0.5, 0.25},
+	5: {0.0625, 0.25, 0.375, 0.25, 0.0625},
+	7: {0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125},
+}
+
 func gaussianKernel(sigma float64, radius int) []float32 {
 	kernel := make([]float32, 2*radius+1)
 	sum := 0.0
@@ -623,6 +669,11 @@ func buildPixelate(params map[string]any) (operation, error) {
 		return nil, err
 	}
 	return func(c *call, value streams.Part) (streams.Part, error) {
+		if where.set {
+			if err := refuseList(value, "regions"); err != nil {
+				return nil, err
+			}
+		}
 		return eachImage(value, func(img *payload.Image) (*payload.Image, error) {
 			decoded, err := img.Decode()
 			if err != nil {
@@ -707,11 +758,14 @@ func buildDrawBoxes(params map[string]any) (operation, error) {
 		return nil, err
 	}
 	return func(c *call, value streams.Part) (streams.Part, error) {
+		if err := refuseList(value, "boxes"); err != nil {
+			return nil, err
+		}
 		raw, err := boxesParam.value(c)
 		if err != nil {
 			return nil, fmt.Errorf("boxes: %w", err)
 		}
-		boxes, err := parseBoxes(raw, conf.Format)
+		boxes, err := parseBoxes(raw, conf.boxOptions)
 		if err != nil {
 			return nil, fmt.Errorf("boxes: %w", err)
 		}

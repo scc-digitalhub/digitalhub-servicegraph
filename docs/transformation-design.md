@@ -196,8 +196,8 @@ output_expr: |
 - Each program runs with a cost limit and with the event's context, so a cancelled request stops evaluation. The limit is a graph-level setting (`expressions.cost_limit`, default 1,000,000). It is held process-wide, because a process runs one graph.
 - The functions this design adds charge about one unit per element they copy or visit. `with` copies every container along its path, and is charged for all of them, not only the outermost.
 - The limit also bounds the size of the result. CEL shares values by reference while it evaluates, so `lists.range(1000).map(i, body)` costs little to evaluate but expands into a thousand copies of the body when it is converted. Converting the result is therefore charged against what remains of the same limit: one unit per value (scalar, list element, map entry), and one per 100 bytes of a string, of bytes or of a part (an image not yet encoded counts one byte per pixel). A list of parts is charged the same way, since it is serialized element by element.
-- Decoding an image allocates what its header declares. Every decode (`pixels`, media operations) first reads the header and refuses, with 422, an image whose width times height is above a graph-level limit (`media.max_image_pixels`, default 50,000,000). Reading the size only (`body.width`) is not limited.
-- An evaluation error (missing field, type mismatch, cost exceeded) produces an error event with status 422, as an unmatched switch does today. The message names the node and the expression. An event whose deadline passes during evaluation gets 504. This also holds for a switch `when`: unlike a JSONPath `condition`, which does not match when it cannot be evaluated, a failing `when` fails the event.
+- Decoding an image allocates what its header declares. Every decode (`pixels`, media operations) first reads the header and refuses, with 422, an image whose width times height is above a graph-level limit (`media.max_image_pixels`, default 25,000,000, which admits a 6K frame). Reading the size only (`body.width`) is not limited. The limit counts pixels, not bytes: a decoded image takes 1 byte per pixel (gray) to 8 (a 16-bit PNG), so up to 200 MB at the default, and operations that copy it need up to 4 bytes per pixel more (`blur`, `pixelate`, `draw_boxes`; 3 for `pixels`), per worker.
+- An evaluation error (missing field, type mismatch, cost exceeded) produces an error event with status 422, as an unmatched switch does today. The message names the node (by its name, or by its label, such as `switch-1`, when it has none) and the expression. An event whose deadline passes during evaluation gets 504. This also holds for a switch `when`: unlike a JSONPath `condition`, which does not match when it cannot be evaluated, a failing `when` fails the event.
 - At start-up every expression is parsed and checked. `body` is dynamically typed, so this catches syntax errors, unknown functions and wrong argument types, but not a misspelled field name. That is found at run time.
 
 **What CEL does not cover.** Recursion over structures of unknown depth, and algorithms that need state across iterations. Neither appears in the current pipelines. If they become common, see [Open questions](#risks-and-open-questions).
@@ -219,7 +219,7 @@ A `media` node (`type: service`, `kind: media`) applies an ordered list of opera
 |---|---|---|
 | `decode` | bytes → image | — (implicit when an operation needs an image and gets bytes) |
 | `encode` | image → image | `format`: `jpeg`, `png`; `quality` |
-| `crop` | image → image or list of images | `box`, or `boxes` (dynamic); `format`: `xyxy`, `xywh`; `normalized` |
+| `crop` | image → image (`box`) or list of images (`boxes`); not a list | `box`, or `boxes` (dynamic); `format`: `xyxy`, `xywh`; `normalized` |
 | `resize` | image → image | `width`, `height`; `mode`: `stretch`, `fit`, `fill`, `letterbox` (with `pad_color`); `interpolation`: `nearest`, `bilinear`, `bicubic` |
 | `color` | image → image | `to`: `gray`, `rgb` (the order of the channels of a tensor is a parameter of `to_tensor`) |
 | `blur`, `pixelate` | image → image | `regions` (dynamic; whole image when omitted); `sigma` or `kernel`; `block` |
@@ -253,10 +253,11 @@ Example: crop the detections, prepare a batch for a classifier served over Open 
 Decisions:
 
 - **Dynamic parameters are expressions when they are strings.** `boxes`, `box`, `regions` and `labels` take a literal value or, as a string, a CEL expression over the event, compiled at start-up. All the expressions of a node share the event's variables, so its body is decoded once.
-- **A list of crops stays one event.** `crop` with `boxes` yields a list part (`payload.List`); the image operations after it work on each element, and `to_tensor` turns it into one batched tensor. Processing the elements one by one, with a service call per element, is what the `foreach` node is for (see [Fan-out and gather](#6-fan-out-and-gather-the-foreach-node)).
+- **A list of crops stays one event.** `crop` with `boxes` yields a list part (`payload.List`); the image operations after it work on each element, and `to_tensor` turns it into one batched tensor. `crop` itself is the exception: its boxes are given per event, not per element, so a `crop` after a `crop` with `boxes` is refused at start-up (the operation list knows whether a value is one image or a list of images). Processing the elements one by one, with a service call per element, is what the `foreach` node is for (see [Fan-out and gather](#6-fan-out-and-gather-the-foreach-node)).
 - **Cropping copies nothing.** A crop is a view of the image it was cut from (a sub-image), and resizing reads the source in whatever form it has. A decoded video frame goes through `crop`, `resize` and `to_tensor` without being converted as a whole or encoded.
 - **Pure Go**: the standard `image`, `image/jpeg` and `image/png` packages and `golang.org/x/image/draw` for scaling (its bilinear and bicubic scalers take every source pixel into account when reducing, as Pillow does). Blur, pixelate, drawing and tensor conversion are small loops written in the project.
 - **Failures are errors of the event**: an operation that cannot work on what an event holds (bytes that are not an image, a box outside the image, crops of different sizes in one batch) makes the event an error with status 422 naming the node and the operation.
+- **No empty batch.** A picture without detections gives an empty list of crops, and `to_tensor` refuses it with 422 instead of producing a batch of size 0, which most inference servers refuse too. In the example above, a `switch` in front of the node (`when: size(body.detections.filter(d, d.score > 0.5)) > 0`) routes such pictures to a branch that answers without calling the classifier; the README shows it.
 - **The node is CPU-bound.** It runs on the existing worker pool (`num_instances`) behind the existing node queue, so the overflow policies for live streams apply as they do to service nodes. It has the node metrics and a tracing span of the service nodes.
 
 ### 4. Audio operations
@@ -268,8 +269,8 @@ The RTSP source delivers little-endian linear PCM as an audio part that knows it
 | `pcm` | Sample format (`s16`, `f32`) and channel mix-down (`mono`) | Loops; 8, 16, 24 and 32-bit integers and 32-bit floats are read |
 | `resample` | Change the sample rate (for example 8 kHz G.711 to 16 kHz) | Polyphase Kaiser-windowed sinc in pure Go, with the filter of `scipy.signal.resample_poly`. Each event is resampled on its own |
 | `pad_or_trim` | Fixed-length input (Whisper's 30 s) | `seconds` or `samples` |
-| `vad` | Drop chunks without speech | Level per frame against a threshold, with a minimum amount of speech. The node emits nothing for a dropped chunk |
-| `wav` | Wrap PCM in a WAV container for services that expect a file | 44-byte header |
+| `vad` | Drop chunks without speech | Level per frame against a threshold, with a minimum amount of speech. A chunk without a single speech frame is always dropped, so `min_speech_ms: 0` means "some speech". The node emits nothing for a dropped chunk |
+| `wav` | Wrap PCM in a WAV container for services that expect a file | 44-byte header. Its result is a kind of its own, which no operation takes: `wav` comes last, and an image operation after it is refused at start-up |
 | `to_tensor` | PCM to tensor | `FP32` in [-1, 1] or `INT16`; shape `[frames]` or `[frames, channels]` |
 | `log_mel` | Spectrogram features | Deferred: needed only when audio models are called with raw tensors, and must match the Python reference numerically |
 
@@ -283,7 +284,7 @@ spec:
 
 A node that may drop events cannot be used where every event must be answered. A node plugin declares it (`nodes.EventDropper`), and the application refuses, at start-up, such a node in a graph that replies to its caller (no output) and in the branch of an ensemble.
 
-When the result of a node is audio, the `X-Audio-*` headers of the event are updated with its format: a service that reads the sample rate from the headers reads the new one.
+The `X-Audio-*` headers of the result describe the last audio of the operations (sample rate, bit depth, channels, and `X-Audio-Sample-Format`: `int` or `float`, so that 32-bit integers and floats are told apart), also when the result is no longer audio (WAV bytes, a tensor): a service that reads the sample rate from the headers reads the new one.
 
 ### 5. Custom code
 
@@ -312,8 +313,9 @@ How it works:
 - **Correlation by ID.** Every node derives its result from its input and so keeps the ID. The results of the body are matched to their event and element by that ID alone, in whatever order they arrive. Because sub-events have IDs of their own, an ensemble inside the body joins the branches of one element and does not mix elements up; a nested `foreach` appends its own index.
 - **Gather.** When the n results are in, the node emits one event: a list part of the results, in element order, continuing the original event (ID, origin, named parts).
 - **Synchronous sources.** The node is a composite, like the ensemble: one event in, one event out. A graph that replies to its caller therefore needs no special handling. This is why fan-out and gather are one node and not two.
-- **Errors in a sub-event.** With `fail_fast` the event fails with the error of the first element known to have failed, at once; the later results of that event are discarded. With `partial` failed elements are `null` in the list, and the event fails only if all did. Headers say which elements failed. An empty list gives an empty list; `items` that is not a list, or more than `max_items` elements (default 1024), is a 422.
-- **What the body may not contain**, checked at start-up: a WebSocket service node (its replies carry no ID), and anything that may drop events (a dropping queue, a media node with `vad`). Under these rules every sub-event is answered, so the node needs no join timeout. Should a result be lost all the same, the event is reported as an error when the flow ends.
+- **Errors in a sub-event.** With `fail_fast` the event fails with the error of the first element known to have failed, at once; the later results of that event are discarded. With `partial` failed elements are `null` in the list, and the event fails only if all did. Headers say which elements failed: `X-Foreach-Failed-Item` on an error (the element whose error it is) and `X-Foreach-Failed-Items` on a `partial` result (every failed element, also when all failed and the event carries the error of the first). An empty list gives an empty list; `items` that is not a list, or more than `max_items` elements (default 1024), is a 422.
+- **What the body may not contain**, checked at start-up: a WebSocket service node (its replies carry no ID), and anything that may drop events (a dropping queue, a media node with `vad`). Under these rules every sub-event is answered, so the node needs no join timeout. Should a result be lost all the same, through a defect, the event is reported as an error (502) when the flow ends. This is accepted, with its consequences: a caller in HTTP request/reply mode gets 504 from its `process_timeout` first, and a long-lived flow keeps the event waiting until it ends.
+- **Order.** Results leave in the order their events complete, not the order the events arrived. An event that needs no work from the body (an empty list, a failed `items`, an error event from upstream) leaves at once, ahead of earlier events still in the body.
 
 Not built: a merge expression on the node (a `transform` node after it does that), and a bound on how many elements of one event are in the body at once (the `num_instances` of the body's nodes bound the work, not the number of sub-events waiting).
 
@@ -331,6 +333,7 @@ Not built: a merge expression on the node (a `transform` node after it does that
 ## Compatibility
 
 - `input_template`, `output_template`, `input_templates`, `concat_template` and JSONPath `condition` keep their behaviour. They get no new features.
+  - One exception: on the WebSocket node, a received message that `output_template` fails on used to be logged and dropped. It now becomes an error event with status 500, the status of a failed `input_template`, as a failed `output_expr` becomes one with status 422. A graph whose error output was empty for such messages now receives them there.
 - A node that sets both a template and the corresponding expression is rejected at start-up.
 - Events without parts behave exactly as today. A source that starts emitting an `image` part still returns JPEG bytes from `GetBody()` with content type `image/jpeg`.
 - New dependencies: `cel.dev/cel-go` (pulls in an ANTLR runtime; protobuf is already a dependency) and, from phase 3, `golang.org/x/image`. Both are pure Go. CEL grows the stripped binary from 24 MB to 31 MB.

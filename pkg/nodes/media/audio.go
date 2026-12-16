@@ -194,7 +194,7 @@ func buildResample(params map[string]any) (operation, error) {
 			return nil, err
 		}
 		channels := audio.Channels()
-		r := newResampler(audio.SampleRate(), conf.Rate)
+		r := resamplerFor(audio.SampleRate(), conf.Rate)
 		out := make([]float32, r.length(len(values)/channels)*channels)
 		for ch := 0; ch < channels; ch++ {
 			r.resample(values, out, channels, ch)

@@ -284,6 +284,11 @@ func buildFromTensor(params map[string]any) (operation, error) {
 		if c != 1 && c != 3 {
 			return nil, fmt.Errorf("an image tensor has 1 or 3 channels, this one has %d (shape %v)", c, tensor.Shape())
 		}
+		// The pixel limit applies to an image built from a tensor as to one
+		// decoded from bytes.
+		if err := payload.CheckImageSize(w, h); err != nil {
+			return nil, err
+		}
 		read, err := elementReader(tensor)
 		if err != nil {
 			return nil, err

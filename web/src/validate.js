@@ -576,6 +576,9 @@ export function validateGraph(graph) {
       err(path, `Foreach ${label} contains a WebSocket node, whose results do not say which element they answer`)
     if (!insideBranch && replies && mediaDropsEvents(node))
       err(path, `Node ${label} may drop events (vad), so it cannot be used in a graph that replies to its caller: add an output`)
+    // A dropping queue in a branch is reported by validateNode.
+    if (!insideBranch && replies && node.queue && OVERFLOW_POLICIES.includes(node.queue.overflow) && node.queue.overflow !== 'block')
+      err(path, `Node ${label} has a queue that drops events, so it cannot be used in a graph that replies to its caller: add an output, or use overflow block`)
     if (!CONTAINER_TYPES.includes(node.type) && node.type !== 'service') return
 
     const childInside = insideBranch || node.type === 'ensemble' || node.type === 'foreach'

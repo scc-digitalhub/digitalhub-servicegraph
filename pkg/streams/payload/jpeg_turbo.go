@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -124,6 +125,16 @@ func EncodeJPEG(img image.Image, quality int) ([]byte, error) {
 		rc = C.tjCompress2(h.handle, (*C.uchar)(unsafe.Pointer(&p.Pix[p.PixOffset(bounds.Min.X, bounds.Min.Y)])),
 			C.int(width), C.int(p.Stride), C.int(height), C.TJPF_RGBA, &out, &size, C.TJSAMP_420, C.int(quality), 0)
 	case *image.NRGBA:
+		if !p.Opaque() {
+			// The standard library encodes the colour premultiplied by its
+			// alpha (as if over black), as for an RGBA image: so must this
+			// build, or the two builds encode a transparent PNG differently.
+			premultiplied := image.NewRGBA(image.Rect(0, 0, width, height))
+			draw.Draw(premultiplied, premultiplied.Bounds(), p, bounds.Min, draw.Src)
+			rc = C.tjCompress2(h.handle, (*C.uchar)(unsafe.Pointer(&premultiplied.Pix[0])),
+				C.int(width), C.int(premultiplied.Stride), C.int(height), C.TJPF_RGBA, &out, &size, C.TJSAMP_420, C.int(quality), 0)
+			break
+		}
 		rc = C.tjCompress2(h.handle, (*C.uchar)(unsafe.Pointer(&p.Pix[p.PixOffset(bounds.Min.X, bounds.Min.Y)])),
 			C.int(width), C.int(p.Stride), C.int(height), C.TJPF_RGBA, &out, &size, C.TJSAMP_420, C.int(quality), 0)
 	default:

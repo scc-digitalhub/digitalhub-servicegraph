@@ -22,13 +22,21 @@ type box struct {
 	x0, y0, x1, y1 float64
 }
 
-// boxOptions says how boxes are written.
+// DefaultMaxBoxes is the default bound on the number of boxes one operation
+// takes for one event.
+const DefaultMaxBoxes = 1024
+
+// boxOptions says how boxes are written, and how many an operation takes.
 type boxOptions struct {
 	// Format is "xyxy" (default) or "xywh", for boxes given as lists.
 	Format string `json:"format,omitempty"`
 	// Normalized says the coordinates are fractions of the size of the
 	// image (0 to 1) and not pixels.
 	Normalized bool `json:"normalized,omitempty"`
+	// MaxBoxes bounds the number of boxes of one event (default 1024): an
+	// expression could otherwise make one event produce any number of
+	// crops. More is an error of the event.
+	MaxBoxes int `json:"max_boxes,omitempty"`
 }
 
 func (o *boxOptions) validate() error {
@@ -39,13 +47,40 @@ func (o *boxOptions) validate() error {
 	default:
 		return fmt.Errorf("format must be %q or %q", formatXYXY, formatXYWH)
 	}
+	if o.MaxBoxes < 0 {
+		return errors.New("max_boxes must not be negative")
+	}
+	if o.MaxBoxes == 0 {
+		o.MaxBoxes = DefaultMaxBoxes
+	}
 	return nil
 }
 
 // parseBox reads a box: a list of four numbers in the given format, or a map
 // with the keys xmin, ymin, xmax, ymax; x1, y1, x2, y2; or x, y and width,
-// height (or w, h).
+// height (or w, h). A box whose coordinates are not finite numbers, or whose
+// right or bottom edge comes before its left or top edge (a negative width or
+// height), is an error: such a box is a mistake upstream, not a rectangle.
 func parseBox(value any, format string) (box, error) {
+	b, err := readBox(value, format)
+	if err != nil {
+		return box{}, err
+	}
+	for _, v := range []float64{b.x0, b.y0, b.x1, b.y1} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return box{}, errors.New("the box has a coordinate that is not a number")
+		}
+	}
+	if b.x1 < b.x0 || b.y1 < b.y0 {
+		return box{}, fmt.Errorf("the box [%g, %g, %g, %g] has its right or bottom edge before its left or top edge "+
+			"(boxes in format %q are [left, top, right, bottom]; in format %q, [left, top, width, height])",
+			b.x0, b.y0, b.x1, b.y1, formatXYXY, formatXYWH)
+	}
+	return b, nil
+}
+
+// readBox reads the coordinates of a box (see parseBox).
+func readBox(value any, format string) (box, error) {
 	switch v := value.(type) {
 	case []any:
 		if len(v) != 4 {
@@ -93,8 +128,10 @@ func parseBox(value any, format string) (box, error) {
 	return box{}, fmt.Errorf("a box is a list of 4 numbers or a map, got %T", value)
 }
 
-// parseBoxes reads a list of boxes. A single box is a list of one.
-func parseBoxes(value any, format string) ([]box, error) {
+// parseBoxes reads a list of boxes. A single box is a list of one. More than
+// options.MaxBoxes boxes is an error.
+func parseBoxes(value any, options boxOptions) ([]box, error) {
+	format := options.Format
 	list, ok := value.([]any)
 	if !ok {
 		if _, isMap := value.(map[string]any); isMap {
@@ -115,6 +152,9 @@ func parseBoxes(value any, format string) ([]box, error) {
 			}
 			return []box{b}, nil
 		}
+	}
+	if options.MaxBoxes > 0 && len(list) > options.MaxBoxes {
+		return nil, fmt.Errorf("there are %d boxes, more than max_boxes (%d)", len(list), options.MaxBoxes)
 	}
 	boxes := make([]box, len(list))
 	for i, element := range list {
@@ -141,8 +181,17 @@ func (b box) rect(bounds image.Rectangle, normalized bool) (image.Rectangle, err
 			return image.Rectangle{}, errors.New("the box has a coordinate that is not a number")
 		}
 	}
-	r := image.Rect(int(math.Round(x0)), int(math.Round(y0)), int(math.Round(x1)), int(math.Round(y1))).
-		Add(bounds.Min).Intersect(bounds)
+	// A coordinate far outside the image is brought to just outside it
+	// before it becomes an integer: the conversion of a float beyond the
+	// range of int differs between processors.
+	pixel := func(v float64, size int) int {
+		return int(math.Round(math.Max(-1, math.Min(v, float64(size)+1))))
+	}
+	w, h := bounds.Dx(), bounds.Dy()
+	r := image.Rectangle{
+		Min: image.Point{X: pixel(x0, w), Y: pixel(y0, h)},
+		Max: image.Point{X: pixel(x1, w), Y: pixel(y1, h)},
+	}.Add(bounds.Min).Intersect(bounds)
 	if r.Empty() {
 		return image.Rectangle{}, fmt.Errorf("the box [%g, %g, %g, %g] covers no pixel of the %dx%d image", b.x0, b.y0, b.x1, b.y1, bounds.Dx(), bounds.Dy())
 	}

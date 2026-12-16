@@ -206,10 +206,12 @@ func setupVideoTrack(ctx context.Context, conf *Configuration, c *gortsplib.Clie
 					slog.Int("interval", conf.FrameInterval))
 				return
 			}
-			// The frame is passed on decoded (and copied: the decoder
-			// reuses its buffer). It becomes a JPEG of the configured
-			// quality only if a node or a sink reads the body of the event.
-			frame, err := payload.NewI420Image(yuv, w, h, conf.JPEGQuality)
+			// The frame is passed on decoded, without a copy: the decoder
+			// returns a new buffer for every frame (the OpenH264 wrapper
+			// copies the decoder's planes into it). It becomes a JPEG of
+			// the configured quality only if a node or a sink reads the
+			// body of the event.
+			frame, err := payload.WrapI420Image(yuv, w, h, conf.JPEGQuality)
 			if err != nil {
 				logger.Warn("Dropping H.264 frame", slog.Int64("frame", frameNum), slog.Any("error", err))
 				return

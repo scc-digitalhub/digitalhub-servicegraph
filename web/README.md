@@ -100,7 +100,7 @@ The settings of every component are described in the [main README](../README.md)
 
 Graph-wide: a queue can be set on any node, and the expression cost limit (`expressions.cost_limit`) and the image size limit (`media.max_image_pixels`) in the left panel.
 
-Expressions, templates and JSONPath conditions are checked for presence only: the application compiles them. To check a configuration completely, run `servicegraph --validate <file>`.
+Expressions, templates and JSONPath conditions are checked for presence only: the application compiles them. Media operations are checked by name only (the list is kept in step with the application by a Go test); their order and parameters are checked by the application, which refuses, for example, a `crop` after a `crop` with `boxes`. To check a configuration completely, run `servicegraph --validate <file>`.
 
 ## Development
 

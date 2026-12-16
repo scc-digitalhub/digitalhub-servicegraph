@@ -115,6 +115,8 @@ func TestFunctions(t *testing.T) {
 		{"sum of doubles", `sum(body.detections.map(d, d.score))`, `2`},
 		{"sum of integers", `sum([1, 2, 3]) + 1`, `7`},
 		{"sum of nothing", `sum([])`, `0`},
+		{"sum of large integers is exact", `sum([9007199254740993, 1]) == 9007199254740994`, `true`},
+		{"sum of large integers", `sum([9007199254740993, 2])`, `9007199254740995`},
 		{"avg", `avg([1, 2, 6])`, `3`},
 		{"zip", `zip(body.detections, body.breeds).map(p, p[0].label + ":" + p[1])`, `["dog:beagle","cat:n/a","dog:collie"]`},
 		{"label replacement", `lists.range(size(body.detections)).map(i,
@@ -143,6 +145,7 @@ func TestFunctionErrors(t *testing.T) {
 		{"group by a missing field", `group_by(body.detections, "nope")`, `has no "nope"`},
 		{"group by a list", `group_by(body.detections, "bbox")`, "cannot be a map key"},
 		{"sum of strings", `sum(body.breeds)`, "is not a number"},
+		{"sum that overflows", `sum([9223372036854775807, 1])`, "the integer total overflows"},
 		{"avg of nothing", `avg([])`, "the list is empty"},
 		{"zip of different lengths", `zip(body.detections, [1])`, "different lengths"},
 		{"missing field", `body.missing.x`, "no such key"},
@@ -528,6 +531,34 @@ func TestCostLimitBoundsTheSizeOfTheResult(t *testing.T) {
 	assert.Greater(t, len(out), 3*len(body)-10)
 }
 
+// The JSON and YAML functions of the encoders extension work under the cost
+// limit (cel-go declares them unbounded), and are charged by the length of
+// the text.
+func TestJSONAndYAMLFunctions(t *testing.T) {
+	ev := jsonEvent(t, `{"doc": "{\"a\": [1, 2]}", "yaml": "a: [1, 2]"}`)
+	for source, want := range map[string]any{
+		`json.parse(body.doc).value().a.size()`:      int64(2),
+		`json.parse(body.doc).hasValue()`:            true,
+		`json.encode({"b": 1})`:                      `{"b":1}`,
+		`yaml.parse(body.yaml).value().a.size()`:     int64(2),
+		`json.parse(json.encode(body)).value().yaml`: "a: [1, 2]",
+	} {
+		program, err := Compile(source)
+		require.NoError(t, err, source)
+		got, err := program.Eval(context.Background(), EventVars(ev))
+		require.NoError(t, err, source)
+		assert.Equal(t, want, got, source)
+	}
+
+	// Parsing a large document many times is stopped.
+	big := `{"doc": "` + strings.Repeat(" ", 200_000) + `{}"}`
+	program, err := Compile(`lists.range(100).map(i, json.parse(body.doc)).size()`)
+	require.NoError(t, err)
+	_, err = program.Eval(context.Background(), EventVars(jsonEvent(t, big)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the cost limit of 1000000 was exceeded")
+}
+
 func TestContextStopsEvaluation(t *testing.T) {
 	t.Cleanup(func() { SetCostLimit(0) })
 	SetCostLimit(1 << 40)
@@ -542,6 +573,16 @@ func TestContextStopsEvaluation(t *testing.T) {
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "got %v", err)
 	assert.Equal(t, http.StatusGatewayTimeout, Status(err))
 	assert.Less(t, time.Since(started), 5*time.Second)
+
+	// A cancelled context (the caller went away) is not the event's fault:
+	// 499, not 422.
+	cancelled, stop := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, stop)
+	_, err = program.Eval(cancelled, EventVars(jsonEvent(t, `{}`)))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled), "got %v", err)
+	assert.Equal(t, StatusClientClosedRequest, Status(err))
+	assert.Equal(t, 499, Status(err))
 }
 
 func TestConcurrentEvaluation(t *testing.T) {

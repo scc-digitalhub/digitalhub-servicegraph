@@ -18,6 +18,10 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 )
 
+// ContentTypeOctetStream is the content type of bytes that are nothing more
+// specific.
+const ContentTypeOctetStream = "application/octet-stream"
+
 // Raw is a part made of bytes of a known content type: a JSON document, a
 // text, or data this package has no type for.
 type Raw struct {

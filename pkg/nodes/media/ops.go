@@ -89,6 +89,11 @@ type opSpec struct {
 	// mapsLists says the operation works on each image of a list and then
 	// produces a list: given imageListKind, it produces imageListKind.
 	mapsLists bool
+	// perEvent, when set, returns the parameter among params that is given
+	// for the event (boxes from an expression over the event), or "". Such
+	// a parameter cannot apply to each image of a list, whose coordinates
+	// differ: the operation then does not take a list.
+	perEvent func(params map[string]any) string
 	// drops says the operation may drop events (see errDrop).
 	drops bool
 	// build creates the operation from its parameters.
@@ -144,6 +149,12 @@ func buildSteps(ops []any) ([]step, error) {
 		for _, k := range spec.accepts {
 			if k == current {
 				accepted = true
+			}
+		}
+		if accepted && current == imageListKind && spec.perEvent != nil {
+			if param := spec.perEvent(params); param != "" {
+				return nil, fmt.Errorf("ops[%d]: %s with %s cannot follow %s, which produces %s: %s are given for the event, "+
+					"not for each image (a foreach node processes the images of a list one by one)", i, name, param, previous, current, param)
 			}
 		}
 		if !accepted {

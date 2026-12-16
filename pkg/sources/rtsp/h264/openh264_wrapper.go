@@ -97,11 +97,11 @@ import (
 	"unsafe"
 )
 
-// OpenH264Decoder wraps OpenH264 decoder
 // Available reports whether this binary can decode H.264: it can when built
 // with the openh264 tag.
 const Available = true
 
+// OpenH264Decoder wraps the OpenH264 decoder.
 type OpenH264Decoder struct {
 	dec *C.ISVCDecoder
 }
@@ -150,6 +150,8 @@ func (d *OpenH264Decoder) Decode(nalus [][]byte) ([]byte, int, int, error) {
 		return nil, 0, 0, nil
 	}
 
+	// The frame is returned in a new Go buffer for every call: callers may
+	// keep it (see payload.WrapI420Image).
 	size := int(ret)
 	goBytes := C.GoBytes(unsafe.Pointer(yuvData), C.int(size))
 	C.free(unsafe.Pointer(yuvData))

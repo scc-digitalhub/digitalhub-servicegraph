@@ -4,7 +4,10 @@
 
 package media
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // resampler changes the sample rate of a signal by a ratio of two integers
 // with a polyphase filter: the signal is, in effect, upsampled by up,
@@ -21,6 +24,38 @@ type resampler struct {
 	// taps is the filter at the upsampled rate, centred on index half.
 	taps []float64
 	half int
+}
+
+// maxCachedResamplers bounds the number of resamplers kept: a graph uses a
+// few pairs of rates, but the input rate comes from the stream.
+const maxCachedResamplers = 64
+
+// resamplers holds the resamplers built so far, by ratio ([2]int{up, down}).
+// A resampler is read-only once built, so one serves every event and node
+// with the same ratio: its filter is computed once, not for every event.
+var resamplers = struct {
+	sync.Mutex
+	byRatio map[[2]int]*resampler
+}{byRatio: map[[2]int]*resampler{}}
+
+// resamplerFor returns the resampler from a rate to another, from the cache
+// when there is one for the ratio.
+func resamplerFor(from, to int) *resampler {
+	g := gcd(from, to)
+	key := [2]int{to / g, from / g}
+	resamplers.Lock()
+	r, ok := resamplers.byRatio[key]
+	resamplers.Unlock()
+	if ok {
+		return r
+	}
+	r = newResampler(from, to)
+	resamplers.Lock()
+	if len(resamplers.byRatio) < maxCachedResamplers {
+		resamplers.byRatio[key] = r
+	}
+	resamplers.Unlock()
+	return r
 }
 
 // newResampler returns a resampler from a rate to another.

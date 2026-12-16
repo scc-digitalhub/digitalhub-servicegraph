@@ -72,12 +72,30 @@ func TestInputExpr_ContentType(t *testing.T) {
 	assert.Equal(t, "hello", string(*body))
 	assert.Equal(t, "text/plain", received.Header.Get("Content-Type"))
 
-	// Bytes do not say what they are: the content type of the event is kept.
+	// Bytes do not say what they are: they are sent as bytes, not with the
+	// content type of the event (JSON here), unless they are an image, which
+	// says what it is in its header.
 	hc, received, body = exprClient(t, map[string]any{"input_expr": `base64.decode(body.data)`}, "ok", "")
 	out, _ = hc.call(jsonRequest(t, `{"data": "aGk="}`))
 	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
 	assert.Equal(t, "hi", string(*body))
-	assert.Equal(t, "application/json", received.Header.Get("Content-Type"))
+	assert.Equal(t, "application/octet-stream", received.Header.Get("Content-Type"))
+
+	var picture bytes.Buffer
+	require.NoError(t, png.Encode(&picture, image.NewGray(image.Rect(0, 0, 2, 2))))
+	hc, received, body = exprClient(t, map[string]any{"input_expr": `base64.decode(body.image_b64)`}, "ok", "")
+	out, _ = hc.call(jsonRequest(t, `{"image_b64": "`+base64.StdEncoding.EncodeToString(picture.Bytes())+`"}`))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, picture.Bytes(), *body)
+	assert.Equal(t, "image/png", received.Header.Get("Content-Type"))
+
+	hc, received, _ = exprClient(t, map[string]any{
+		"input_expr": `base64.decode(body.data)`,
+		"headers":    map[string]any{"Content-Type": "audio/wav"},
+	}, "ok", "")
+	out, _ = hc.call(jsonRequest(t, `{"data": "aGk="}`))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, "audio/wav", received.Header.Get("Content-Type"), "headers still win")
 
 	hc, received, _ = exprClient(t, map[string]any{
 		"input_expr": `{"a": 1}`,

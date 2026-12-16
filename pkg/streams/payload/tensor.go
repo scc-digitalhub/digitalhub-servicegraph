@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -63,14 +64,24 @@ func NewTensor(name, datatype string, shape []int64, data []byte) (*Tensor, erro
 		if dim < 0 {
 			return nil, fmt.Errorf("tensor %q: invalid shape %v", name, shape)
 		}
+		// A shape whose element count overflows would wrap around and could
+		// match the size of the data by accident.
+		if dim > 0 && elements > math.MaxInt64/dim {
+			return nil, fmt.Errorf("tensor %q: shape %v has too many elements", name, shape)
+		}
 		elements *= dim
 	}
 	if size, fixed := elementSizes[datatype]; fixed {
+		if elements > math.MaxInt64/int64(size) {
+			return nil, fmt.Errorf("tensor %q: shape %v of %s has too many elements", name, shape, datatype)
+		}
 		if int64(len(data)) != elements*int64(size) {
 			return nil, fmt.Errorf("tensor %q: shape %v of %s needs %d bytes, got %d", name, shape, datatype, elements*int64(size), len(data))
 		}
 	} else if datatype != "BYTES" {
 		return nil, fmt.Errorf("tensor %q: unknown data type %q", name, datatype)
+	} else if count := bytesElementCount(data); count != elements {
+		return nil, fmt.Errorf("tensor %q: shape %v of BYTES needs %d elements, got %d", name, shape, elements, count)
 	}
 	return newTensorUnchecked(name, datatype, slices.Clone(shape), data), nil
 }
@@ -117,8 +128,10 @@ func (t *Tensor) Bytes() ([]byte, error) {
 			t.jsonErr = err
 			return
 		}
+		// The name is always written: Open Inference requires it, even
+		// empty.
 		document := struct {
-			Name     string  `json:"name,omitempty"`
+			Name     string  `json:"name"`
 			DataType string  `json:"datatype"`
 			Shape    []int64 `json:"shape"`
 			Data     any     `json:"data"`
@@ -135,6 +148,9 @@ func (t *Tensor) Bytes() ([]byte, error) {
 // numbers or booleans, or of strings for BYTES.
 func (t *Tensor) Values() (any, error) {
 	if t.datatype == "BYTES" {
+		if len(t.data) == 0 {
+			return []string{}, nil
+		}
 		if elements, ok := DecodeBytesElements(t.data); ok {
 			return elements, nil
 		}
@@ -145,6 +161,20 @@ func (t *Tensor) Values() (any, error) {
 		return nil, fmt.Errorf("tensor %q: %w", t.name, err)
 	}
 	return values, nil
+}
+
+// bytesElementCount is the number of elements the raw data of a BYTES tensor
+// holds, as Values reads them: none when it is empty, the framed elements
+// when it is framed (see DecodeBytesElements), and otherwise one opaque
+// element.
+func bytesElementCount(data []byte) int64 {
+	if len(data) == 0 {
+		return 0
+	}
+	if elements, ok := DecodeBytesElements(data); ok {
+		return int64(len(elements))
+	}
+	return 1
 }
 
 // DecodeBytesElements decodes the raw form of a BYTES tensor: every element
