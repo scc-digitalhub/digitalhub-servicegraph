@@ -26,6 +26,74 @@ const DefaultJPEGQuality = 80
 // that was built from pixels.
 const ContentTypeJPEG = "image/jpeg"
 
+// DefaultMaxImagePixels is the number of pixels (width times height) above
+// which an encoded image is not decoded.
+const DefaultMaxImagePixels int64 = 50_000_000
+
+// ErrImageTooLarge is the error of decoding an image whose header declares
+// more pixels than the limit (see SetMaxImagePixels).
+var ErrImageTooLarge = errors.New("the image is too large")
+
+// maxImagePixels is the limit applied to the images decoded from now on.
+var maxImagePixels atomic.Int64
+
+func init() {
+	maxImagePixels.Store(DefaultMaxImagePixels)
+}
+
+// SetMaxImagePixels sets the number of pixels above which an encoded image
+// is refused instead of decoded; 0 or less restores the default. Decoding
+// allocates the memory the header of an image declares, so without a limit a
+// few bytes that declare a huge image would exhaust the memory. The limit is
+// process-wide: the application sets it from the graph.
+func SetMaxImagePixels(limit int64) {
+	if limit <= 0 {
+		limit = DefaultMaxImagePixels
+	}
+	maxImagePixels.Store(limit)
+}
+
+// MaxImagePixels returns the number of pixels above which an encoded image is
+// not decoded.
+func MaxImagePixels() int64 {
+	return maxImagePixels.Load()
+}
+
+// checkPixels returns ErrImageTooLarge when an image of the given size has
+// more pixels than the limit.
+func checkPixels(width, height int) error {
+	limit := MaxImagePixels()
+	if pixels := int64(width) * int64(height); pixels > limit {
+		return fmt.Errorf("%w: %dx%d is %d pixels, more than the limit of %d", ErrImageTooLarge, width, height, pixels, limit)
+	}
+	return nil
+}
+
+// decodeStandard decodes an encoded image with the standard library, after
+// checking, from its header alone, that its size is within the limit.
+func decodeStandard(data []byte) (image.Image, error) {
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPixels(config.Width, config.Height); err != nil {
+		return nil, err
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(data))
+	return decoded, err
+}
+
+// ImageContentType returns the content type of encoded image bytes, read
+// from their header: "image/jpeg" or "image/png". It fails when the bytes are
+// not an image of a supported format.
+func ImageContentType(data []byte) (string, error) {
+	_, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("the bytes are not a supported image (JPEG or PNG): %w", err)
+	}
+	return "image/" + format, nil
+}
+
 // Image is an image part. It is built either from encoded bytes (a JPEG or a
 // PNG), which are decoded when its pixels are first needed, or from decoded
 // pixels (a video frame), which are encoded as JPEG when its bytes are first

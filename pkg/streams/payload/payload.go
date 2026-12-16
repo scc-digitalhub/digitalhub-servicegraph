@@ -48,21 +48,53 @@ func MediaType(contentType string) string {
 // (see streams.Memo).
 type imageKey struct{}
 
+// IsImageType reports whether a content type is an image type ("image/...").
+func IsImageType(contentType string) bool {
+	return strings.HasPrefix(MediaType(contentType), "image/")
+}
+
+// AsImage returns a part as an image: the part itself when it is an image,
+// or an image built on its bytes when it is a raw part of an image content
+// type ("image/..."). It returns nil for anything else, and for an empty raw
+// part. A body with an image content type is an image wherever it comes from.
+func AsImage(part streams.Part) *Image {
+	switch p := part.(type) {
+	case *Image:
+		return p
+	case *Raw:
+		if IsImageType(p.contentType) && len(p.data) > 0 {
+			return NewEncodedImage(p.data, p.contentType)
+		}
+	}
+	return nil
+}
+
 // ImageOf returns the content of ev as an image: its main part when that is
-// an image, or its body when its content type is an image type. In the
-// second case the image is built once per event, so the nodes that use the
-// image share its decoded form. It returns nil when the content of ev is not
-// an image.
+// an image, or holds bytes of an image content type, or its body when its
+// content type is an image type. In the last two cases the image is built
+// once per event, so the nodes that use the image share its decoded form. It
+// returns nil when the content of ev is not an image.
 func ImageOf(ev streams.Event) *Image {
 	if ev == nil {
 		return nil
 	}
 	if main := streams.MainPart(ev); main != nil {
-		image, _ := main.(*Image)
-		return image
+		switch part := main.(type) {
+		case *Image:
+			return part
+		case *Raw:
+			if !IsImageType(part.contentType) || len(part.data) == 0 {
+				return nil
+			}
+			image, _ := streams.Memo(ev, imageKey{}, func() any {
+				return AsImage(part)
+			}).(*Image)
+			return image
+		}
+		return nil
 	}
 	contentType := ev.GetContentType()
-	if !strings.HasPrefix(MediaType(contentType), "image/") {
+	if !IsImageType(contentType) {
 		return nil
 	}
 	body := ev.GetBody()

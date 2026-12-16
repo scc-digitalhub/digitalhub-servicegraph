@@ -239,25 +239,34 @@ func Status(err error) int {
 	return http.StatusUnprocessableEntity
 }
 
-// eval evaluates the program and returns the CEL value it produces.
-func (p *Program) eval(ctx context.Context, vars map[string]any) (ref.Val, error) {
+// eval evaluates the program and returns the CEL value it produces, with
+// what remains of the cost limit for converting it (see budget).
+func (p *Program) eval(ctx context.Context, vars map[string]any) (ref.Val, *budget, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	out, _, err := p.program.ContextEval(ctx, vars)
+	out, details, err := p.program.ContextEval(ctx, vars)
 	if err != nil {
 		if strings.Contains(err.Error(), "cost limit exceeded") {
 			err = fmt.Errorf("the cost limit of %d was exceeded", p.limit)
 		}
-		return nil, &Error{Source: p.source, Err: err}
+		return nil, nil, &Error{Source: p.source, Err: err}
 	}
 	if types.IsError(out) {
-		return nil, &Error{Source: p.source, Err: fmt.Errorf("%v", out)}
+		return nil, nil, &Error{Source: p.source, Err: fmt.Errorf("%v", out)}
 	}
 	if types.IsUnknown(out) {
-		return nil, &Error{Source: p.source, Err: errors.New("the result is unknown")}
+		return nil, nil, &Error{Source: p.source, Err: errors.New("the result is unknown")}
 	}
-	return out, nil
+	remaining := &budget{remaining: p.limit, limit: p.limit}
+	if spent := details.ActualCost(); spent != nil {
+		if *spent >= p.limit {
+			remaining.remaining = 0
+		} else {
+			remaining.remaining -= *spent
+		}
+	}
+	return out, remaining, nil
 }
 
 // Eval evaluates the program and returns its result as a Go value: nil, bool,
@@ -266,14 +275,18 @@ func (p *Program) eval(ctx context.Context, vars map[string]any) (ref.Val, error
 // streams.Part; inside a list or a map a part is what it is in a JSON result
 // (see EvalBody).
 func (p *Program) Eval(ctx context.Context, vars map[string]any) (any, error) {
-	out, err := p.eval(ctx, vars)
+	out, remaining, err := p.eval(ctx, vars)
 	if err != nil {
 		return nil, err
 	}
-	if part, ok := resultPart(out); ok {
+	part, ok, err := resultPart(out, remaining)
+	if err != nil {
+		return nil, &Error{Source: p.source, Err: err}
+	}
+	if ok {
 		return part, nil
 	}
-	native, err := toNative(out)
+	native, err := toNative(out, remaining)
 	if err != nil {
 		return nil, &Error{Source: p.source, Err: err}
 	}
@@ -282,7 +295,7 @@ func (p *Program) Eval(ctx context.Context, vars map[string]any) (any, error) {
 
 // EvalBool evaluates a condition.
 func (p *Program) EvalBool(ctx context.Context, vars map[string]any) (bool, error) {
-	out, err := p.eval(ctx, vars)
+	out, _, err := p.eval(ctx, vars)
 	if err != nil {
 		return false, err
 	}
@@ -306,11 +319,11 @@ func (p *Program) EvalBool(ctx context.Context, vars map[string]any) (bool, erro
 //     an image or an audio buffer; a tensor is its Open Inference JSON
 //     object.
 func (p *Program) EvalBody(ctx context.Context, vars map[string]any) (body []byte, contentType string, err error) {
-	out, err := p.eval(ctx, vars)
+	out, remaining, err := p.eval(ctx, vars)
 	if err != nil {
 		return nil, "", err
 	}
-	body, contentType, err = toBody(out)
+	body, contentType, err = toBody(out, remaining)
 	if err != nil {
 		return nil, "", &Error{Source: p.source, Err: err}
 	}
@@ -332,14 +345,18 @@ type Result struct {
 // EvalResult evaluates the program and returns its result as the content of
 // an event.
 func (p *Program) EvalResult(ctx context.Context, vars map[string]any) (Result, error) {
-	out, err := p.eval(ctx, vars)
+	out, remaining, err := p.eval(ctx, vars)
 	if err != nil {
 		return Result{}, err
 	}
-	if part, ok := resultPart(out); ok {
+	part, ok, err := resultPart(out, remaining)
+	if err != nil {
+		return Result{}, &Error{Source: p.source, Err: err}
+	}
+	if ok {
 		return Result{Part: part}, nil
 	}
-	body, contentType, err := toBody(out)
+	body, contentType, err := toBody(out, remaining)
 	if err != nil {
 		return Result{}, &Error{Source: p.source, Err: err}
 	}
@@ -350,7 +367,7 @@ func (p *Program) EvalResult(ctx context.Context, vars map[string]any) (Result, 
 // as it is, any other scalar in its usual notation. Lists, maps and null are
 // errors.
 func (p *Program) EvalString(ctx context.Context, vars map[string]any) (string, error) {
-	out, err := p.eval(ctx, vars)
+	out, _, err := p.eval(ctx, vars)
 	if err != nil {
 		return "", err
 	}

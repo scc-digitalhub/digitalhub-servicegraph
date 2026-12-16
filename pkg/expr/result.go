@@ -24,42 +24,115 @@ const (
 	ContentTypeText = "text/plain"
 )
 
+// bytesPerUnit is how many bytes of text, bytes or parts in a result cost one
+// unit of the cost limit when the result is converted.
+const bytesPerUnit = 100
+
+// budget is what remains of the cost limit of an evaluation for converting
+// its result. During evaluation CEL shares values by reference: a list of a
+// thousand references to the body costs a thousand units, but converting it
+// copies the body a thousand times. The conversion is therefore charged too,
+// against the same limit: one unit per value (a scalar, a list element, a
+// map entry), and one per bytesPerUnit bytes of a string, of bytes and of a
+// part. A nil budget is unlimited.
+type budget struct {
+	remaining uint64
+	limit     uint64
+}
+
+// charge spends units of the budget, and fails once it is spent.
+func (b *budget) charge(units uint64) error {
+	if b == nil {
+		return nil
+	}
+	if units > b.remaining {
+		b.remaining = 0
+		return fmt.Errorf("the cost limit of %d was exceeded: the result is too large", b.limit)
+	}
+	b.remaining -= units
+	return nil
+}
+
+// chargeBytes spends the units of a value of n bytes.
+func (b *budget) chargeBytes(n int) error {
+	return b.charge(1 + uint64(n)/bytesPerUnit)
+}
+
+// chargePart spends the units of a part in a result, from the size of its
+// serialized form: an image that has no serialized form yet counts one byte
+// per pixel, not to encode it only to know its size.
+func (b *budget) chargePart(part streams.Part) error {
+	switch p := part.(type) {
+	case *payload.List:
+		if err := b.charge(1); err != nil {
+			return err
+		}
+		for _, item := range p.Items() {
+			if err := b.chargePart(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *payload.Image:
+		if !p.IsEncoded() {
+			width, height, err := p.Size()
+			if err != nil {
+				return b.charge(1)
+			}
+			return b.chargeBytes(width * height)
+		}
+	}
+	data, err := part.Bytes()
+	if err != nil {
+		// The failure is reported when the part is serialized.
+		return b.charge(1)
+	}
+	return b.chargeBytes(len(data))
+}
+
 // toNative converts a CEL value to a Go value: nil, bool, int64, uint64,
 // float64, string, []byte, []any or map[string]any. Map keys become strings
 // (JSON has no other kind), timestamps RFC 3339 text and durations text such
-// as "1.5s"; an optional becomes its value, or nil when it has none.
-func toNative(value ref.Val) (any, error) {
+// as "1.5s"; an optional becomes its value, or nil when it has none. The
+// conversion is charged to b.
+func toNative(value ref.Val, b *budget) (any, error) {
 	switch v := value.(type) {
 	case nil:
-		return nil, nil
+		return nil, b.charge(1)
 	case types.Null:
-		return nil, nil
+		return nil, b.charge(1)
 	case types.Bool:
-		return bool(v), nil
+		return bool(v), b.charge(1)
 	case types.Int:
-		return int64(v), nil
+		return int64(v), b.charge(1)
 	case types.Uint:
-		return uint64(v), nil
+		return uint64(v), b.charge(1)
 	case types.Double:
-		return float64(v), nil
+		return float64(v), b.charge(1)
 	case types.String:
-		return string(v), nil
+		return string(v), b.chargeBytes(len(v))
 	case types.Bytes:
-		return []byte(v), nil
+		return []byte(v), b.chargeBytes(len(v))
 	case types.Timestamp:
-		return v.Time.UTC().Format(time.RFC3339Nano), nil
+		return v.Time.UTC().Format(time.RFC3339Nano), b.charge(1)
 	case types.Duration:
-		return v.Duration.String(), nil
+		return v.Duration.String(), b.charge(1)
 	case *types.Optional:
 		if !v.HasValue() {
-			return nil, nil
+			return nil, b.charge(1)
 		}
-		return toNative(v.GetValue())
+		return toNative(v.GetValue(), b)
 	case *types.Err:
 		return nil, v
 	case partValue:
+		if err := b.chargePart(v.part); err != nil {
+			return nil, err
+		}
 		return v.embedded()
 	case traits.Mapper:
+		if err := b.charge(1); err != nil {
+			return nil, err
+		}
 		out := make(map[string]any, sizeOf(v))
 		it := v.Iterator()
 		for it.HasNext() == types.True {
@@ -68,7 +141,10 @@ func toNative(value ref.Val) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			element, err := toNative(v.Get(key))
+			if err := b.chargeBytes(len(name)); err != nil {
+				return nil, err
+			}
+			element, err := toNative(v.Get(key), b)
 			if err != nil {
 				return nil, err
 			}
@@ -76,10 +152,13 @@ func toNative(value ref.Val) (any, error) {
 		}
 		return out, nil
 	case traits.Lister:
+		if err := b.charge(1); err != nil {
+			return nil, err
+		}
 		out := make([]any, 0, sizeOf(v))
 		it := v.Iterator()
 		for it.HasNext() == types.True {
-			element, err := toNative(it.Next())
+			element, err := toNative(it.Next(), b)
 			if err != nil {
 				return nil, err
 			}
@@ -93,34 +172,40 @@ func toNative(value ref.Val) (any, error) {
 	return nil, fmt.Errorf("a value of type %s cannot be part of a result", value.Type().TypeName())
 }
 
-// resultPart returns the typed part a result is, if it is one.
-func resultPart(value ref.Val) (streams.Part, bool) {
+// resultPart returns the typed part a result is, if it is one. A list of
+// parts is charged to b: it is serialized, element by element, when a later
+// node needs its bytes.
+func resultPart(value ref.Val, b *budget) (streams.Part, bool, error) {
 	if optional, ok := value.(*types.Optional); ok && optional.HasValue() {
 		value = optional.GetValue()
 	}
 	if part, ok := value.(partValue); ok {
-		return part.part, true
+		return part.part, true, nil
 	}
 	// A list made only of parts is a list part: it stays typed, so that a
 	// later node can still work on its elements.
 	if list, ok := value.(traits.Lister); ok {
 		if _, isString := value.(types.String); isString {
-			return nil, false
+			return nil, false, nil
 		}
 		var items []streams.Part
 		it := list.Iterator()
 		for it.HasNext() == types.True {
 			element, isPart := it.Next().(partValue)
 			if !isPart {
-				return nil, false
+				return nil, false, nil
 			}
 			items = append(items, element.part)
 		}
 		if len(items) > 0 {
-			return payload.NewList(items), true
+			part := payload.NewList(items)
+			if err := b.chargePart(part); err != nil {
+				return nil, false, err
+			}
+			return part, true, nil
 		}
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // sizeOf returns the number of elements of a list or map.
@@ -147,8 +232,9 @@ func keyText(key ref.Val) (string, error) {
 }
 
 // toBody converts the result of an expression to the body of an event and its
-// content type (see Program.EvalBody).
-func toBody(value ref.Val) ([]byte, string, error) {
+// content type (see Program.EvalBody). A result that is converted to JSON is
+// charged to b.
+func toBody(value ref.Val, b *budget) ([]byte, string, error) {
 	if optional, ok := value.(*types.Optional); ok {
 		if !optional.HasValue() {
 			return []byte("null"), ContentTypeJSON, nil
@@ -167,7 +253,7 @@ func toBody(value ref.Val) ([]byte, string, error) {
 		}
 		return body, v.part.ContentType(), nil
 	}
-	native, err := toNative(value)
+	native, err := toNative(value, b)
 	if err != nil {
 		return nil, "", err
 	}

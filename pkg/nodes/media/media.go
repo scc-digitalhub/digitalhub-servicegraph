@@ -197,11 +197,13 @@ func (p *processor) input(c *call) (streams.Part, error) {
 		}
 		return payload.NewRaw(result.Body, result.ContentType), nil
 	}
-	if main := streams.MainPart(c.ev); main != nil {
-		return main, nil
-	}
+	// An image first: a main part that holds bytes of an image content
+	// type is one too.
 	if img := payload.ImageOf(c.ev); img != nil {
 		return img, nil
+	}
+	if main := streams.MainPart(c.ev); main != nil {
+		return main, nil
 	}
 	return payload.NewRaw(c.ev.GetBody(), c.ev.GetContentType()), nil
 }

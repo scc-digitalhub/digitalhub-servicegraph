@@ -493,7 +493,7 @@ For every event, the node evaluates `items` and sends each element through the b
 - it carries the **[named parts](#images-audio-and-tensors)** of the original event, so the body can still use them, plus a part named `foreach` that says where the element stands: `parts.foreach.index` (from 0) and `parts.foreach.count`;
 - its **ID** is the ID of the original event followed by `#` and the index of the element (`…-1f#2`). It is what services receive in `X-Event-Id`, and what matches every result to its element.
 
-When all the elements have been processed, the node emits **one event** whose content is the list of their results, in the order of the elements, whatever order they finished in. It continues the original event: same ID, origin and named parts. In expressions it is a list: `zip(parts.detections, body).map(p, merge(p[0], {"label": p[1].breed}))` puts the result of each crop back on its detection. Serialized, it is a JSON array (results that are images are base64 strings).
+When all the elements have been processed, the node emits **one event** whose content is the list of their results, in the order of the elements, whatever order they finished in. It continues the original event: same ID, origin and named parts. In expressions it is a list: `zip(parts.detections, body).map(p, merge(p[0], {"label": p[1].breed}))` puts the result of each crop back on its detection. A result with an image content type (the reply of a service that returns a picture) is an image in that list, for expressions (`body[0].width`), for media operations, and for a second foreach over it. Serialized, the list is a JSON array (results that are images are base64 strings).
 
 Because the node emits exactly one event for every event it receives, it can be used anywhere a service node can, including a graph that replies to its caller: one request, one reply.
 
@@ -679,7 +679,7 @@ Sends WebSocket messages.
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data
 - `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the message to send, as an alternative to `input_template`
-- `output_expr` (string): Optional [expression](#expressions) over a received message that produces the body of the resulting event, as an alternative to `output_template`. A message has no content type: `body` is the decoded JSON when the message is a JSON object or array.
+- `output_expr` (string): Optional [expression](#expressions) over a received message that produces the body of the resulting event, as an alternative to `output_template`. A message has no content type: `body` is the decoded JSON when the message is a JSON object or array. A message the expression fails on becomes an error event (status 422) instead of a result. Likewise, a message the `output_template` fails on becomes an error event, with status 500.
 - `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, -1 = unlimited (default: 0)
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
@@ -719,7 +719,7 @@ A node applies a list of **operations**, in order, to one value: by default the 
 - `output_part` (string): Store the result as the named part of this name and leave the content of the event as it is. Omitted: the result becomes the content of the event.
 - `num_instances` (int): Number of events processed in parallel (default: 1, which also keeps events in order)
 
-The list is checked when the application starts: an unknown operation or parameter, or an operation that cannot follow the one before (a crop after a conversion to a tensor), stops it. An operation that fails for an event (a picture that cannot be decoded, a box outside the picture) makes that event an error with status 422 that names the node and the operation.
+The list is checked when the application starts: an unknown operation or parameter, or an operation that cannot follow the one before (a crop after a conversion to a tensor), stops it. An operation that fails for an event (a picture that cannot be decoded or is larger than the [size limit](#images-audio-and-tensors), a box outside the picture) makes that event an error with status 422 that names the node and the operation.
 
 Example: cut the detected objects out of a picture, bring them to one size and make the batch tensor a classifier takes.
 
@@ -872,9 +872,16 @@ An expression does not look inside a part. It reads its properties, converts it,
 |---|---|
 | `pixels(image)` | The pixels as a `UINT8` tensor of shape `[height, width, 3]`, in RGB order |
 | `pixels(image, order)` | The same in the given order: `"rgb"`, `"bgr"`, or `"gray"` (one channel) |
-| `image(bytes)` | The image the bytes encode (JPEG or PNG), for an image that arrives inside JSON: `image(base64.decode(body.image_b64)).width` |
+| `image(bytes)` | The image the bytes encode (JPEG or PNG), for an image that arrives inside JSON: `image(base64.decode(body.image_b64)).width`. Its content type (`image/jpeg` or `image/png`) is read from the bytes, so an event whose content it becomes has that content type. Bytes that are not a JPEG or a PNG are an error (422). |
 
 `pixels` also accepts bytes. A `body` with an image content type is an image whatever its source, so `{"image_b64": body}` wraps a picture in JSON and `body.width > 1000` tests its size without decoding it (only the header is read).
+
+**Size limit.** Decoding an image allocates the memory its header declares, so a few bytes could claim a huge picture. An image whose width times height is above the limit is refused with status 422 before anything is allocated, wherever it is decoded (a media node, `pixels`). Reading its size (`body.width`) is still allowed. The limit is 50,000,000 pixels by default, and is set for the whole graph:
+
+```yaml
+media:
+  max_image_pixels: 100000000
+```
 
 **Named parts.** An event has its content (`body`) and any number of named parts next to it (`parts`). A node replaces the content of the events it processes, but the named parts **travel with the event** from node to node, like its ID and origin. This is how a later node can still use the picture an earlier node sent to a detector, without the detector having to return it:
 
@@ -942,7 +949,7 @@ Every expression is checked when the application starts: a syntax error, an unkn
 
 An expression that fails for an event (a missing field, a value of the wrong type) makes that event an error with status **422**; the message names the node and the expression. See [Error handling](#error-handling).
 
-An expression cannot run for ever. It stops when the event's deadline passes (status 504) and when it exceeds its cost limit (status 422). Cost is CEL's measure of work, about one unit per operation and per element visited; the default limit is 1,000,000 per expression and event. It is set for the whole graph:
+An expression cannot run for ever. It stops when the event's deadline passes (status 504) and when it exceeds its cost limit (status 422). Cost is CEL's measure of work, about one unit per operation and per element visited or copied; the default limit is 1,000,000 per expression and event. The limit also bounds the size of the result: turning the result into the content of the event costs one unit per value, and one per 100 bytes of text, bytes and images, against the same limit. `lists.range(1000).map(i, body)` is cheap to evaluate, because the thousand elements are the same body, but it fails when the body is large, as its result would hold a thousand copies of it. The limit is set for the whole graph:
 
 ```yaml
 expressions:
@@ -1288,6 +1295,9 @@ flow:           # Processing flow
 
 expressions:    # Optional settings of the graph's expressions
   cost_limit: int  # Cost one expression may reach for one event (default 1000000)
+
+media:          # Optional settings of the processing of images
+  max_image_pixels: int  # Width x height above which an image is refused (default 50000000)
 
 output:         # Optional output sink
   kind: string  # Sink type

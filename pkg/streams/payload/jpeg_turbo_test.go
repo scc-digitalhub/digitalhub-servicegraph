@@ -157,7 +157,9 @@ func TestTurbo_Decode(t *testing.T) {
 		"gray":   encode(as(image.NewGray(src.Bounds()), src)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.NotNil(t, turboDecode(data), "libjpeg-turbo must decode this itself")
+			byTurbo, err := turboDecode(data)
+			require.NoError(t, err)
+			require.NotNil(t, byTurbo, "libjpeg-turbo must decode this itself")
 			decoded, err := decodeImage(data)
 			require.NoError(t, err)
 			expected, err := jpeg.Decode(bytes.NewReader(data))

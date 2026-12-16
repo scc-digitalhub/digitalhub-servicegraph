@@ -355,7 +355,7 @@ function OpsField({ value, onChange, errors }) {
       }}
       sx={{ mb: 1 }} />
     <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2 }}>
-      Image: decode, encode, crop, resize, color, blur, pixelate, draw_boxes, to_tensor, from_tensor, explode.
+      Image: decode, encode, crop, resize, color, blur, pixelate, draw_boxes, to_tensor, from_tensor.
       Audio: resample, pcm, pad_or_trim, vad, wav, to_tensor.
       Boxes given as a string are expressions.
     </Typography>

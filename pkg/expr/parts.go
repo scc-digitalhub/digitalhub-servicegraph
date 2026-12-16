@@ -54,6 +54,11 @@ func newPartValue(part streams.Part) ref.Val {
 		items := list.Items()
 		values := make([]ref.Val, len(items))
 		for i, item := range items {
+			if img := payload.AsImage(item); img != nil {
+				// Bytes of an image content type are an image.
+				values[i] = partValue{part: img}
+				continue
+			}
 			if raw, isRaw := item.(*payload.Raw); isRaw {
 				// A plain value (a JSON result, a text): decoded like a body.
 				data, _ := raw.Bytes()
@@ -310,7 +315,13 @@ func imageOf(name string, value ref.Val) (*payload.Image, ref.Val) {
 		if len(v) == 0 {
 			return nil, types.NewErr("%s: the bytes are empty", name)
 		}
-		return payload.NewEncodedImage([]byte(v), ""), nil
+		// The bytes say what they are in their header: the image gets that
+		// content type, which the event it becomes the content of then has.
+		contentType, err := payload.ImageContentType([]byte(v))
+		if err != nil {
+			return nil, types.NewErr("%s: %v", name, err)
+		}
+		return payload.NewEncodedImage([]byte(v), contentType), nil
 	}
 	return nil, types.NewErr("%s: the argument must be an image or bytes, got %s", name, value.Type().TypeName())
 }

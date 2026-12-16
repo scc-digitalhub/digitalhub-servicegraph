@@ -133,6 +133,17 @@ type Graph struct {
 	Error   *OutputSpec   `json:"error,omitempty"`
 	// Expressions holds the settings of the graph's CEL expressions.
 	Expressions *ExpressionSettings `json:"expressions,omitempty"`
+	// Media holds the settings of the processing of images.
+	Media *MediaSettings `json:"media,omitempty"`
+}
+
+// MediaSettings configures the processing of images in a graph: by the media
+// node, and by the expressions that read pixels (see package payload).
+type MediaSettings struct {
+	// MaxImagePixels is the number of pixels (width times height) above
+	// which an encoded image is refused (the event fails with 422) instead
+	// of decoded. 0 (default) uses payload.DefaultMaxImagePixels.
+	MaxImagePixels int64 `json:"max_image_pixels,omitempty"`
 }
 
 // ExpressionSettings configures the evaluation of the CEL expressions of a

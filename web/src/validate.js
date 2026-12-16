@@ -23,7 +23,7 @@ export const ERROR_POLICIES = ['fail_fast', 'partial']
 export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
 export const MEDIA_OPS = [
   'decode', 'encode', 'crop', 'resize', 'color', 'blur', 'pixelate', 'draw_boxes',
-  'to_tensor', 'from_tensor', 'explode',
+  'to_tensor', 'from_tensor',
   'resample', 'pcm', 'pad_or_trim', 'vad', 'wav',
 ]
 
@@ -450,6 +450,18 @@ export function validateExpressions(expressions) {
   return errors
 }
 
+export function validateMedia(media) {
+  const errors = []
+  if (media === undefined || media === null) return errors
+  if (typeof media !== 'object' || Array.isArray(media)) {
+    errors.push({ field: 'media', message: 'media must be a map' })
+    return errors
+  }
+  checkKnownFields(errors, media, ['max_image_pixels'], 'media', false)
+  checkInt(errors, media, 'max_image_pixels', { min: 0, label: 'Maximum image pixels' })
+  return errors
+}
+
 // ── Full graph ──────────────────────────────────────────────────────────────
 
 /**
@@ -525,6 +537,7 @@ export function validateGraph(graph) {
     validateOutput(graph.error).forEach(e => err('error', e.message))
 
   validateExpressions(graph.expressions).forEach(e => err('expressions', e.message))
+  validateMedia(graph.media).forEach(e => err('media', e.message))
 
   // Flow
   const replies = !hasOutputs

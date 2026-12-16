@@ -171,7 +171,7 @@ func partAsValue(ev streams.Event, name string, part streams.Part) ref.Val {
 	case *payload.Image, *payload.Audio, *payload.Tensor, *payload.List:
 		return newPartValue(part)
 	}
-	if strings.HasPrefix(payload.MediaType(part.ContentType()), "image/") {
+	if payload.IsImageType(part.ContentType()) {
 		// Bytes that are an image: wrapped once per event, so that the
 		// decoded form is shared.
 		img := streams.Memo(ev, partKey{name}, func() any {

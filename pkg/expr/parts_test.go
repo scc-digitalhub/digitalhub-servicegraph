@@ -13,7 +13,9 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"math"
+	"net/http"
 	"testing"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -142,7 +144,7 @@ func TestImageFunctionsOnBytes(t *testing.T) {
 	assert.InDelta(t, 200, int(tensor.Data()[0]), 4)
 	assert.InDelta(t, 50, int(tensor.Data()[2]), 4)
 
-	assert.Contains(t, evalError(t, ev, `pixels(base64.decode(body.other))`), "decoding the image")
+	assert.Contains(t, evalError(t, ev, `pixels(base64.decode(body.other))`), "not a supported image")
 	assert.Contains(t, evalError(t, ev, `image(body.other)`), "must be an image or bytes, got string")
 	assert.Contains(t, evalError(t, ev, `pixels(body)`), "must be an image or bytes, got map")
 	assert.Contains(t, evalError(t, ev, `image(b"")`), "the bytes are empty")
@@ -275,4 +277,72 @@ func TestPixelsCost(t *testing.T) {
 	value, err := program.Eval(context.Background(), EventVars(ev))
 	require.NoError(t, err)
 	assert.Equal(t, int64(640*480*3), value)
+}
+
+// image(bytes) reads the format of the bytes from their header: the image has
+// the content type of that format, which the event it becomes the content of
+// then has. Bytes that are not an image are an evaluation error (422).
+func TestImageOfBytesHasTheContentTypeOfItsFormat(t *testing.T) {
+	var pngData bytes.Buffer
+	require.NoError(t, png.Encode(&pngData, image.NewGray(image.Rect(0, 0, 3, 2))))
+	ev := jsonEvent(t, `{"jpeg": "`+base64.StdEncoding.EncodeToString(jpegBytes(t, 6, 4))+
+		`", "png": "`+base64.StdEncoding.EncodeToString(pngData.Bytes())+`", "other": "aGk="}`)
+
+	for field, contentType := range map[string]string{"jpeg": "image/jpeg", "png": "image/png"} {
+		program, err := Compile(`image(base64.decode(body.` + field + `))`)
+		require.NoError(t, err)
+		result, err := program.EvalResult(context.Background(), EventVars(ev))
+		require.NoError(t, err)
+		require.NotNil(t, result.Part, field)
+		assert.Equal(t, contentType, result.Part.ContentType(), field)
+		assert.Equal(t, contentType, evalOver(t, ev, `image(base64.decode(body.`+field+`)).content_type`), field)
+	}
+
+	program, err := Compile(`image(base64.decode(body.other))`)
+	require.NoError(t, err)
+	_, err = program.EvalResult(context.Background(), EventVars(ev))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a supported image")
+	assert.Equal(t, http.StatusUnprocessableEntity, Status(err))
+}
+
+// A body of an image content type is an image wherever it comes from: as the
+// main part of an event (a sub-event of a foreach over gathered results) and
+// as an element of a list (the results a foreach gathered).
+func TestRawImagePartsAreImages(t *testing.T) {
+	data := jpegBytes(t, 6, 4)
+
+	asMain, err := streams.NewGenericEventBuilder(context.Background()).
+		WithMainPart(payload.NewRaw(data, "image/jpeg")).Build()
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(6), int64(4)}, evalOver(t, asMain, `[body.width, body.height]`))
+	tensor, ok := evalOver(t, asMain, `pixels(body)`).(*payload.Tensor)
+	require.True(t, ok)
+	assert.Equal(t, []int64{4, 6, 3}, tensor.Shape())
+
+	list := payload.NewList([]streams.Part{
+		payload.NewRaw(data, "image/jpeg"),
+		payload.NewRaw([]byte(`{"label": "dog"}`), payload.ContentTypeJSON),
+	})
+	inList, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(list).Build()
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(6), "dog"}, evalOver(t, inList, `[body[0].width, body[1].label]`))
+}
+
+// Converting a list of parts that repeats one image is charged per element:
+// a result cannot multiply an image past the cost limit.
+func TestCostLimitBoundsAListOfParts(t *testing.T) {
+	ev, _ := frameEvent(t, 640, 480)
+	program, err := Compile(`lists.range(1000).map(i, body)`)
+	require.NoError(t, err)
+	_, err = program.EvalResult(context.Background(), EventVars(ev))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the result is too large")
+	assert.Equal(t, http.StatusUnprocessableEntity, Status(err))
+
+	program, err = Compile(`[body, body]`)
+	require.NoError(t, err)
+	result, err := program.EvalResult(context.Background(), EventVars(ev))
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Part.(*payload.List).Len())
 }

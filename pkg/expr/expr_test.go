@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -461,6 +462,70 @@ func TestCostLimit(t *testing.T) {
 	got, err := program.Eval(context.Background(), EventVars(jsonEvent(t, `{}`)))
 	require.NoError(t, err)
 	assert.Equal(t, int64(100), got)
+}
+
+// with(obj, path, value) copies every container along the path: each copy is
+// charged, so that rewriting a field deep in a large map many times is
+// stopped like the same work done with merge.
+func TestCostLimitBoundsWith(t *testing.T) {
+	inner := make(map[string]int, 20_000)
+	for i := 0; i < 20_000; i++ {
+		inner[fmt.Sprintf("k%d", i)] = i
+	}
+	body, err := json.Marshal(map[string]any{"a": inner})
+	require.NoError(t, err)
+	ev := jsonEvent(t, string(body))
+
+	program, err := Compile(`lists.range(300).map(i, with(body, "a.x", i)).size()`)
+	require.NoError(t, err)
+	_, err = program.Eval(context.Background(), EventVars(ev))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the cost limit of 1000000 was exceeded")
+
+	// One such call is well within the limit.
+	program, err = Compile(`with(body, "a.x", 1).a.size()`)
+	require.NoError(t, err)
+	got, err := program.Eval(context.Background(), EventVars(ev))
+	require.NoError(t, err)
+	assert.Equal(t, int64(20_001), got)
+}
+
+// CEL shares values by reference while it evaluates: a list of a thousand
+// references to the body is cheap to build, but its conversion to the
+// result copies the body a thousand times. The conversion counts against the
+// cost limit.
+func TestCostLimitBoundsTheSizeOfTheResult(t *testing.T) {
+	items := make([]map[string]any, 2000)
+	for i := range items {
+		items[i] = map[string]any{"name": strings.Repeat("x", 40), "n": i}
+	}
+	body, err := json.Marshal(map[string]any{"items": items})
+	require.NoError(t, err)
+	require.Greater(t, len(body), 100_000)
+	ev := jsonEvent(t, string(body))
+
+	program, err := Compile(`lists.range(1000).map(i, body)`)
+	require.NoError(t, err)
+	_, _, err = program.EvalBody(context.Background(), EventVars(ev))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the cost limit of 1000000 was exceeded: the result is too large")
+	assert.Equal(t, http.StatusUnprocessableEntity, Status(err))
+	_, err = program.Eval(context.Background(), EventVars(ev))
+	require.Error(t, err)
+
+	// Long strings count by their length.
+	program, err = Compile(`lists.range(1000).map(i, body.text)`)
+	require.NoError(t, err)
+	_, err = program.Eval(context.Background(), EventVars(jsonEvent(t, `{"text": "`+strings.Repeat("y", 200_000)+`"}`)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the result is too large")
+
+	// The body itself, and a few copies of it, are fine.
+	program, err = Compile(`[body, body, body]`)
+	require.NoError(t, err)
+	out, _, err := program.EvalBody(context.Background(), EventVars(ev))
+	require.NoError(t, err)
+	assert.Greater(t, len(out), 3*len(body)-10)
 }
 
 func TestContextStopsEvaluation(t *testing.T) {

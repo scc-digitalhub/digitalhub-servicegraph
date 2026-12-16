@@ -372,9 +372,13 @@ func (wsc *WebSocketClient) sink() {
 			// A message has no content type: the expression sees JSON when
 			// the message is a JSON object or array, and text or bytes
 			// otherwise (see expr.DecodeBody).
-			body, contentType, err := wsc.conf.outExpr.EvalEvent(streams.NewEventFrom(context.Background(), payload))
+			message := streams.NewEventFrom(context.Background(), payload)
+			body, contentType, err := wsc.conf.outExpr.EvalEvent(message)
 			if err != nil {
-				wsc.logger.Error("error evaluating output expression", slog.Any("error", err))
+				// The message is not dropped silently: it becomes an error
+				// event, as a failed expression does in any node.
+				wsc.logger.Warn("error evaluating output expression", slog.Any("error", err))
+				wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: output_expr: %w", err), expr.Status(err))
 				continue
 			}
 			var headers map[string]string
@@ -384,14 +388,19 @@ func (wsc *WebSocketClient) sink() {
 			event, err := streams.NewGenericEvent(context.Background(), body, "", "", headers, nil, http.StatusOK)
 			if err != nil {
 				wsc.logger.Error("error creating the event of a message", slog.Any("error", err))
+				wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: %w", err), http.StatusInternalServerError)
 				continue
 			}
 			wsc.out <- event
 			continue
 		}
+		message := streams.NewEventFrom(context.Background(), payload)
 		payloadObj, err := util.ConvertBody(payload, wsc.conf.outTemplateObj)
 		if err != nil {
-			wsc.logger.Error("error processing output template", slog.Any("error", err))
+			// As for an output expression, the message becomes an error
+			// event; the status is that of a failed input template.
+			wsc.logger.Warn("error processing output template", slog.Any("error", err))
+			wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: output template: %w", err), http.StatusInternalServerError)
 			continue
 		}
 		wsc.out <- streams.NewEventFrom(context.Background(), payloadObj)

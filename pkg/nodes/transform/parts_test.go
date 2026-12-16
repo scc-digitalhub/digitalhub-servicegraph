@@ -5,7 +5,11 @@
 package transform
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
+	"image/jpeg"
 	"testing"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -110,4 +114,24 @@ func TestTransform_PartFromBytes(t *testing.T) {
 	failed := newNode(t, map[string]any{"parts": map[string]any{"x": `body.missing`}}).process(request(t, `{}`, "application/json"))
 	assert.Equal(t, 422, failed.GetStatus())
 	assert.Contains(t, string(failed.GetBody()), `part \"x\"`)
+}
+
+// image(bytes) gives the content the content type of the image the bytes
+// encode: a JSON request whose body becomes a JPEG is a JPEG event, not one
+// labelled as JSON. Bytes that are not an image fail the event with 422.
+func TestTransform_ImageFromBytesHasItsContentType(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, jpeg.Encode(&encoded, image.NewGray(image.Rect(0, 0, 8, 4)), nil))
+	body := `{"image_b64": "` + base64.StdEncoding.EncodeToString(encoded.Bytes()) + `", "other": "aGk="}`
+	node := newNode(t, map[string]any{"expr": `image(base64.decode(body.image_b64))`})
+
+	out := node.process(request(t, body, "application/json"))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, "image/jpeg", out.GetContentType())
+	assert.Equal(t, encoded.Bytes(), out.GetBody())
+
+	failed := newNode(t, map[string]any{"expr": `image(base64.decode(body.other))`}).
+		process(request(t, body, "application/json"))
+	assert.Equal(t, 422, failed.GetStatus())
+	assert.Contains(t, string(failed.GetBody()), "not a supported image")
 }

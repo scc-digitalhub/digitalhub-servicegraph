@@ -8,6 +8,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +99,69 @@ func TestInputExpr_Failure(t *testing.T) {
 	out := receive(t, client)
 	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
 	assert.Contains(t, string(out.GetBody()), "input_expr")
+}
+
+// A message the output expression cannot process becomes an error event with
+// status 422: it is not dropped silently. The messages after it are
+// processed as usual.
+func TestOutputExpr_Failure(t *testing.T) {
+	conf, err := parseConfiguration(map[string]any{
+		"url":         echoServer(t),
+		"msg_type":    ws.TextMessage,
+		"output_expr": `{"text": body.echo.text.upperAscii()}`,
+	})
+	require.NoError(t, err)
+	client, err := NewWebSocketClient(*conf)
+	require.NoError(t, err)
+	defer close(client.In())
+
+	for _, body := range []string{`{"other": 1}`, `{"text": "hello"}`} {
+		in, err := streams.NewGenericEvent(context.Background(), []byte(body), "", "",
+			map[string]string{"Content-Type": "application/json"}, nil, 200)
+		require.NoError(t, err)
+		client.In() <- in
+	}
+
+	failed := receive(t, client)
+	assert.True(t, streams.IsError(failed))
+	assert.Equal(t, http.StatusUnprocessableEntity, failed.GetStatus())
+	assert.Contains(t, string(failed.GetBody()), "output_expr")
+
+	out := receive(t, client)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.JSONEq(t, `{"text": "HELLO"}`, string(out.GetBody()))
+}
+
+// A message the output template fails on becomes an error event with status
+// 500, as an input template failure does; it is not dropped silently.
+func TestOutputTemplate_Failure(t *testing.T) {
+	conf, err := parseConfiguration(map[string]any{
+		"url":      echoServer(t),
+		"msg_type": ws.TextMessage,
+		// The reply to a long message is longer than 60 bytes and makes the
+		// template index past its end; the reply to a short one does not.
+		"output_template": `{{ if gt (len .) 60 }}{{ index . 1000 }}{{ else }}short{{ end }}`,
+	})
+	require.NoError(t, err)
+	client, err := NewWebSocketClient(*conf)
+	require.NoError(t, err)
+	defer close(client.In())
+
+	for _, body := range []string{`{"text": "` + strings.Repeat("x", 40) + `"}`, `{}`} {
+		in, err := streams.NewGenericEvent(context.Background(), []byte(body), "", "",
+			map[string]string{"Content-Type": "application/json"}, nil, 200)
+		require.NoError(t, err)
+		client.In() <- in
+	}
+
+	failed := receive(t, client)
+	assert.True(t, streams.IsError(failed))
+	assert.Equal(t, http.StatusInternalServerError, failed.GetStatus())
+	assert.Contains(t, string(failed.GetBody()), "output template")
+
+	out := receive(t, client)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	assert.Equal(t, "short", string(out.GetBody()))
 }
 
 func TestExpr_Configuration(t *testing.T) {

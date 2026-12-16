@@ -25,8 +25,9 @@ func EncodeJPEG(img image.Image, quality int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// decodeImage decodes an encoded image (JPEG or PNG).
+// decodeImage decodes an encoded image (JPEG or PNG). An image whose header
+// declares more pixels than the limit is refused before anything is
+// allocated (see SetMaxImagePixels).
 func decodeImage(data []byte) (image.Image, error) {
-	decoded, _, err := image.Decode(bytes.NewReader(data))
-	return decoded, err
+	return decodeStandard(data)
 }

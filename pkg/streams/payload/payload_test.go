@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"math"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -431,10 +433,113 @@ func TestImageOf(t *testing.T) {
 	empty, err := streams.NewGenericEvent(context.Background(), nil, "", "", map[string]string{"Content-Type": "image/jpeg"}, nil, 200)
 	require.NoError(t, err)
 	assert.Nil(t, ImageOf(empty))
-	tensorEvent, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(NewRaw([]byte("x"), "image/jpeg")).Build()
+	// A main part of bytes of an image content type is an image too, built
+	// once per event; one of another content type is not.
+	rawImage, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(NewRaw(data, "image/jpeg")).Build()
 	require.NoError(t, err)
-	assert.Nil(t, ImageOf(tensorEvent), "a main part that is not an image is not reinterpreted")
+	fromRaw := ImageOf(rawImage)
+	require.NotNil(t, fromRaw)
+	assert.Same(t, fromRaw, ImageOf(rawImage))
+	assert.Equal(t, "image/jpeg", fromRaw.ContentType())
+	width, _, err = fromRaw.Size()
+	require.NoError(t, err)
+	assert.Equal(t, 20, width)
+	rawJSON, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(NewRaw([]byte(`{}`), ContentTypeJSON)).Build()
+	require.NoError(t, err)
+	assert.Nil(t, ImageOf(rawJSON))
+	rawEmpty, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(NewRaw(nil, "image/png")).Build()
+	require.NoError(t, err)
+	assert.Nil(t, ImageOf(rawEmpty))
+	tensor, err := NewTensor("t", "UINT8", []int64{1}, []byte{1})
+	require.NoError(t, err)
+	tensorEvent, err := streams.NewGenericEventBuilder(context.Background()).WithMainPart(tensor).Build()
+	require.NoError(t, err)
+	assert.Nil(t, ImageOf(tensorEvent))
 	assert.Nil(t, ImageOf(nil))
+
+	assert.Same(t, frame, AsImage(frame))
+	assert.NotNil(t, AsImage(NewRaw(data, "Image/JPEG; q=1")))
+	assert.Nil(t, AsImage(NewRaw(data, "application/octet-stream")))
+}
+
+// pngBomb returns a small PNG whose header declares a width x height image:
+// decoding it would allocate memory for all those pixels before finding that
+// the data is missing.
+func pngBomb(width, height uint32) []byte {
+	chunk := func(kind string, data []byte) []byte {
+		var out bytes.Buffer
+		_ = binary.Write(&out, binary.BigEndian, uint32(len(data)))
+		out.WriteString(kind)
+		out.Write(data)
+		_ = binary.Write(&out, binary.BigEndian, crc32.ChecksumIEEE(append([]byte(kind), data...)))
+		return out.Bytes()
+	}
+	header := make([]byte, 13)
+	binary.BigEndian.PutUint32(header[0:], width)
+	binary.BigEndian.PutUint32(header[4:], height)
+	header[8], header[9] = 8, 2 // 8 bits per sample, RGB
+	var out bytes.Buffer
+	out.WriteString("\x89PNG\r\n\x1a\n")
+	out.Write(chunk("IHDR", header))
+	out.Write(chunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}))
+	out.Write(chunk("IEND", nil))
+	return out.Bytes()
+}
+
+// An image whose header declares more pixels than the limit is refused
+// before its pixels are allocated.
+func TestImage_DecompressionBombIsRefused(t *testing.T) {
+	bomb := pngBomb(8000, 8000)
+	require.Less(t, len(bomb), 100)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	img := NewEncodedImage(bomb, "image/png")
+	_, err := img.Decode()
+	runtime.ReadMemStats(&after)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageTooLarge)
+	assert.Contains(t, err.Error(), "8000x8000 is 64000000 pixels, more than the limit of 50000000")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "nothing the size of the image is allocated")
+	_, err = img.Pixels(RGB)
+	assert.ErrorIs(t, err, ErrImageTooLarge)
+
+	// Reading its size needs the header only, and is allowed.
+	width, height, err := NewEncodedImage(bomb, "image/png").Size()
+	require.NoError(t, err)
+	assert.Equal(t, []int{8000, 8000}, []int{width, height})
+}
+
+// The limit is a setting; it applies to JPEG and PNG alike.
+func TestImage_MaxPixelsSetting(t *testing.T) {
+	t.Cleanup(func() { SetMaxImagePixels(0) })
+	assert.Equal(t, DefaultMaxImagePixels, MaxImagePixels())
+
+	SetMaxImagePixels(20 * 10)
+	_, err := NewEncodedImage(testJPEG(t, 20, 10), ContentTypeJPEG).Decode()
+	require.NoError(t, err, "exactly at the limit")
+	_, err = NewEncodedImage(testJPEG(t, 21, 10), ContentTypeJPEG).Decode()
+	assert.ErrorIs(t, err, ErrImageTooLarge)
+	var pngData bytes.Buffer
+	require.NoError(t, png.Encode(&pngData, image.NewGray(image.Rect(0, 0, 30, 10))))
+	_, err = NewEncodedImage(pngData.Bytes(), "image/png").Decode()
+	assert.ErrorIs(t, err, ErrImageTooLarge)
+
+	SetMaxImagePixels(0)
+	assert.Equal(t, DefaultMaxImagePixels, MaxImagePixels())
+	_, err = NewEncodedImage(pngData.Bytes(), "image/png").Decode()
+	require.NoError(t, err)
+}
+
+func TestImageContentType(t *testing.T) {
+	contentType, err := ImageContentType(testJPEG(t, 4, 4))
+	require.NoError(t, err)
+	assert.Equal(t, "image/jpeg", contentType)
+	contentType, err = ImageContentType(pngBomb(4, 4))
+	require.NoError(t, err)
+	assert.Equal(t, "image/png", contentType)
+	_, err = ImageContentType([]byte("not an image"))
+	assert.ErrorContains(t, err, "not a supported image")
 }
 
 func TestMediaType(t *testing.T) {

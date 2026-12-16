@@ -34,7 +34,6 @@ static int sg_decompress_planes(tjhandle handle, const unsigned char *jpegBuf, u
 import "C"
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"image"
@@ -151,33 +150,43 @@ func compressRGB(h *turboHandle, img image.Image, width, height, quality int, ou
 // into the same image types the standard library produces (YCbCr or gray);
 // what libjpeg-turbo is not asked to handle here (other formats, and JPEGs
 // that are not YCbCr or gray), and whatever it fails on, is left to the
-// standard library, whose result or error is then the answer.
+// standard library, whose result or error is then the answer. An image whose
+// header declares more pixels than the limit is refused before anything is
+// allocated (see SetMaxImagePixels).
 func decodeImage(data []byte) (image.Image, error) {
 	if len(data) > 2 && data[0] == 0xFF && data[1] == 0xD8 {
-		if decoded := turboDecode(data); decoded != nil {
+		decoded, err := turboDecode(data)
+		if err != nil {
+			return nil, err
+		}
+		if decoded != nil {
 			return decoded, nil
 		}
 	}
-	decoded, _, err := image.Decode(bytes.NewReader(data))
-	return decoded, err
+	return decodeStandard(data)
 }
 
-// turboDecode decodes a JPEG with libjpeg-turbo, or returns nil.
-func turboDecode(data []byte) image.Image {
+// turboDecode decodes a JPEG with libjpeg-turbo. It returns nil and no error
+// when the JPEG is left to the standard library, and an error only when the
+// header declares too many pixels.
+func turboDecode(data []byte) (image.Image, error) {
 	h, _ := decompressors.Get().(*turboHandle)
 	if h == nil {
-		return nil
+		return nil, nil
 	}
 	defer decompressors.Put(h)
 
 	source := (*C.uchar)(unsafe.Pointer(&data[0]))
 	var width, height, subsampling, colorspace C.int
 	if C.tjDecompressHeader3(h.handle, source, C.ulong(len(data)), &width, &height, &subsampling, &colorspace) != 0 {
-		return nil
+		return nil, nil
 	}
 	w, ht := int(width), int(height)
 	if w <= 0 || ht <= 0 {
-		return nil
+		return nil, nil
+	}
+	if err := checkPixels(w, ht); err != nil {
+		return nil, err
 	}
 	// A decoder that reports only a warning (a truncated file, say) has
 	// still produced a picture, as the standard library's would not: it is
@@ -189,12 +198,12 @@ func turboDecode(data []byte) image.Image {
 		img := image.NewGray(image.Rect(0, 0, w, ht))
 		if !ok(C.tjDecompress2(h.handle, source, C.ulong(len(data)), (*C.uchar)(unsafe.Pointer(&img.Pix[0])),
 			width, C.int(img.Stride), height, C.TJPF_GRAY, 0)) {
-			return nil
+			return nil, nil
 		}
-		return img
+		return img, nil
 	}
 	if colorspace != C.TJCS_YCbCr {
-		return nil
+		return nil, nil
 	}
 	var ratio image.YCbCrSubsampleRatio
 	switch subsampling {
@@ -209,13 +218,13 @@ func turboDecode(data []byte) image.Image {
 	case C.TJSAMP_411:
 		ratio = image.YCbCrSubsampleRatio411
 	default:
-		return nil
+		return nil, nil
 	}
 	img := image.NewYCbCr(image.Rect(0, 0, w, ht), ratio)
 	if !ok(C.sg_decompress_planes(h.handle, source, C.ulong(len(data)),
 		(*C.uchar)(unsafe.Pointer(&img.Y[0])), (*C.uchar)(unsafe.Pointer(&img.Cb[0])), (*C.uchar)(unsafe.Pointer(&img.Cr[0])),
 		width, C.int(img.YStride), C.int(img.CStride), height)) {
-		return nil
+		return nil, nil
 	}
-	return img
+	return img, nil
 }

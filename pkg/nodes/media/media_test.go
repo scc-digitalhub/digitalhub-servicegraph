@@ -10,12 +10,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"math"
 	"net/http"
+	"runtime"
 	"testing"
 	"time"
 
@@ -667,13 +669,51 @@ func TestVAD(t *testing.T) {
 	assert.True(t, dropper.DropsEvents(config))
 }
 
+// An image whose header declares a huge size is refused with 422 before
+// its pixels are allocated: a few bytes cannot exhaust the memory.
+func TestDecompressionBombIsUnprocessable(t *testing.T) {
+	// A PNG header that declares 8000 x 8000 pixels, and no pixels.
+	var bomb bytes.Buffer
+	bomb.WriteString("\x89PNG\r\n\x1a\n")
+	header := make([]byte, 13)
+	binary.BigEndian.PutUint32(header[0:], 8000)
+	binary.BigEndian.PutUint32(header[4:], 8000)
+	header[8], header[9] = 8, 2
+	_ = binary.Write(&bomb, binary.BigEndian, uint32(len(header)))
+	bomb.WriteString("IHDR")
+	bomb.Write(header)
+	_ = binary.Write(&bomb, binary.BigEndian, crc32.ChecksumIEEE(append([]byte("IHDR"), header...)))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out := run(t, `ops: [{resize: {width: 10, height: 10}}]`, eventOf(t, bomb.Bytes(), "image/png"))
+	runtime.ReadMemStats(&after)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "the image is too large")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "nothing the size of the image is allocated")
+}
+
+// An event whose content is a raw part of an image content type (the
+// sub-event of a foreach over gathered images, say) is an image to the
+// operations, shared with the expressions of the event.
+func TestRawImagePartIsAnImage(t *testing.T) {
+	ev, err := streams.NewGenericEventBuilder(context.Background()).
+		WithMainPart(payload.NewRaw(pngOf(t, picture(6, 4)), "image/png")).Build()
+	require.NoError(t, err)
+	out := run(t, `ops: [{resize: {width: 3, height: 2}}]`, ev)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	_, decoded := mustImage(t, streams.MainPart(out))
+	assert.Equal(t, image.Rect(0, 0, 3, 2), decoded.Bounds())
+	assert.True(t, payload.ImageOf(ev).IsDecoded(), "the image of the event was decoded, not a copy")
+}
+
 // A node keeps working after an operation panics, and reports the event.
 func TestPanicIsAnErrorEvent(t *testing.T) {
-	register("explode", opSpec{accepts: []kind{unknownKind}, produces: imageKind, build: func(map[string]any) (operation, error) {
+	register("test_panic", opSpec{accepts: []kind{unknownKind}, produces: imageKind, build: func(map[string]any) (operation, error) {
 		return func(*call, streams.Part) (streams.Part, error) { panic("boom") }, nil
 	}})
-	defer delete(catalog, "explode")
-	out := run(t, `ops: [explode]`, pictureEvent(t, 2, 2))
+	defer delete(catalog, "test_panic")
+	out := run(t, `ops: [test_panic]`, pictureEvent(t, 2, 2))
 	assert.Equal(t, http.StatusInternalServerError, out.GetStatus())
 	assert.Contains(t, string(out.GetBody()), "failed unexpectedly")
 }

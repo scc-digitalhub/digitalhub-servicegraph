@@ -20,6 +20,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/flow"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
@@ -387,9 +388,10 @@ func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error
 	return nil
 }
 
-// applyExpressionSettings validates the graph's expression settings and makes
-// them those of the expressions compiled from now on. The settings are
-// process-wide (see expr.SetCostLimit): a process runs one graph.
+// applyExpressionSettings validates the graph's expression and media settings
+// and makes them those of the expressions compiled, and of the images
+// decoded, from now on. The settings are process-wide (see expr.SetCostLimit
+// and payload.SetMaxImagePixels): a process runs one graph.
 func applyExpressionSettings(graph *model.Graph) error {
 	var limit int64
 	if graph.Expressions != nil {
@@ -398,7 +400,15 @@ func applyExpressionSettings(graph *model.Graph) error {
 	if limit < 0 {
 		return fmt.Errorf("expressions.cost_limit must not be negative")
 	}
+	var maxPixels int64
+	if graph.Media != nil {
+		maxPixels = graph.Media.MaxImagePixels
+	}
+	if maxPixels < 0 {
+		return fmt.Errorf("media.max_image_pixels must not be negative")
+	}
 	expr.SetCostLimit(uint64(limit))
+	payload.SetMaxImagePixels(maxPixels)
 	return nil
 }
 

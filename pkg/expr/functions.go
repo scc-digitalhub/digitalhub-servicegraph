@@ -60,8 +60,8 @@ func functions() []cel.EnvOption {
 
 // functionCosts tells the cost tracker what a call of each function costs, so
 // that the cost limit also bounds them. A call costs about one unit per
-// element it copies or visits. For "with" only the copy of the outermost
-// container is counted, which is the largest in practice.
+// element it copies or visits: for "with", the elements of every container
+// along the path, each of which is copied.
 func functionCosts() []cel.ProgramOption {
 	sizes := func(indexes ...int) cost.FunctionTracker {
 		return func(args []ref.Val, _ ref.Val) *uint64 {
@@ -76,13 +76,42 @@ func functionCosts() []cel.ProgramOption {
 	}
 	return []cel.ProgramOption{cel.CostTrackerOptions(
 		cost.OverloadTracker(overloadMerge, sizes(0, 1)),
-		cost.OverloadTracker(overloadWith, sizes(0)),
+		cost.OverloadTracker(overloadWith, withCost),
 		cost.OverloadTracker(overloadWithout, sizes(0, 1)),
 		cost.OverloadTracker(overloadGroupBy, sizes(0)),
 		cost.OverloadTracker(overloadSum, sizes(0)),
 		cost.OverloadTracker(overloadAvg, sizes(0)),
 		cost.OverloadTracker(overloadZip, sizes(0, 1)),
 	)}
+}
+
+// withCost is the cost of with(obj, path, value): one unit, and one per
+// element of each container along the path, as setPath copies them all.
+func withCost(args []ref.Val, _ ref.Val) *uint64 {
+	total := uint64(1)
+	if len(args) < 2 {
+		return &total
+	}
+	path, ok := args[1].(types.String)
+	if !ok {
+		total += size(args[0])
+		return &total
+	}
+	segments, problem := splitPath(string(path))
+	if problem != "" {
+		total += size(args[0])
+		return &total
+	}
+	target := args[0]
+	for _, segment := range segments {
+		total += size(target)
+		child, found := getPath(target, []string{segment})
+		if !found {
+			break
+		}
+		target = child
+	}
+	return &total
 }
 
 // size returns the number of elements of a list or map, and 0 for any other

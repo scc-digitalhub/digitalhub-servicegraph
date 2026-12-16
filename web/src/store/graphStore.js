@@ -218,6 +218,9 @@ export const useGraphStore = create((set, get) => ({
     graph: withField(s.graph, 'expressions',
       expressions && Object.keys(expressions).length ? expressions : null),
   })),
+  updateMedia: (media) => set((s) => ({
+    graph: withField(s.graph, 'media', media && Object.keys(media).length ? media : null),
+  })),
 
   // ── Node CRUD ──────────────────────────────────────────────────────────────
 

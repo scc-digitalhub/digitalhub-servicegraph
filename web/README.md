@@ -88,7 +88,7 @@ The settings of every component are described in the [main README](../README.md)
 | Output sinks | `stdout`, `file`, `folder`, `ignore`, `webhook`, `websocket`, `mjpeg` |
 | Error sink | `errorlog` (default), or any of the sinks above except `mjpeg` |
 
-Graph-wide: a queue can be set on any node, and the expression cost limit (`expressions.cost_limit`) in the left panel.
+Graph-wide: a queue can be set on any node, and the expression cost limit (`expressions.cost_limit`) and the image size limit (`media.max_image_pixels`) in the left panel.
 
 Expressions, templates and JSONPath conditions are checked for presence only: the application compiles them. To check a configuration completely, run `servicegraph --validate <file>`.
 

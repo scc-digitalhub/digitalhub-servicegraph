@@ -6,13 +6,15 @@ import React from 'react'
 import { Box, Typography } from '@mui/material'
 import { useGraphStore } from '../store/graphStore'
 import { NumField } from './forms/fields'
-import { validateExpressions } from '../validate'
+import { validateExpressions, validateMedia } from '../validate'
 
-/** Graph-wide settings: those of the expressions. */
+/** Graph-wide settings: those of the expressions and of the images. */
 function SettingsPanel() {
-  const { graph, updateExpressions } = useGraphStore()
+  const { graph, updateExpressions, updateMedia } = useGraphStore()
   const expressions = graph.expressions || {}
   const errors = validateExpressions(expressions).map(e => ({ ...e, field: 'cost_limit' }))
+  const media = graph.media || {}
+  const mediaErrors = validateMedia(media).map(e => ({ ...e, field: 'max_image_pixels' }))
 
   return (
     <Box>
@@ -25,6 +27,16 @@ function SettingsPanel() {
           if (v === undefined) delete next.cost_limit
           else next.cost_limit = v
           updateExpressions(next)
+        }} />
+      <Typography variant="subtitle2" fontWeight={700} gutterBottom sx={{ mt: 2 }}>Images</Typography>
+      <NumField label="Max Image Pixels" value={media.max_image_pixels} placeholder="50000000"
+        field="max_image_pixels" errors={mediaErrors}
+        hint="Width × height above which an image is refused (422) instead of decoded. Default: 50,000,000"
+        onChange={(v) => {
+          const next = { ...media }
+          if (v === undefined) delete next.max_image_pixels
+          else next.max_image_pixels = v
+          updateMedia(next)
         }} />
     </Box>
   )

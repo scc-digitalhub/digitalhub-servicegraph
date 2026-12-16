@@ -406,6 +406,12 @@ func (fe *ForEach) gathered(parent streams.Event, results []streams.Event) strea
 			parts[i] = payload.NewRaw([]byte("null"), payload.ContentTypeJSON)
 			continue
 		}
+		// A body of an image content type (the reply of an image service,
+		// say) stays an image in the list.
+		if img := payload.ImageOf(result); img != nil {
+			parts[i] = img
+			continue
+		}
 		if main := streams.MainPart(result); main != nil {
 			parts[i] = main
 			continue

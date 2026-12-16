@@ -5,9 +5,12 @@
 package flow_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"math/rand"
 	"strings"
 	"testing"
@@ -207,6 +210,61 @@ func TestForEach_TypedResults(t *testing.T) {
 	}
 	if string(results[0].GetBody()) != `["eA==","eHg=","eHh4"]` {
 		t.Fatalf("serialized: %s", results[0].GetBody())
+	}
+}
+
+// A result whose body is an image (the reply of an HTTP service with an
+// image content type) is gathered as an image: the gathered list is a list of
+// images for the expressions and for a second foreach over it.
+func TestForEach_ImageBodiesAreGatheredAsImages(t *testing.T) {
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 5, 3))); err != nil {
+		t.Fatal(err)
+	}
+	parent := jsonEvent(`{"sizes": [1, 2]}`)
+	results := runForEach(t, map[string]any{"items": "body.sizes"}, 2, []any{parent}, func(in streams.Event) streams.Event {
+		out, _ := streams.Derive(in).WithBody(encoded.Bytes()).
+			WithHeaders(map[string]string{"Content-Type": "image/png"}).WithStatus(200).Build()
+		return out
+	})
+	if len(results) != 1 {
+		t.Fatalf("expected one result, got %d", len(results))
+	}
+	list, ok := streams.MainPart(results[0]).(*payload.List)
+	if !ok || list.Len() != 2 {
+		t.Fatalf("expected a list of two parts, got %T", streams.MainPart(results[0]))
+	}
+	for i, part := range list.Items() {
+		if img, isImage := part.(*payload.Image); !isImage || img.ContentType() != "image/png" {
+			t.Fatalf("element %d: %T (%s), expected an image/png image", i, part, part.ContentType())
+		}
+	}
+	program, err := expr.Compile(`body.map(img, [img.width, img.height])`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes, err := program.Eval(context.Background(), expr.EventVars(results[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(sizes) != "[[5 3] [5 3]]" {
+		t.Fatalf("sizes: %v", sizes)
+	}
+
+	// A second foreach over the list: each sub-event's content is an image.
+	widths := runForEach(t, map[string]any{"items": "body"}, 2, []any{results[0]}, func(in streams.Event) streams.Event {
+		width, err := expr.Compile(`{"width": body.width}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := width.EvalEvent(in)
+		if err != nil {
+			return streams.NewErrorEventFrom(in, err, 422)
+		}
+		return reply(in, string(body), 200)
+	})
+	if len(widths) != 1 || string(widths[0].GetBody()) != `[{"width":5},{"width":5}]` {
+		t.Fatalf("second foreach: %d results, %s", len(widths), widths[0].GetBody())
 	}
 }
 

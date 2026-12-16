@@ -5,7 +5,10 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	_ "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/transform"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -298,4 +302,39 @@ func TestExpressions_CostLimitMustNotBeNegative(t *testing.T) {
 	_, err = NewApp(*graph)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cost_limit must not be negative")
+}
+
+// The pixel limit of the graph refuses, with 422, an image too large to
+// decode; smaller images are processed.
+func TestMedia_MaxImagePixelsFromTheGraph(t *testing.T) {
+	t.Cleanup(func() { payload.SetMaxImagePixels(0) })
+	graph := "media:\n  max_image_pixels: 100\n" + syncGraph("  type: sequence\n  nodes:\n"+
+		transformNode("  - ", "count", "expr: 'pixels(body).elements'\n"))
+	port := startYAML(t, graph)
+	pngOf := func(width, height int) string {
+		var buf bytes.Buffer
+		require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, width, height))))
+		return buf.String()
+	}
+	pngHeader := map[string]string{"Content-Type": "image/png"}
+
+	r := postTo(t, port, pngOf(10, 10), pngHeader)
+	assert.Equal(t, http.StatusOK, r.status, r.body)
+	assert.Equal(t, "300", r.body)
+
+	r = postTo(t, port, pngOf(20, 10), pngHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, "the image is too large")
+}
+
+func TestMedia_MaxImagePixelsMustNotBeNegative(t *testing.T) {
+	t.Cleanup(func() { payload.SetMaxImagePixels(0) })
+	reader, err := model.NewReader()
+	require.NoError(t, err)
+	graph, err := reader.ReadYAML(strings.NewReader("media:\n  max_image_pixels: -1\n" +
+		syncGraph("  type: sequence\n  nodes:\n"+transformNode("  - ", "t", "expr: 'body'\n"))))
+	require.NoError(t, err)
+	_, err = NewApp(*graph)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_image_pixels must not be negative")
 }
