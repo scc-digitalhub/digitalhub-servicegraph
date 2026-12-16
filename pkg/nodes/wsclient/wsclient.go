@@ -284,7 +284,7 @@ func (wsc *WebSocketClient) forward(element any) {
 		// aborted): the element cannot be sent, which is reported like any
 		// failed send. The output stays open until the input ends.
 		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
-			errors.New("websocket node: the session with the service is closed"), http.StatusBadGateway)
+			wsc.conf.failure(errors.New("the session with the service is closed")), http.StatusBadGateway)
 		return
 	}
 	// An element that cannot be sent becomes an error event for it: the
@@ -297,7 +297,7 @@ func (wsc *WebSocketClient) forward(element any) {
 		body, _, err = wsc.conf.inExpr.EvalEvent(in)
 		if err != nil {
 			wsc.logger.Error("error evaluating input expression", slog.Any("error", err))
-			wsc.out <- streams.NewErrorEventFrom(in, fmt.Errorf("websocket node: input_expr: %w", err), expr.Status(err))
+			wsc.out <- streams.NewErrorEventFrom(in, wsc.conf.failure(fmt.Errorf("input_expr: %w", err)), expr.Status(err))
 			return
 		}
 	} else {
@@ -306,14 +306,14 @@ func (wsc *WebSocketClient) forward(element any) {
 		if err != nil {
 			wsc.logger.Error("error processing input template", slog.Any("error", err))
 			wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
-				fmt.Errorf("websocket node: input template: %w", err), http.StatusInternalServerError)
+				wsc.conf.failure(fmt.Errorf("input template: %w", err)), http.StatusInternalServerError)
 			return
 		}
 	}
 	if err := wsc.forwardMessage(streams.NewEventFrom(wsc.ctx, body)); err != nil {
 		wsc.logger.Error("Failed to forward message", slog.Any("error", err))
 		wsc.out <- streams.NewErrorEventFrom(streams.NewEventFrom(streams.ExtractContext(element), element),
-			fmt.Errorf("websocket node: %w", err), http.StatusBadGateway)
+			wsc.conf.failure(err), http.StatusBadGateway)
 	}
 }
 
@@ -373,22 +373,31 @@ func (wsc *WebSocketClient) sink() {
 			// the message is a JSON object or array, and text or bytes
 			// otherwise (see expr.DecodeBody).
 			message := streams.NewEventFrom(context.Background(), payload)
-			body, contentType, err := wsc.conf.outExpr.EvalEvent(message)
+			result, err := wsc.conf.outExpr.EvalResult(message.GetContext(), expr.EventVars(message))
 			if err != nil {
 				// The message is not dropped silently: it becomes an error
 				// event, as a failed expression does in any node.
 				wsc.logger.Warn("error evaluating output expression", slog.Any("error", err))
-				wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: output_expr: %w", err), expr.Status(err))
+				wsc.out <- streams.NewErrorEventFrom(message, wsc.conf.failure(fmt.Errorf("output_expr: %w", err)), expr.Status(err))
 				continue
 			}
-			var headers map[string]string
-			if contentType != "" {
-				headers = map[string]string{"Content-Type": contentType}
+			// A typed part (an image, say) is passed on as it is, not
+			// serialized.
+			builder := streams.NewGenericEventBuilder(context.Background()).WithStatus(http.StatusOK)
+			contentType := result.ContentType
+			if result.Part != nil {
+				builder.WithMainPart(result.Part)
+				contentType = result.Part.ContentType()
+			} else {
+				builder.WithBody(result.Body)
 			}
-			event, err := streams.NewGenericEvent(context.Background(), body, "", "", headers, nil, http.StatusOK)
+			if contentType != "" {
+				builder.AddHeader("Content-Type", contentType)
+			}
+			event, err := builder.Build()
 			if err != nil {
 				wsc.logger.Error("error creating the event of a message", slog.Any("error", err))
-				wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: %w", err), http.StatusInternalServerError)
+				wsc.out <- streams.NewErrorEventFrom(message, wsc.conf.failure(err), http.StatusInternalServerError)
 				continue
 			}
 			wsc.out <- event
@@ -400,7 +409,7 @@ func (wsc *WebSocketClient) sink() {
 			// As for an output expression, the message becomes an error
 			// event; the status is that of a failed input template.
 			wsc.logger.Warn("error processing output template", slog.Any("error", err))
-			wsc.out <- streams.NewErrorEventFrom(message, fmt.Errorf("websocket node: output template: %w", err), http.StatusInternalServerError)
+			wsc.out <- streams.NewErrorEventFrom(message, wsc.conf.failure(fmt.Errorf("output template: %w", err)), http.StatusInternalServerError)
 			continue
 		}
 		wsc.out <- streams.NewEventFrom(context.Background(), payloadObj)
@@ -456,6 +465,7 @@ func (c *WSProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) 
 	if err != nil {
 		return nil, err
 	}
+	conf.name = spec.NodeName
 	ctx, cancel := context.WithCancel(context.Background())
 	return &wsFactory{conf: conf, ctx: ctx, cancel: cancel, live: map[*WebSocketClient]struct{}{}}, nil
 }
@@ -479,7 +489,7 @@ func (f *wsFactory) NewFlow(ctx context.Context) (streams.Flow, error) {
 	closed := f.closed
 	f.mu.Unlock()
 	if closed {
-		return nil, errors.New("websocket node: the application has stopped")
+		return nil, f.conf.failure(errors.New("the application has stopped"))
 	}
 	client, err := newWebSocketClient(f.ctx, ctx, *f.conf)
 	if err != nil {
@@ -536,7 +546,9 @@ func (c *WSProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
 		conf = parsed
 		spec.SetConfigCache(conf)
 	}
-	return NewWebSocketClient(*conf)
+	named := *conf
+	named.name = spec.NodeName
+	return NewWebSocketClient(named)
 }
 
 func (c *WSProcessor) Validate(spec *model.NodeConfig) error {

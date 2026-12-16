@@ -29,9 +29,9 @@ function SettingsPanel() {
           updateExpressions(next)
         }} />
       <Typography variant="subtitle2" fontWeight={700} gutterBottom sx={{ mt: 2 }}>Images</Typography>
-      <NumField label="Max Image Pixels" value={media.max_image_pixels} placeholder="50000000"
+      <NumField label="Max Image Pixels" value={media.max_image_pixels} placeholder="25000000"
         field="max_image_pixels" errors={mediaErrors}
-        hint="Width × height above which an image is refused (422) instead of decoded. Default: 50,000,000"
+        hint="Width × height above which an image is refused (422) instead of decoded. Default: 25,000,000 (a decoded image takes 1 to 8 bytes per pixel)"
         onChange={(v) => {
           const next = { ...media }
           if (v === undefined) delete next.max_image_pixels

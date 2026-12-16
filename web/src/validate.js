@@ -106,10 +106,14 @@ function checkRequired(errors, spec, field, label) {
   if (isBlank(v)) errors.push({ field, message: `${label} is required` })
 }
 
-function checkOneOf(errors, spec, field, allowed, label) {
+// checkOneOf checks a value against its allowed values. The comparison is
+// exact, as it is in Go, unless ignoreCase says the application lowercases
+// the value first (as it does for the OpenInference protocol).
+function checkOneOf(errors, spec, field, allowed, label, { ignoreCase = false } = {}) {
   const v = spec?.[field]
   if (!isSet(v) || isPlaceholder(v)) return
-  if (!allowed.includes(typeof v === 'string' ? v.toLowerCase() : v))
+  const value = ignoreCase && typeof v === 'string' ? v.toLowerCase() : v
+  if (!allowed.includes(value))
     errors.push({ field, message: `${label || field} must be one of: ${allowed.join(', ')}` })
 }
 
@@ -283,7 +287,7 @@ function validateTensors(errors, spec, field, label, { nonEmpty }) {
 function validateOINode(spec, errors) {
   checkRequired(errors, spec, 'address', 'Address')
   checkRequired(errors, spec, 'model_name', 'Model name')
-  checkOneOf(errors, spec, 'protocol', ['grpc', 'rest'], 'Protocol')
+  checkOneOf(errors, spec, 'protocol', ['grpc', 'rest'], 'Protocol', { ignoreCase: true })
   checkInt(errors, spec, 'num_instances', { min: 0, label: 'Num instances' })
   checkInt(errors, spec, 'timeout', { min: 0, label: 'Timeout' })
   checkInt(errors, spec, 'max_retries', { min: 0, label: 'Max retries' })
@@ -396,7 +400,9 @@ export function validateNode(data, ctx = {}) {
     if (!Number.isInteger(q.size) || q.size < 1)
       errors.push({ field: 'queue', message: 'Queue size must be at least 1' })
     checkOneOf(errors, q, 'overflow', OVERFLOW_POLICIES, 'Queue overflow')
-    if (insideBranch && isSet(q.overflow) && q.overflow !== 'block')
+    // Only a valid dropping policy is a dropping queue: an invalid one
+    // (BLOCK, say) is reported above, once.
+    if (insideBranch && OVERFLOW_POLICIES.includes(q.overflow) && q.overflow !== 'block')
       errors.push({ field: 'queue', message: 'A queue inside an ensemble branch or a foreach cannot drop events: put it on the ensemble or foreach node' })
   }
 
@@ -417,8 +423,10 @@ export function validateNode(data, ctx = {}) {
   if (data.type === 'ensemble' || data.type === 'foreach')
     checkKnownFields(errors, spec, SPEC_FIELDS.node[data.type], `${data.type === 'ensemble' ? 'an' : 'a'} ${data.type} node`)
   if (data.type === 'ensemble') {
-    const mode = spec.merge_mode
-    if (!MERGE_MODES.includes(typeof mode === 'string' ? mode.toLowerCase() : mode))
+    // The application lowercases the merge mode before using it: every
+    // check below uses the lowercased value.
+    const mode = typeof spec.merge_mode === 'string' ? spec.merge_mode.toLowerCase() : spec.merge_mode
+    if (!MERGE_MODES.includes(mode))
       errors.push({ field: 'merge_mode', message: `Merge mode must be one of: ${MERGE_MODES.join(', ')}` })
     if (mode === 'concat_template' && isBlank(spec.template))
       errors.push({ field: 'template', message: 'Template is required for concat_template mode' })

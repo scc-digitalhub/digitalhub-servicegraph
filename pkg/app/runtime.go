@@ -108,6 +108,7 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 		if err != nil {
 			return err
 		}
+		spec.Name = label
 		res.ensembles[node] = spec
 	case model.ForEach:
 		spec, err := flow.ParseForEachSpec(node.Config.Spec)
@@ -358,7 +359,7 @@ func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
 				conditions[i] = node.Nodes[i].ConditionExpression()
 			}
 		}
-		switchName := node.Name
+		switchName := inst.label
 		// Flow n is a bypass around the branches, for events no branch should
 		// process: error events from upstream and events that match nothing.
 		routed := flow.Route(outlet, n+1, func(in any) (int, any) {

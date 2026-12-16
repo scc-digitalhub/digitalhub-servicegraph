@@ -376,13 +376,17 @@ func (fe *ForEach) noteUnmatched() {
 
 // failure returns the error event for an event one of whose elements failed:
 // the error of that element (its status, body and headers), as a
-// continuation of the event.
-func (fe *ForEach) failure(parent streams.Event, index int, failed streams.Event) streams.Event {
+// continuation of the event. allFailed, when given, lists the indexes of all
+// the elements that failed (the Partial policy, when every element failed).
+func (fe *ForEach) failure(parent streams.Event, index int, failed streams.Event, allFailed ...string) streams.Event {
 	headers := failed.GetHeaders()
 	if headers == nil {
 		headers = map[string]string{}
 	}
 	util.SetHeader(headers, FailedItemHeader, strconv.Itoa(index))
+	if len(allFailed) > 0 {
+		util.SetHeader(headers, FailedItemsHeader, strings.Join(allFailed, ","))
+	}
 	built, err := streams.Derive(parent).
 		WithBody(failed.GetBody()).
 		WithHeaders(headers).
@@ -419,7 +423,7 @@ func (fe *ForEach) gathered(parent streams.Event, results []streams.Event) strea
 		parts[i] = payload.NewRaw(result.GetBody(), result.GetContentType())
 	}
 	if len(results) > 0 && len(failedIndexes) == len(results) {
-		return fe.failure(parent, 0, results[0])
+		return fe.failure(parent, 0, results[0], failedIndexes...)
 	}
 	builder := streams.Derive(parent).
 		WithMainPart(payload.NewList(parts)).

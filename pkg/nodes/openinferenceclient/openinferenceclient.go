@@ -380,14 +380,14 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 		// Build inference request from input
 		request, err := oic.buildInferRequest(msg)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), mappingErrorStatus(err)), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to build request: %w", oic.name, err), mappingErrorStatus(err)), false
 		}
 
 		// Build REST JSON request according to Open Inference REST spec
 		restReq := buildRESTRequestFromProto(request)
 		reqJSON, err := json.Marshal(restReq)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to marshal rest request: %w", err), 500), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to marshal rest request: %w", oic.name, err), 500), false
 		}
 
 		// Prepare URL
@@ -455,12 +455,12 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 				if status < 400 {
 					status = http.StatusBadGateway
 				}
-				return streams.NewErrorEventFrom(msg, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), status), false
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: rest inference returned status %d: %s", oic.name, resp.StatusCode, string(b)), status), false
 			}
 			body, restErr = io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if restErr != nil {
-				return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to read rest response: %w", restErr), http.StatusBadGateway), true
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to read rest response: %w", oic.name, restErr), http.StatusBadGateway), true
 			}
 			restStatusCode = resp.StatusCode
 			restErr = nil
@@ -473,7 +473,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 			if status == 0 {
 				status = transportErrorStatus(restErr)
 			}
-			return streams.NewErrorEventFrom(msg, restErr, status), true
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", oic.name, restErr), status), true
 		}
 
 		oic.getLogger().Debug("Read REST response body", slog.Int("body_bytes", len(body)))
@@ -481,7 +481,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 		// Unmarshal into REST response model
 		var restResp RESTInferResponse
 		if err := json.Unmarshal(body, &restResp); err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to unmarshal rest response: %w", err), 500), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to unmarshal rest response: %w", oic.name, err), 500), false
 		}
 
 		oic.getLogger().Debug("Unmarshalled REST response",
@@ -495,7 +495,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 		// Process response, forwarding the actual HTTP status code.
 		result, err := oic.processResponseFor(msg, rootContext, response, restStatusCode)
 		if err != nil {
-			return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), mappingErrorStatus(err)), false
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to process response: %w", oic.name, err), mappingErrorStatus(err)), false
 		}
 		// The result continues the processing of msg: same ID and origin.
 		return streams.Inherit(result, msg), false
@@ -508,7 +508,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 	// Build inference request from input
 	request, err := oic.buildInferRequest(msg)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to build request: %w", err), mappingErrorStatus(err)), false
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to build request: %w", oic.name, err), mappingErrorStatus(err)), false
 	}
 
 	oic.getLogger().Debug("Sending gRPC inference request",
@@ -550,7 +550,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 	}
 	if lastErr != nil {
 		status, serviceFailed := grpcErrorStatus(lastErr)
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("inference failed: %w", lastErr), status), serviceFailed
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: inference failed: %w", oic.name, lastErr), status), serviceFailed
 	}
 
 	oic.getLogger().Debug("Received gRPC inference response",
@@ -561,7 +561,7 @@ func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Eve
 	// Process response
 	result, err = oic.processResponseFor(msg, rootContext, response, 200)
 	if err != nil {
-		return streams.NewErrorEventFrom(msg, fmt.Errorf("failed to process response: %w", err), mappingErrorStatus(err)), false
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to process response: %w", oic.name, err), mappingErrorStatus(err)), false
 	}
 
 	// The result continues the processing of msg: same ID and origin.
@@ -584,28 +584,35 @@ func mappingErrorStatus(err error) int {
 // such, or the raw contents of the tensor with its number of elements: bytes
 // are the contents as they are; a flat list of values, or a single value, is
 // converted according to the data type of the tensor.
+//
+// A result that is not tensor data is an error of the expression (422), as an
+// expression that fails is: the event does not hold what the expression
+// expects.
 func tensorFromExpr(program *expr.Program, msg streams.Event, spec TensorSpec) (*payload.Tensor, []byte, int64, error) {
 	value, err := program.Eval(msg.GetContext(), expr.EventVars(msg))
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	wrong := func(err error) error {
+		return &expr.Error{Source: program.Source(), Err: err}
+	}
 	switch v := value.(type) {
 	case *payload.Tensor:
 		return v, nil, 0, nil
 	case *payload.Image:
-		return nil, nil, 0, errors.New("the result is an image; pixels(...) turns an image into a tensor")
+		return nil, nil, 0, wrong(errors.New("the result is an image; pixels(...) turns an image into a tensor"))
 	case streams.Part:
-		return nil, nil, 0, fmt.Errorf("the result is a part of type %q, not a tensor", v.ContentType())
+		return nil, nil, 0, wrong(fmt.Errorf("the result is a part of type %q, not a tensor", v.ContentType()))
 	case []byte:
 		return nil, v, computeElementCount(spec.DataType, len(v)), nil
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("the result cannot be encoded: %w", err)
+		return nil, nil, 0, wrong(fmt.Errorf("the result cannot be encoded: %w", err))
 	}
 	data, length, err := util.ConvertTensorData(encoded, spec.DataType)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("failed to convert tensor data: %w", err)
+		return nil, nil, 0, wrong(fmt.Errorf("failed to convert tensor data: %w", err))
 	}
 	return nil, data, length, nil
 }
@@ -1397,11 +1404,20 @@ func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx contex
 		if msg != nil {
 			responseEvent = streams.Inherit(document, msg)
 		}
-		body, contentType, err := oic.conf.outputExpr.EvalEvent(responseEvent)
+		result, err := oic.conf.outputExpr.EvalResult(responseEvent.GetContext(), expr.EventVars(responseEvent))
 		if err != nil {
 			return nil, fmt.Errorf("output_expr: %w", err)
 		}
-		builder := withTensors(streams.NewGenericEventBuilder(ctx)).WithBody(body).WithStatus(statusCode)
+		// A typed part (an output tensor, say) is passed on as it is, not
+		// serialized.
+		builder := withTensors(streams.NewGenericEventBuilder(ctx)).WithStatus(statusCode)
+		contentType := result.ContentType
+		if result.Part != nil {
+			builder.WithMainPart(result.Part)
+			contentType = result.Part.ContentType()
+		} else {
+			builder.WithBody(result.Body)
+		}
 		if contentType != "" {
 			builder.AddHeader("Content-Type", contentType)
 		}

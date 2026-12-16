@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 This list tracks the work that came out of the December 2026 implementation review. It is ordered by phase; each phase states when it is done. Tick an item when its change and its regression test are merged.
 
 - Status: Phases 0 to 4 are implemented, apart from the few items marked open below. Phase 5 is not started.
-- Checks: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...` must pass; CI runs both on every pull request.
+- Checks: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...` must pass, and `npm test` in `web/`; CI runs them on every pull request.
 
 ## Phase 0 — Safety net
 
@@ -17,7 +17,7 @@ Done when the suite is green under the race detector and every defect has a regr
 
 ### Tooling
 
-- [x] CI workflow running `gofmt`, `go vet` and `go test -race` (`.github/workflows/ci.yml`).
+- [x] CI workflow running `gofmt`, `go vet` and `go test -race` (`.github/workflows/ci.yml`), and the tests of the designer's validation (`npm test` in `web/`).
 - [x] Test that every documented kind is registered in the binary (`main_test.go`).
 - [x] One configuration entry point per plugin (`parseConfiguration`: strict decode, validation, defaults), used by both `Validate` and `Convert`. Done for the HTTP, WebSocket and MJPEG sources, the webhook, WebSocket and MJPEG sinks, and the HTTP, WebSocket and OpenInference nodes.
 - [x] The same entry point for the RTSP source and the file and folder sinks.

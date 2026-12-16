@@ -60,7 +60,8 @@ func (b *budget) chargeBytes(n int) error {
 
 // chargePart spends the units of a part in a result, from the size of its
 // serialized form: an image that has no serialized form yet counts one byte
-// per pixel, not to encode it only to know its size.
+// per pixel, and a tensor the size of its raw elements, not to encode either
+// only to know its size.
 func (b *budget) chargePart(part streams.Part) error {
 	switch p := part.(type) {
 	case *payload.List:
@@ -81,6 +82,8 @@ func (b *budget) chargePart(part streams.Part) error {
 			}
 			return b.chargeBytes(width * height)
 		}
+	case *payload.Tensor:
+		return b.chargeBytes(len(p.Data()))
 	}
 	data, err := part.Bytes()
 	if err != nil {
@@ -182,22 +185,29 @@ func resultPart(value ref.Val, b *budget) (streams.Part, bool, error) {
 	if part, ok := value.(partValue); ok {
 		return part.part, true, nil
 	}
-	// A list made only of parts is a list part: it stays typed, so that a
-	// later node can still work on its elements.
+	// A list made of parts is a list part: it stays typed, so that a later
+	// node can still work on its elements. It may also hold nulls, as the
+	// list a foreach gathers holds for its failed elements: a null is the
+	// JSON part the gather uses for them.
 	if list, ok := value.(traits.Lister); ok {
 		if _, isString := value.(types.String); isString {
 			return nil, false, nil
 		}
 		var items []streams.Part
+		parts := 0
 		it := list.Iterator()
 		for it.HasNext() == types.True {
-			element, isPart := it.Next().(partValue)
-			if !isPart {
+			switch element := it.Next().(type) {
+			case partValue:
+				items = append(items, element.part)
+				parts++
+			case types.Null:
+				items = append(items, payload.NewRaw([]byte("null"), payload.ContentTypeJSON))
+			default:
 				return nil, false, nil
 			}
-			items = append(items, element.part)
 		}
-		if len(items) > 0 {
+		if parts > 0 {
 			part := payload.NewList(items)
 			if err := b.chargePart(part); err != nil {
 				return nil, false, err

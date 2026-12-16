@@ -162,7 +162,7 @@ input:
     audio_processing_interval: 500
 ```
 
-Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. The frame of an H.264 stream travels through the graph decoded, as a [typed part](#images-audio-and-tensors): it becomes a JPEG only where one is needed (an HTTP service that receives it, a sink), and a frame that goes to a model as a tensor is never encoded. Audio events carry raw linear PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec: LPCM keeps the stream's sample size (16 bits in practice, 24 or 8 bits are handled too), and G.711 is expanded to 16-bit PCM. They have `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream. (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
+Video events carry the JPEG bytes in `GetBody()` with `Content-Type: image/jpeg` and an `X-Frame-Number` header. The frame of an H.264 stream travels through the graph decoded, as a [typed part](#images-audio-and-tensors): it becomes a JPEG only where one is needed (an HTTP service that receives it, a sink), and a frame that goes to a model as a tensor is never encoded. Audio events carry raw linear PCM in **little-endian** byte order in `GetBody()`, whatever the stream's codec: LPCM keeps the stream's sample size (16 bits in practice, 24 or 8 bits are handled too), and G.711 is expanded to 16-bit PCM. They have `Content-Type: audio/pcm`, `X-Audio-Byte-Order: little-endian`, and the headers `X-Audio-Codec` (`lpcm`, `g711-ulaw`, or `g711-alaw`), `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, and `X-Audio-Channels` set to the values reported by the stream, and `X-Audio-Sample-Format: int` (the samples are integers). (The content type is not `audio/L16`, which by definition is big-endian; earlier versions used that label, and G.711 audio came out big-endian while LPCM came out little-endian.)
 
 ## Sinks
 
@@ -493,18 +493,20 @@ For every event, the node evaluates `items` and sends each element through the b
 - it carries the **[named parts](#images-audio-and-tensors)** of the original event, so the body can still use them, plus a part named `foreach` that says where the element stands: `parts.foreach.index` (from 0) and `parts.foreach.count`;
 - its **ID** is the ID of the original event followed by `#` and the index of the element (`…-1f#2`). It is what services receive in `X-Event-Id`, and what matches every result to its element.
 
-When all the elements have been processed, the node emits **one event** whose content is the list of their results, in the order of the elements, whatever order they finished in. It continues the original event: same ID, origin and named parts. In expressions it is a list: `zip(parts.detections, body).map(p, merge(p[0], {"label": p[1].breed}))` puts the result of each crop back on its detection. A result with an image content type (the reply of a service that returns a picture) is an image in that list, for expressions (`body[0].width`), for media operations, and for a second foreach over it. Serialized, the list is a JSON array (results that are images are base64 strings).
+When all the elements have been processed, the node emits **one event** whose content is the list of their results, in the order of the elements, whatever order they finished in. It continues the original event: same ID, origin and named parts. In expressions it is a list: `zip(parts.detections, body).map(p, merge(p[0], {"label": p[1].breed}))` puts the result of each crop back on its detection. A result with an image content type (the reply of a service that returns a picture) is an image in that list, for expressions (`body[0].width`), for media operations, and for a second foreach over it, also when failed elements are `null` in the list (`on_error: partial`). Serialized, the list is a JSON array (results that are images are base64 strings).
 
 Because the node emits exactly one event for every event it receives, it can be used anywhere a service node can, including a graph that replies to its caller: one request, one reply.
 
 - **An empty list** gives an empty list (`[]`); the body is not run.
 - **`items` that is not a list**, or that cannot be evaluated, makes the event an error with status 422.
-- **An element that fails** (its processing ends in an event with status ≥ 400): with `fail_fast`, the event fails with the error of that element, as soon as it is known and without waiting for the others; the header `X-Foreach-Failed-Item` says which element it was. With `partial`, the failed elements are `null` in the list and the header `X-Foreach-Failed-Items` lists them; the event fails only if every element failed.
+- **An element that fails** (its processing ends in an event with status ≥ 400): with `fail_fast`, the event fails with the error of that element, as soon as it is known and without waiting for the others; the header `X-Foreach-Failed-Item` says which element it was. With `partial`, the failed elements are `null` in the list and the header `X-Foreach-Failed-Items` lists them; the event fails only if every element failed, with the error of the first element, and then carries both headers.
 - **Error events** from earlier nodes go around the node.
 
 The body may contain any node, including ensembles, switches and other foreach nodes, with two exceptions, both refused at start-up: a WebSocket service node, whose replies do not say which element they answer, and anything that may drop events (a [node queue](#node-queue) that drops, a media node with `vad`). Named parts set inside the body are not kept; the results are.
 
-The elements of one event are processed concurrently up to the `num_instances` of the nodes in the body, and share those workers with the elements of other events. The results of different events may leave the node in another order than the events arrived.
+The elements of one event are processed concurrently up to the `num_instances` of the nodes in the body, and share those workers with the elements of other events. The results of different events may leave the node in another order than the events arrived. In particular, an event that needs no work from the body (an empty list, `items` that fails, an error event from upstream) leaves at once, ahead of earlier events whose elements are still being processed.
+
+The node has no join timeout: the body cannot drop events, so every element is answered (a service that does not answer in time gives an error event for its element). Should a result be lost all the same, through a defect, its event is reported (502) only when the flow ends. Until then, a caller in HTTP request/reply mode gets 504 when its `process_timeout` expires, and a long-lived flow (a stream source) keeps the event waiting.
 
 ### Node queue
 
@@ -622,7 +624,7 @@ Integrates with Open Inference Protocol v2 servers (for example Triton Inference
 - `output_tensor_spec` ([]): list of output tensor specs
 - `params` (map): parameters sent to the model with every request. Values may be strings, booleans or numbers. The protocol has string, boolean and integer parameters only: whole numbers are sent as integers, fractional numbers as text (`0.75` becomes `"0.75"`). Other values (lists, maps) are rejected at start-up.
 - `input_templates` / `output_template`: optional templates for input/output transformation. A template for a tensor must produce a flat JSON array (or a single value) whose elements match the tensor's data type; anything else is an error.
-- `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, as a tensor (`pixels(body)`, `parts.features`), as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
+- `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, as a tensor (`pixels(body)`, `parts.features`), as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. A result that cannot be the data of the tensor (an image, text where numbers are expected) is an error of the expression: status 422. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
 
 **Tensors carried by the event.** An input that has neither a template nor an expression is taken from the event when the event carries a [tensor](#images-audio-and-tensors) for it: a named part with the name of the input, or the content of the event when that is a tensor (for the input of the same name, or for the only input of the model). Such a tensor is sent in its raw form, without passing through JSON. Its data type must be the one configured for the input. Its shape is sent as it is when it agrees with the configured shape (`-1` matches any size), with a leading `1` when the configured shape has one more dimension in front, and as the configured shape when that has no `-1` and holds the same number of elements.
 
@@ -744,15 +746,34 @@ Example: cut the detected objects out of a picture, bring them to one size and m
 
 The result, a tensor named `input__0` of shape `[N, 3, 224, 224]`, is the content of the event, and an [OpenInference node](#openinference-node) after it sends it to the model input of that name as it is.
 
+A picture with no detection gives no crops, and `to_tensor` refuses an empty batch (422), as most inference servers would. Route such events around the node with a [switch](#switch-node):
+
+```yaml
+- type: "switch"
+  nodes:
+    - type: "sequence"
+      when: 'size(body.detections.filter(d, d.score > 0.5)) > 0'
+      nodes:
+        - type: "service"
+          name: "crops-to-tensor"       # the node above
+          # ...
+    - type: "service"                   # default branch: nothing to classify
+      name: "no-detections"
+      config:
+        kind: "transform"
+        spec:
+          expr: '{"labels": []}'
+```
+
 ##### Image operations
 
-An image operation takes an image, or a list of images (it then works on each). Bytes that encode an image (JPEG, PNG) are decoded when an operation needs the pixels.
+An image operation takes an image, or a list of images (it then works on each). The exception is `crop`, which cuts boxes out of one image: a `crop` after a `crop` with `boxes` (directly or through operations that keep the list, such as `resize`) is refused at start-up. To cut the crops further, process them one by one in a [foreach node](#foreach-node). Bytes that encode an image (JPEG, PNG) are decoded when an operation needs the pixels.
 
 | Operation | Parameters | Result |
 |---|---|---|
 | `decode` | — | The image, decoded. Rarely needed: it reports bytes that are not an image here instead of at the first operation that needs the pixels. |
 | `encode` | `format`: `jpeg` (default) or `png`; `quality`: 1–100 for JPEG (default 80) | The image in that format |
-| `crop` | `box`, or `boxes`; `format`; `normalized` | With `box`, one image; with `boxes`, a list of images, one per box |
+| `crop` | `box`, or `boxes`; `format`; `normalized` | With `box`, one image; with `boxes`, a list of images, one per box. Takes one image, not a list |
 | `resize` | `width`, `height` (one may be omitted and then follows from the other); `mode`; `interpolation`: `bilinear` (default), `nearest`, `bicubic`; `pad_color`: `[r, g, b]` | The image at the new size |
 | `color` | `to`: `gray` or `rgb` | The image in gray, or in colour |
 | `blur` | `sigma` (pixels) or `kernel` (odd size, as in OpenCV); `regions`; `format`; `normalized` | The image with the regions (default: all of it) blurred |
@@ -779,13 +800,13 @@ Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which
 | `resample` | `rate`: the sample rate to produce, in Hz | The audio at that rate |
 | `pcm` | `format`: `s16` (16-bit integers) or `f32` (32-bit floats from −1 to 1); `channels`: `mono` | The audio in that sample format, or mixed down to one channel |
 | `pad_or_trim` | `seconds`, or `samples` | The audio at exactly that length: cut, or padded with silence |
-| `vad` | `threshold_db` (default −40); `min_speech_ms` (default 200); `frame_ms` (default 20) | The audio as it is, **or nothing**: audio with less speech than `min_speech_ms` is dropped |
-| `wav` | — | The audio as a WAV file (bytes), for a service that expects one |
+| `vad` | `threshold_db` (default −40); `min_speech_ms` (default 200); `frame_ms` (default 20) | The audio as it is, **or nothing**: audio with less speech than `min_speech_ms`, or with no speech at all, is dropped |
+| `wav` | — | The audio as a WAV file (bytes), for a service that expects one. No operation takes a WAV file: `wav` comes last |
 | `to_tensor` | `name`; `dtype`: `FP32` (default; samples from −1 to 1) or `INT16` | A tensor of shape `[frames]`, or `[frames, channels]` |
 
 - **`resample`** uses a polyphase filter and gives the result of `scipy.signal.resample_poly`. Every event is resampled on its own, with silence assumed before and after it.
-- **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`) or an ensemble branch that contains one.
-- When the result is audio, the `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth` and `X-Audio-Channels` headers of the event follow it.
+- **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Audio without a single speech frame is always dropped: `min_speech_ms: 0` passes any audio with some speech in it. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`) or an ensemble branch that contains one.
+- The `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, `X-Audio-Sample-Format` (`int` or `float`) and `X-Audio-Channels` headers of the event describe the last audio of the operations, also when the result is no longer audio: after `resample` then `wav` or `to_tensor`, they give the new sample rate.
 
 ```yaml
 - type: "service"
@@ -856,6 +877,8 @@ Where an expression produces a body, the result decides the content type:
 
 Bytes inside a map or list are encoded as base64 strings, and so are images and audio buffers; a tensor inside a map or list is its JSON object.
 
+A result that is a typed part as a whole (an image, a tensor, a list of them) becomes the content of the event as it is, wherever an expression produces the content: the `transform` node, `output_expr` of the HTTP, WebSocket and OpenInference nodes, and `merge_mode: expr`. It is serialized only when something needs its bytes, so an output tensor that goes on to another model is never encoded as JSON.
+
 ### Images, audio and tensors
 
 Besides JSON, text and bytes, an event can carry **typed parts**: an image, an audio buffer or a tensor. A part keeps the form it was given and converts on demand, once: a video frame from an H.264 stream is encoded as a JPEG only when something needs its bytes, a JPEG is decoded only when something needs its pixels.
@@ -876,12 +899,14 @@ An expression does not look inside a part. It reads its properties, converts it,
 
 `pixels` also accepts bytes. A `body` with an image content type is an image whatever its source, so `{"image_b64": body}` wraps a picture in JSON and `body.width > 1000` tests its size without decoding it (only the header is read).
 
-**Size limit.** Decoding an image allocates the memory its header declares, so a few bytes could claim a huge picture. An image whose width times height is above the limit is refused with status 422 before anything is allocated, wherever it is decoded (a media node, `pixels`). Reading its size (`body.width`) is still allowed. The limit is 50,000,000 pixels by default, and is set for the whole graph:
+**Size limit.** Decoding an image allocates the memory its header declares, so a few bytes could claim a huge picture. An image whose width times height is above the limit is refused with status 422 before anything is allocated, wherever it is decoded (a media node, `pixels`). Reading its size (`body.width`) is still allowed. The limit is 25,000,000 pixels (25 megapixels, enough for a 6K frame) by default, and is set for the whole graph:
 
 ```yaml
 media:
-  max_image_pixels: 100000000
+  max_image_pixels: 40000000            # 8K frames (7680 x 4320 is 33 megapixels)
 ```
+
+The limit counts pixels, not bytes. A decoded image takes, per pixel: 1.5 to 3 bytes for a colour JPEG (1 for a gray one), 4 bytes for an 8-bit colour PNG and 8 for a 16-bit one. At the default limit that is up to about 75 MB for a JPEG and 200 MB for a 16-bit PNG. Operations that work on a copy need more: 4 bytes per pixel for `blur`, `pixelate` and `draw_boxes`, 3 for the tensor of `pixels` (100 MB and 75 MB at the default). Every worker of a node (`num_instances`) can hold one image at a time, so size the memory of the container by the largest image times the workers that decode it.
 
 **Named parts.** An event has its content (`body`) and any number of named parts next to it (`parts`). A node replaces the content of the events it processes, but the named parts **travel with the event** from node to node, like its ID and origin. This is how a later node can still use the picture an earlier node sent to a detector, without the detector having to return it:
 
@@ -1278,6 +1303,8 @@ What happens next depends on the execution mode:
   - A node whose [circuit breaker](#circuit-breaker) is open reports status 503 without calling its service.
   - WebSocket source: the client receives a text message `{"status": <code>, "error": <message or the service's JSON error>}`.
 
+The message of an error raised by Service Graph names the node that raised it: by its `name`, or, for a node without one, by the label logs and metrics use (its kind and position, such as `switch-1` or `ensemble-3`).
+
 ## Configuration YAML Structure
 
 The configuration is defined in YAML format with the following structure:
@@ -1297,7 +1324,7 @@ expressions:    # Optional settings of the graph's expressions
   cost_limit: int  # Cost one expression may reach for one event (default 1000000)
 
 media:          # Optional settings of the processing of images
-  max_image_pixels: int  # Width x height above which an image is refused (default 50000000)
+  max_image_pixels: int  # Width x height above which an image is refused (default 25000000)
 
 output:         # Optional output sink
   kind: string  # Sink type

@@ -5,13 +5,18 @@
 package httpclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -114,6 +119,22 @@ func TestOutputExpr_UndeclaredJSON(t *testing.T) {
 	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
 	assert.JSONEq(t, `{"n": 3}`, string(out.GetBody()))
 	assert.Equal(t, "application/json", out.GetContentType())
+}
+
+// A part that is the whole result of output_expr is passed on as it is, not
+// serialized: the image a service returns inside JSON stays an image.
+func TestOutputExpr_PartIsPassedOn(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 3, 2))))
+	reply := `{"img": "` + base64.StdEncoding.EncodeToString(encoded.Bytes()) + `"}`
+	hc, _, _ := exprClient(t, map[string]any{"output_expr": `image(base64.decode(body.img))`}, reply, "application/json")
+	out, _ := hc.call(jsonRequest(t, `{}`))
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	img, ok := streams.MainPart(out).(*payload.Image)
+	require.True(t, ok, "expected the image itself, got %T", streams.MainPart(out))
+	assert.Equal(t, "image/png", img.ContentType())
+	assert.Equal(t, "image/png", out.GetContentType())
+	assert.Equal(t, encoded.Bytes(), out.GetBody())
 }
 
 func TestExpr_FailuresAreUnprocessable(t *testing.T) {

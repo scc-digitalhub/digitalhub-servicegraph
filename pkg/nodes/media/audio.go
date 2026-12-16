@@ -20,7 +20,7 @@ func init() {
 	register("resample", opSpec{accepts: audioKinds, produces: audioKind, build: buildResample})
 	register("pad_or_trim", opSpec{accepts: audioKinds, produces: audioKind, build: buildPadOrTrim})
 	register("vad", opSpec{accepts: audioKinds, produces: audioKind, drops: true, build: buildVAD})
-	register("wav", opSpec{accepts: audioKinds, produces: bytesKind, build: buildWAV})
+	register("wav", opSpec{accepts: audioKinds, produces: wavKind, build: buildWAV})
 }
 
 // asAudio returns a value as audio.

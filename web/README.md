@@ -50,6 +50,16 @@ npm run build
 
 The built files will be in the `dist` directory.
 
+### Test
+
+Run the tests of the validation (`src/validate.js`):
+
+```bash
+npm test
+```
+
+They check that the designer refuses what the application refuses at start-up, and accepts what it accepts. The script bundles `src/validate.js` with esbuild (installed with Vite) into `node_modules/.cache`, then runs `test/` with the test runner built into Node.js. The list of media operations is checked against the Go catalog by a Go test (`go test ./pkg/nodes/media`).
+
 ## Usage
 
 ### Creating a Service Graph
@@ -103,7 +113,7 @@ web/
 │   │   ├── GraphCanvas.jsx       # Main graph visualization
 │   │   ├── SourcePanel.jsx       # Input source configuration
 │   │   ├── SinkPanel.jsx         # Outputs and error sink
-│   │   ├── SettingsPanel.jsx     # Graph-wide settings (expressions)
+│   │   ├── SettingsPanel.jsx     # Graph-wide settings (expressions, images)
 │   │   ├── ConfigDialog.jsx      # Configuration modal
 │   │   └── forms/
 │   │       ├── InputConfigForm.jsx
@@ -120,6 +130,8 @@ web/
 │   ├── App.css                   # App styles
 │   ├── main.jsx                  # Entry point
 │   └── index.css                 # Global styles
+├── test/
+│   └── validate.test.mjs         # Tests of the validation (npm test)
 ├── index.html
 ├── package.json
 └── vite.config.js

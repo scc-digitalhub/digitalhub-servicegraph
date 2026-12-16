@@ -118,7 +118,10 @@ func TestConfiguration(t *testing.T) {
 		{"an element that is neither", `ops: [42]`, "a name or a map"},
 		{"image operation after a tensor", `ops: [{to_tensor: {}}, {crop: {box: [0, 0, 1, 1]}}]`, "crop cannot follow to_tensor, which produces a tensor"},
 		{"audio operation after an image one", `ops: [decode, {resample: {rate: 16000}}]`, "resample cannot follow decode, which produces an image"},
-		{"image operation after wav", `ops: [wav, decode]`, ""},
+		{"image operation after wav", `ops: [wav, decode]`, "decode cannot follow wav, which produces WAV bytes"},
+		{"tensor after wav", `ops: [wav, to_tensor]`, "to_tensor cannot follow wav"},
+		{"crop of a list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {crop: {box: [0, 0, 1, 1]}}]`, "crop cannot follow crop, which produces a list of images"},
+		{"crop of a resized list", `ops: [{crop: {boxes: [[0, 0, 1, 1]]}}, {resize: {width: 2, height: 2}}, {crop: {boxes: [[0, 0, 1, 1]]}}]`, "crop cannot follow resize, which produces a list of images"},
 		{"from_tensor on an image", `ops: [decode, {from_tensor: {}}]`, "from_tensor cannot follow decode"},
 		{"crop without a box", `ops: [{crop: {}}]`, "requires a box or boxes"},
 		{"crop with both", `ops: [{crop: {box: [0, 0, 1, 1], boxes: [[0, 0, 1, 1]]}}]`, "requires a box or boxes"},
@@ -156,11 +159,6 @@ func TestConfiguration(t *testing.T) {
 			spec := map[string]any{}
 			require.NoError(t, yaml.Unmarshal([]byte(tt.spec), &spec))
 			err := processor.Validate(&model.NodeConfig{Kind: Kind, Spec: spec})
-			if tt.want == "" {
-				// wav produces bytes, which decode accepts: valid when loaded.
-				require.NoError(t, err)
-				return
-			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
 		})
@@ -268,8 +266,14 @@ output_part: crops
 	assert.Contains(t, string(out.GetBody()), "ops[0] (crop): boxes: expression failed: no such key: faces")
 	out = run(t, `{input: parts.image, ops: [{crop: {boxes: "body.detections"}}]}`, ev)
 	assert.Contains(t, string(out.GetBody()), "boxes: box 0: a box given as a map has the keys")
-	out = run(t, `{input: parts.image, ops: [{crop: {boxes: "body.detections.map(d, d.box)"}}, {crop: {box: [0, 0, 1, 1]}}]}`, ev)
-	assert.Contains(t, string(out.GetBody()), "ops[1] (crop): expected an image, got a list of 3")
+	// A crop of a list is refused at start-up (see TestConfiguration); a
+	// list known only when the event arrives fails the event.
+	listEvent, err := streams.NewGenericEventBuilder(context.Background()).
+		WithMainPart(payload.NewList([]streams.Part{payload.ImageOf(pictureEvent(t, 4, 4))})).Build()
+	require.NoError(t, err)
+	out = run(t, `{ops: [{crop: {box: [0, 0, 1, 1]}}]}`, listEvent)
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "ops[0] (crop): expected an image, got a list of 1")
 	out = run(t, `{input: parts.nope, ops: [decode]}`, ev)
 	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
 	assert.Contains(t, string(out.GetBody()), "input: expression failed: no such key: nope")
@@ -558,6 +562,7 @@ func TestPCMFormats(t *testing.T) {
 	assert.True(t, float.IsFloat())
 	assert.Equal(t, 2, float.Channels())
 	assert.Equal(t, "32", out.GetHeader("X-Audio-Bit-Depth"))
+	assert.Equal(t, "float", out.GetHeader("X-Audio-Sample-Format"), "f32 and s32 are told apart")
 	data, _ = float.Bytes()
 	assert.Equal(t, []float32{0.5, 0, -0.5, 0}, floats(data))
 
@@ -705,6 +710,43 @@ func TestRawImagePartIsAnImage(t *testing.T) {
 	_, decoded := mustImage(t, streams.MainPart(out))
 	assert.Equal(t, image.Rect(0, 0, 3, 2), decoded.Bounds())
 	assert.True(t, payload.ImageOf(ev).IsDecoded(), "the image of the event was decoded, not a copy")
+}
+
+// The X-Audio-* headers describe the last audio the result derives from,
+// also when the result is no longer audio: after resample then wav or
+// to_tensor they give the new rate, not the rate of the input.
+func TestAudioHeadersFollowTheLastAudio(t *testing.T) {
+	ev := audioEvent(t, tone(8000, 0.5, 0.5))
+	for _, ops := range []string{
+		`ops: [{resample: {rate: 16000}}, wav]`,
+		`ops: [{resample: {rate: 16000}}, {to_tensor: {}}]`,
+		`ops: [{resample: {rate: 16000}}, {pcm: {format: f32}}, wav]`,
+	} {
+		out := run(t, ops, ev)
+		require.Equal(t, 200, out.GetStatus(), "%s: %s", ops, out.GetBody())
+		assert.Equal(t, "16000", out.GetHeader("X-Audio-Sample-Rate"), ops)
+		assert.Equal(t, "1", out.GetHeader("X-Audio-Channels"), ops)
+	}
+	out := run(t, `ops: [{resample: {rate: 16000}}, {pcm: {format: f32}}, wav]`, ev)
+	assert.Equal(t, "32", out.GetHeader("X-Audio-Bit-Depth"))
+	assert.Equal(t, "float", out.GetHeader("X-Audio-Sample-Format"))
+	out = run(t, `ops: [{resample: {rate: 16000}}, wav]`, ev)
+	assert.Equal(t, "16", out.GetHeader("X-Audio-Bit-Depth"))
+	assert.Equal(t, "int", out.GetHeader("X-Audio-Sample-Format"))
+
+	// A result that does not derive from audio leaves them alone.
+	picture := pictureEvent(t, 4, 4)
+	out = run(t, `ops: [{resize: {width: 2, height: 2}}]`, picture)
+	assert.Empty(t, out.GetHeader("X-Audio-Sample-Rate"))
+}
+
+// A frame without detections gives no crops: to_tensor refuses an empty
+// batch with 422, and says how to route such events.
+func TestToTensorOfNoCrops(t *testing.T) {
+	out := run(t, `ops: [{crop: {boxes: []}}, {resize: {width: 2, height: 2}}, {to_tensor: {}}]`, pictureEvent(t, 4, 4))
+	assert.Equal(t, http.StatusUnprocessableEntity, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "ops[2] (to_tensor): the list of images is empty")
+	assert.Contains(t, string(out.GetBody()), "a switch in front of the node")
 }
 
 // A node keeps working after an operation panics, and reports the event.

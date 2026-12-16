@@ -85,7 +85,8 @@ func TestInputExprs_FailureIsUnprocessable(t *testing.T) {
 	assert.Contains(t, err.Error(), "input expression 'scores'")
 	assert.Equal(t, http.StatusUnprocessableEntity, mappingErrorStatus(err))
 
-	// A result that is not tensor data is the node's failure to convert it.
+	// A result that is not tensor data is an error of the expression, as an
+	// expression that fails is: 422, and the message names the expression.
 	conf, err = parseConfiguration(exprSpec(map[string]any{
 		"input_exprs": []any{map[string]any{"name": "scores", "expr": `["a", "b"]`}},
 	}))
@@ -94,6 +95,8 @@ func TestInputExprs_FailureIsUnprocessable(t *testing.T) {
 	_, err = oic.buildInferRequest(ev)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to convert tensor data")
+	assert.Contains(t, err.Error(), `(expression: ["a", "b"])`)
+	assert.Equal(t, http.StatusUnprocessableEntity, mappingErrorStatus(err))
 }
 
 func TestOutputExpr(t *testing.T) {

@@ -311,6 +311,9 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 	delete(headers, "Transfer-Encoding")
 
 	body := resp.Body
+	// part is the result of the output expression when it is a typed part
+	// (an image, a tensor): it is passed on as it is, not serialized.
+	var part streams.Part
 	// The output expression or template describes the shape of a successful
 	// response; error responses are passed on untouched so the upstream
 	// status and error payload reach the caller / error sink.
@@ -323,10 +326,15 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
 		}
-		var contentType string
-		body, contentType, err = hc.conf.outExpr.EvalEvent(response)
+		result, err := hc.conf.outExpr.EvalResult(response.GetContext(), expr.EventVars(response))
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: output_expr: %w", hc.name, err), expr.Status(err)), false
+		}
+		contentType := result.ContentType
+		body = result.Body
+		if result.Part != nil {
+			part = result.Part
+			contentType = part.ContentType()
 		}
 		if contentType != "" {
 			util.SetHeader(headers, "Content-Type", contentType)
@@ -339,8 +347,13 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 	}
 
 	// The result continues the processing of msg: same ID and origin.
-	built, err := streams.Derive(msg).
-		WithBody(body).
+	builder := streams.Derive(msg)
+	if part != nil {
+		builder.WithMainPart(part)
+	} else {
+		builder.WithBody(body)
+	}
+	built, err := builder.
 		WithURL(req.GetURL()).
 		WithMethod(req.GetMethod()).
 		WithHeaders(headers).
@@ -350,7 +363,10 @@ func (hc *HttpClient) call(msg streams.Event) (result streams.Event, serviceFail
 		return streams.NewErrorEventFrom(msg, err, http.StatusInternalServerError), false
 	}
 
-	util.AddResponseToSpan(childCtx, built.GetBody(), built.GetContentType())
+	if util.TraceBodiesEnabled() {
+		// Only then: the body of a typed part is serialized to be recorded.
+		util.AddResponseToSpan(childCtx, built.GetBody(), built.GetContentType())
+	}
 
 	return built, resp.StatusCode >= 500
 }

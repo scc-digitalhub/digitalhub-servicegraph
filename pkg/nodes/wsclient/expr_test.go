@@ -5,7 +5,11 @@
 package wsclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +17,9 @@ import (
 	"time"
 
 	ws "github.com/gorilla/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,6 +168,40 @@ func TestOutputTemplate_Failure(t *testing.T) {
 	out := receive(t, client)
 	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
 	assert.Equal(t, "short", string(out.GetBody()))
+}
+
+// The errors of the node name it, and a part that is the whole result of
+// output_expr (an image the service sent inside JSON) is passed on as it is.
+func TestOutputExpr_NamedNodeAndParts(t *testing.T) {
+	spec := map[string]any{
+		"url":         echoServer(t),
+		"msg_type":    ws.TextMessage,
+		"output_expr": `image(base64.decode(body.echo.img))`,
+	}
+	flow, err := (&WSProcessor{}).Convert(&model.NodeConfig{Kind: "websocket", Spec: spec, NodeName: "chat"})
+	require.NoError(t, err)
+	client := flow.(*WebSocketClient)
+	defer close(client.In())
+
+	var encoded bytes.Buffer
+	require.NoError(t, png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 3, 2))))
+	for _, body := range []string{`{"img": "` + base64.StdEncoding.EncodeToString(encoded.Bytes()) + `"}`, `{"other": 1}`} {
+		in, err := streams.NewGenericEvent(context.Background(), []byte(body), "", "",
+			map[string]string{"Content-Type": "application/json"}, nil, 200)
+		require.NoError(t, err)
+		client.In() <- in
+	}
+
+	out := receive(t, client)
+	require.Equal(t, 200, out.GetStatus(), string(out.GetBody()))
+	img, ok := streams.MainPart(out).(*payload.Image)
+	require.True(t, ok, "expected the image itself, got %T", streams.MainPart(out))
+	assert.Equal(t, "image/png", img.ContentType())
+	assert.Equal(t, "image/png", out.GetContentType())
+
+	failed := receive(t, client)
+	assert.Equal(t, http.StatusUnprocessableEntity, failed.GetStatus())
+	assert.Contains(t, string(failed.GetBody()), `node \"chat\": output_expr`)
 }
 
 func TestExpr_Configuration(t *testing.T) {

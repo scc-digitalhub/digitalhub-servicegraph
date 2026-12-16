@@ -60,6 +60,8 @@ type EnsembleSpec struct {
 	// results of one event; when it expires the missing branches count as
 	// failed. 0 (default) waits without a time limit.
 	JoinTimeoutMs int `json:"join_timeout_ms,omitempty"`
+	// Name is the label of the node, which the errors of the merge name.
+	Name string `json:"-"`
 	// MaxPending bounds the number of events waiting for branch results
 	// (default 1024). When it is exceeded the oldest waiting event is resolved
 	// as if its join timeout had expired, so a branch that loses events cannot
@@ -124,9 +126,9 @@ func ParseEnsembleSpec(spec map[string]any) (*EnsembleSpec, error) {
 // MergeFunction returns the merge function for the spec's merge mode.
 func (s *EnsembleSpec) MergeFunction() func([]any) streams.Event {
 	if s.mergeProgram != nil {
-		return failFastMerge(exprMerge(s.mergeProgram))
+		return failFastMerge(exprMerge(s.mergeProgram, s.Name))
 	}
-	return MergeFunctionFromSpec(map[string]any{"merge_mode": s.MergeMode, "template": s.Template, "expr": s.Expr})
+	return MergeFunctionFromSpec(map[string]any{"merge_mode": s.MergeMode, "template": s.Template, "expr": s.Expr, "name": s.Name})
 }
 
 // Ensemble sends every element of a stream to a fixed number of branches and

@@ -268,6 +268,46 @@ func TestForEach_ImageBodiesAreGatheredAsImages(t *testing.T) {
 	}
 }
 
+// With on_error: partial, the gathered list holds images and a null for the
+// failed element. It stays a list of images: a second foreach over it gives
+// its body images, and the null as JSON.
+func TestForEach_PartialListKeepsItsImages(t *testing.T) {
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 5, 3))); err != nil {
+		t.Fatal(err)
+	}
+	parent := jsonEvent(`{"sizes": [1, 2, 3]}`)
+	results := runForEach(t, map[string]any{"items": "body.sizes", "on_error": "partial"}, 3, []any{parent}, func(in streams.Event) streams.Event {
+		if string(in.GetBody()) == "2" {
+			return streams.NewErrorEventFrom(in, fmt.Errorf("no picture"), 502)
+		}
+		out, _ := streams.Derive(in).WithBody(encoded.Bytes()).
+			WithHeaders(map[string]string{"Content-Type": "image/png"}).WithStatus(200).Build()
+		return out
+	})
+	if len(results) != 1 || streams.IsError(results[0]) {
+		t.Fatalf("expected one gathered event, got %d (%s)", len(results), results[0].GetBody())
+	}
+	if got := results[0].GetHeaders()[flow.FailedItemsHeader]; got != "1" {
+		t.Fatalf("failed items: %q", got)
+	}
+
+	widths := runForEach(t, map[string]any{"items": "body"}, 3, []any{results[0]}, func(in streams.Event) streams.Event {
+		width, err := expr.Compile(`{"width": type(body) == null_type ? null : body.width}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := width.EvalEvent(in)
+		if err != nil {
+			return streams.NewErrorEventFrom(in, err, 422)
+		}
+		return reply(in, string(body), 200)
+	})
+	if len(widths) != 1 || string(widths[0].GetBody()) != `[{"width":5},{"width":null},{"width":5}]` {
+		t.Fatalf("second foreach: %d results, %s", len(widths), widths[0].GetBody())
+	}
+}
+
 func TestForEach_EdgeCases(t *testing.T) {
 	never := func(in streams.Event) streams.Event {
 		t.Errorf("the body must not be called (got %s)", in.GetBody())
@@ -377,6 +417,11 @@ func TestForEach_Partial(t *testing.T) {
 		case allBad.GetID():
 			if result.GetStatus() != 418 || result.GetHeader(flow.FailedItemHeader) != "0" {
 				t.Fatalf("got %d %s (%q)", result.GetStatus(), result.GetBody(), result.GetHeader(flow.FailedItemHeader))
+			}
+			// The error is that of the first element, and the header lists
+			// every element that failed, as it does when some succeeded.
+			if result.GetHeader(flow.FailedItemsHeader) != "0,1" {
+				t.Fatalf("failed items when all failed: %q", result.GetHeader(flow.FailedItemsHeader))
 			}
 		}
 	}

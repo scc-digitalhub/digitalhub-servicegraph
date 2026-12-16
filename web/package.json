@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "eslint . --ext js,jsx --report-unused-disable-directives --max-warnings 0"
+    "lint": "eslint . --ext js,jsx --report-unused-disable-directives --max-warnings 0",
+    "test": "esbuild src/validate.js --bundle --format=esm --platform=node --log-level=warning --outfile=node_modules/.cache/servicegraph-test/validate.mjs && node --test test/"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

@@ -499,7 +499,7 @@ func TestImage_DecompressionBombIsRefused(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrImageTooLarge)
-	assert.Contains(t, err.Error(), "8000x8000 is 64000000 pixels, more than the limit of 50000000")
+	assert.Contains(t, err.Error(), "8000x8000 is 64000000 pixels, more than the limit of 25000000")
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "nothing the size of the image is allocated")
 	_, err = img.Pixels(RGB)
 	assert.ErrorIs(t, err, ErrImageTooLarge)

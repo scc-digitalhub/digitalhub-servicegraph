@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"image"
 	"math"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -162,6 +163,7 @@ func TestInputExprs_Tensors(t *testing.T) {
 	_, err = oic.buildInferRequest(ev)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pixels(...) turns an image into a tensor")
+	assert.Equal(t, http.StatusUnprocessableEntity, mappingErrorStatus(err))
 }
 
 // The output tensors of a response travel with the result as named parts,

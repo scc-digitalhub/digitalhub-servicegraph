@@ -42,6 +42,31 @@ jobs:
       - name: Test (race detector)
         run: go test -race -count=1 ./...
 
+  # The graph designer (web/): the tests of its validation, which must agree
+  # with the start-up checks of the application.
+  test-web:
+    name: Test (web designer)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # package-lock.json is not committed (web/.gitignore), so npm ci and
+      # the lockfile-keyed npm cache of setup-node are not available.
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Test
+        run: npm test
+
   # The media variant: the same checks with the build tags that link
   # libjpeg-turbo and OpenH264 (see Dockerfile.media).
   test-media:

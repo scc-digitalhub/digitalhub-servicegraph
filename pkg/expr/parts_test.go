@@ -16,6 +16,7 @@ import (
 	"image/png"
 	"math"
 	"net/http"
+	"runtime"
 	"testing"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -345,4 +346,57 @@ func TestCostLimitBoundsAListOfParts(t *testing.T) {
 	result, err := program.EvalResult(context.Background(), EventVars(ev))
 	require.NoError(t, err)
 	assert.Equal(t, 2, result.Part.(*payload.List).Len())
+}
+
+// A list of parts may hold nulls (the failed elements of a foreach gathered
+// with on_error: partial): it stays a list part, the nulls as JSON null.
+func TestListOfPartsWithNullsStaysTyped(t *testing.T) {
+	ev, frame := frameEvent(t, 8, 8)
+	program, err := Compile(`[body, null, body]`)
+	require.NoError(t, err)
+	result, err := program.EvalResult(context.Background(), EventVars(ev))
+	require.NoError(t, err)
+	list, ok := result.Part.(*payload.List)
+	require.True(t, ok, "expected a list part, got %T", result.Part)
+	require.Equal(t, 3, list.Len())
+	assert.Same(t, frame, list.Items()[0])
+	null, _ := list.Items()[1].Bytes()
+	assert.Equal(t, "null", string(null))
+
+	// Only nulls, or values that are not parts, are JSON as before.
+	for _, source := range []string{`[null, null]`, `[body, 1]`} {
+		program, err := Compile(source)
+		require.NoError(t, err)
+		result, err := program.EvalResult(context.Background(), EventVars(ev))
+		require.NoError(t, err)
+		assert.Nil(t, result.Part, source)
+		assert.Equal(t, ContentTypeJSON, result.ContentType, source)
+	}
+}
+
+// Pricing a list of tensors does not encode them as JSON: a tensor is charged
+// by the size of its raw elements.
+func TestCostOfTensorsDoesNotEncodeThem(t *testing.T) {
+	tensor, err := payload.NewTensor("scores", "UINT8", []int64{4_000_000}, make([]byte, 4_000_000))
+	require.NoError(t, err)
+	ev, err := streams.NewGenericEventBuilder(context.Background()).WithBody([]byte(`{}`)).
+		AddHeader("Content-Type", ContentTypeJSON).AddPart("scores", tensor).Build()
+	require.NoError(t, err)
+	program, err := Compile(`[parts.scores, parts.scores]`)
+	require.NoError(t, err)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result, err := program.EvalResult(context.Background(), EventVars(ev))
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Part.(*payload.List).Len())
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "the tensors are not encoded as JSON to be priced")
+
+	// The charge still bounds the result: 4 MB of raw elements is 40,000
+	// units, so 30 copies exceed a limit of 1,000,000.
+	program, err = Compile(`lists.range(30).map(i, parts.scores)`)
+	require.NoError(t, err)
+	_, err = program.EvalResult(context.Background(), EventVars(ev))
+	require.ErrorContains(t, err, "the result is too large")
 }

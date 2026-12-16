@@ -84,7 +84,9 @@ func (e *RTSPAudioEvent) GetHeaders() map[string]string {
 		"X-Audio-Codec":       e.codec,
 		"X-Audio-Sample-Rate": fmt.Sprintf("%d", e.sampleRate),
 		"X-Audio-Bit-Depth":   fmt.Sprintf("%d", e.bitDepth),
-		"X-Audio-Channels":    fmt.Sprintf("%d", e.channels),
+		// The samples are always integers: see the media node's headers.
+		"X-Audio-Sample-Format": "int",
+		"X-Audio-Channels":      fmt.Sprintf("%d", e.channels),
 	}
 }
 

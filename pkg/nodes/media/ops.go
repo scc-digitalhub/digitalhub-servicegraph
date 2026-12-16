@@ -25,10 +25,14 @@ const (
 	// unknownKind: the content of the event, whose type depends on the event.
 	unknownKind kind = iota
 	bytesKind
-	// imageKind: an image or a list of images.
+	// imageKind: one image.
 	imageKind
+	// imageListKind: a list of images (the result of a crop with boxes).
+	imageListKind
 	audioKind
 	tensorKind
+	// wavKind: a WAV file, which no operation takes: wav comes last.
+	wavKind
 )
 
 func (k kind) String() string {
@@ -37,6 +41,10 @@ func (k kind) String() string {
 		return "bytes"
 	case imageKind:
 		return "an image"
+	case imageListKind:
+		return "a list of images"
+	case wavKind:
+		return "WAV bytes"
 	case audioKind:
 		return "audio"
 	case tensorKind:
@@ -75,6 +83,12 @@ type opSpec struct {
 	accepts []kind
 	// produces is the kind of value it produces.
 	produces kind
+	// producesFor, when set, gives the kind of value it produces from its
+	// parameters, in place of produces.
+	producesFor func(params map[string]any) kind
+	// mapsLists says the operation works on each image of a list and then
+	// produces a list: given imageListKind, it produces imageListKind.
+	mapsLists bool
 	// drops says the operation may drop events (see errDrop).
 	drops bool
 	// build creates the operation from its parameters.
@@ -133,14 +147,25 @@ func buildSteps(ops []any) ([]step, error) {
 			}
 		}
 		if !accepted {
-			return nil, fmt.Errorf("ops[%d]: %s cannot follow %s, which produces %s", i, name, previous, current)
+			hint := ""
+			if current == imageListKind {
+				hint = " (a foreach node processes the images of a list one by one)"
+			}
+			return nil, fmt.Errorf("ops[%d]: %s cannot follow %s, which produces %s%s", i, name, previous, current, hint)
 		}
 		apply, err := spec.build(params)
 		if err != nil {
 			return nil, fmt.Errorf("ops[%d] (%s): %w", i, name, err)
 		}
 		steps = append(steps, step{name: name, apply: apply, drops: spec.drops})
-		current, previous = spec.produces, name
+		next := spec.produces
+		if spec.producesFor != nil {
+			next = spec.producesFor(params)
+		}
+		if spec.mapsLists && current == imageListKind {
+			next = imageListKind
+		}
+		current, previous = next, name
 	}
 	return steps, nil
 }

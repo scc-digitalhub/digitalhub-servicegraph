@@ -23,15 +23,29 @@ import (
 )
 
 func init() {
-	imageKinds := []kind{unknownKind, bytesKind, imageKind}
-	register("decode", opSpec{accepts: imageKinds, produces: imageKind, build: buildDecode})
-	register("encode", opSpec{accepts: imageKinds, produces: imageKind, build: buildEncode})
-	register("color", opSpec{accepts: imageKinds, produces: imageKind, build: buildColor})
-	register("crop", opSpec{accepts: imageKinds, produces: imageKind, build: buildCrop})
-	register("resize", opSpec{accepts: imageKinds, produces: imageKind, build: buildResize})
-	register("blur", opSpec{accepts: imageKinds, produces: imageKind, build: buildBlur})
-	register("pixelate", opSpec{accepts: imageKinds, produces: imageKind, build: buildPixelate})
-	register("draw_boxes", opSpec{accepts: imageKinds, produces: imageKind, build: buildDrawBoxes})
+	// The image operations work on one image or on each image of a list,
+	// except crop, which cuts boxes out of one image.
+	imageKinds := []kind{unknownKind, bytesKind, imageKind, imageListKind}
+	mapped := func(build func(map[string]any) (operation, error)) opSpec {
+		return opSpec{accepts: imageKinds, produces: imageKind, mapsLists: true, build: build}
+	}
+	register("decode", mapped(buildDecode))
+	register("encode", mapped(buildEncode))
+	register("color", mapped(buildColor))
+	register("resize", mapped(buildResize))
+	register("blur", mapped(buildBlur))
+	register("pixelate", mapped(buildPixelate))
+	register("draw_boxes", mapped(buildDrawBoxes))
+	register("crop", opSpec{
+		accepts: []kind{unknownKind, bytesKind, imageKind},
+		producesFor: func(params map[string]any) kind {
+			if _, many := params["boxes"]; many {
+				return imageListKind
+			}
+			return imageKind
+		},
+		build: buildCrop,
+	})
 }
 
 // asImage returns a value as an image: an image part, or bytes that encode

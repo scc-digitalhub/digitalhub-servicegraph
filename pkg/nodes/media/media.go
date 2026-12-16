@@ -162,6 +162,9 @@ func (p *processor) process(msg streams.Event) (result streams.Event) {
 	if err != nil {
 		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: input: %w", p.name, err), status(err))
 	}
+	// lastAudio is the last audio the operations went through: the result
+	// derives from it, also when it is no longer audio (WAV bytes, a tensor).
+	lastAudio, _ := value.(*payload.Audio)
 	for i, s := range p.conf.steps {
 		value, err = s.apply(c, value)
 		if errors.Is(err, errDrop) {
@@ -170,8 +173,11 @@ func (p *processor) process(msg streams.Event) (result streams.Event) {
 		if err != nil {
 			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: ops[%d] (%s): %w", p.name, i, s.name, err), status(err))
 		}
+		if audio, ok := value.(*payload.Audio); ok {
+			lastAudio = audio
+		}
 	}
-	return p.output(msg, value)
+	return p.output(msg, value, lastAudio)
 }
 
 // status is the status of the error event for a failed operation: that of a
@@ -210,7 +216,7 @@ func (p *processor) input(c *call) (streams.Part, error) {
 
 // output builds the resulting event: the result as a named part next to the
 // unchanged content of msg, or as the new content.
-func (p *processor) output(msg streams.Event, value streams.Part) streams.Event {
+func (p *processor) output(msg streams.Event, value streams.Part, lastAudio *payload.Audio) streams.Event {
 	headers := msg.GetHeaders()
 	if headers == nil {
 		headers = map[string]string{}
@@ -228,11 +234,11 @@ func (p *processor) output(msg streams.Event, value streams.Part) streams.Event 
 		builder.WithMainPart(value)
 		util.SetHeader(headers, "Content-Type", value.ContentType())
 		// Audio says what it is in headers too (see the RTSP source): they
-		// must follow the audio when its format changes.
-		if audio, ok := value.(*payload.Audio); ok {
-			util.SetHeader(headers, "X-Audio-Sample-Rate", strconv.Itoa(audio.SampleRate()))
-			util.SetHeader(headers, "X-Audio-Bit-Depth", strconv.Itoa(audio.BitDepth()))
-			util.SetHeader(headers, "X-Audio-Channels", strconv.Itoa(audio.Channels()))
+		// follow the audio when its format changes, and describe the last
+		// audio the result derives from when it is no longer audio (WAV
+		// bytes, a tensor).
+		if lastAudio != nil {
+			setAudioHeaders(headers, lastAudio)
 		}
 	}
 	built, err := builder.
@@ -302,4 +308,24 @@ func (p *Processor) Validate(spec *model.NodeConfig) error {
 func (p *Processor) DropsEvents(spec *model.NodeConfig) bool {
 	conf, err := parseConfiguration(spec.Spec)
 	return err == nil && conf.drops()
+}
+
+// Sample formats of the X-Audio-Sample-Format header.
+const (
+	SampleFormatInt   = "int"
+	SampleFormatFloat = "float"
+)
+
+// setAudioHeaders sets the headers that describe audio: its sample rate, the
+// size of its samples, whether they are integers or floats, and its number of
+// channels.
+func setAudioHeaders(headers map[string]string, audio *payload.Audio) {
+	format := SampleFormatInt
+	if audio.IsFloat() {
+		format = SampleFormatFloat
+	}
+	util.SetHeader(headers, "X-Audio-Sample-Rate", strconv.Itoa(audio.SampleRate()))
+	util.SetHeader(headers, "X-Audio-Bit-Depth", strconv.Itoa(audio.BitDepth()))
+	util.SetHeader(headers, "X-Audio-Sample-Format", format)
+	util.SetHeader(headers, "X-Audio-Channels", strconv.Itoa(audio.Channels()))
 }

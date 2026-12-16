@@ -237,7 +237,8 @@ func Flatten[T any](parallelism int) streams.Flow {
 }
 
 // MergeFunctionFromSpec builds the ensemble merge function described by spec
-// ("merge_mode" and, for "concat_template", "template"; for "expr", "expr").
+// ("merge_mode" and, for "concat_template", "template"; for "expr", "expr";
+// optionally "name", the label of the node, which the errors name).
 // It returns nil when the merge mode is missing or unknown.
 //
 // The returned function fails fast: if any branch produced an error event
@@ -246,6 +247,7 @@ func Flatten[T any](parallelism int) streams.Flow {
 // successful output.
 func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
 	mode, _ := spec["merge_mode"].(string)
+	name, _ := spec["name"].(string)
 	var merge func([]any) streams.Event
 	switch strings.ToLower(mode) {
 	case "concat":
@@ -258,11 +260,11 @@ func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
 		merge = func(values []any) streams.Event {
 			ctx := contextOf(values)
 			if parseErr != nil {
-				return streams.NewErrorEvent(ctx, parseErr, 500)
+				return streams.NewErrorEvent(ctx, mergeFailure(name, parseErr), 500)
 			}
 			result, err := concatWithTemplate(values, tmpl)
 			if err != nil {
-				return streams.NewErrorEvent(ctx, fmt.Errorf("ensemble merge failed: %w", err), 500)
+				return streams.NewErrorEvent(ctx, mergeFailure(name, err), 500)
 			}
 			return result
 		}
@@ -274,10 +276,10 @@ func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
 		program, compileErr := expr.CompileMerge(source)
 		if compileErr != nil {
 			merge = func(values []any) streams.Event {
-				return streams.NewErrorEvent(contextOf(values), compileErr, 500)
+				return streams.NewErrorEvent(contextOf(values), mergeFailure(name, compileErr), 500)
 			}
 		} else {
-			merge = exprMerge(program)
+			merge = exprMerge(program, name)
 		}
 	default:
 		return nil
@@ -301,16 +303,34 @@ func failFastMerge(merge func([]any) streams.Event) func([]any) streams.Event {
 // exprMerge returns the merge function of the "expr" merge mode: the merged
 // body is the result of program over the branch results (see
 // expr.MergeVars). An expression that fails makes the merge an error event
-// (see expr.Status).
-func exprMerge(program *expr.Program) func([]any) streams.Event {
+// (see expr.Status). name is the label of the ensemble.
+func exprMerge(program *expr.Program, name string) func([]any) streams.Event {
 	return func(values []any) streams.Event {
 		ctx := contextOf(values)
-		body, contentType, err := program.EvalBody(ctx, expr.MergeVars(values))
+		result, err := program.EvalResult(ctx, expr.MergeVars(values))
 		if err != nil {
-			return streams.NewErrorEvent(ctx, fmt.Errorf("ensemble merge failed: %w", err), expr.Status(err))
+			return streams.NewErrorEvent(ctx, mergeFailure(name, err), expr.Status(err))
 		}
-		return newMergedEvent(ctx, body, contentType)
+		if result.Part != nil {
+			// A typed part (the image of a branch, say) is passed on as it
+			// is, not serialized.
+			merged, err := streams.NewGenericEventBuilder(ctx).WithMainPart(result.Part).
+				AddHeader("Content-Type", result.Part.ContentType()).WithStatus(200).Build()
+			if err != nil {
+				return streams.NewErrorEvent(ctx, mergeFailure(name, err), 500)
+			}
+			return merged
+		}
+		return newMergedEvent(ctx, result.Body, result.ContentType)
 	}
+}
+
+// mergeFailure returns err as the failure of the merge of the ensemble name.
+func mergeFailure(name string, err error) error {
+	if name == "" {
+		return fmt.Errorf("ensemble merge failed: %w", err)
+	}
+	return fmt.Errorf("ensemble %q: merge failed: %w", name, err)
 }
 
 // contextOf returns the context of the first event found in values.

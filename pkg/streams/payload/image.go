@@ -27,8 +27,11 @@ const DefaultJPEGQuality = 80
 const ContentTypeJPEG = "image/jpeg"
 
 // DefaultMaxImagePixels is the number of pixels (width times height) above
-// which an encoded image is not decoded.
-const DefaultMaxImagePixels int64 = 50_000_000
+// which an encoded image is not decoded: 25 megapixels, which admits a 6K
+// frame. A decoded image takes from 1 byte per pixel (gray) to 8 (a 16-bit
+// PNG), so up to 200 MB at this limit, and operations that copy it up to 4
+// bytes per pixel more.
+const DefaultMaxImagePixels int64 = 25_000_000
 
 // ErrImageTooLarge is the error of decoding an image whose header declares
 // more pixels than the limit (see SetMaxImagePixels).

@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	register("to_tensor", opSpec{accepts: []kind{unknownKind, bytesKind, imageKind, audioKind}, produces: tensorKind, build: buildToTensor})
+	register("to_tensor", opSpec{accepts: []kind{unknownKind, bytesKind, imageKind, imageListKind, audioKind}, produces: tensorKind, build: buildToTensor})
 	register("from_tensor", opSpec{accepts: []kind{unknownKind, tensorKind}, produces: imageKind, build: buildFromTensor})
 }
 
@@ -115,7 +115,10 @@ func buildToTensor(params map[string]any) (operation, error) {
 // imageTensor turns images of one size into one tensor.
 func imageTensor(images []*payload.Image, conf toTensorConf) (*payload.Tensor, error) {
 	if len(images) == 0 {
-		return nil, errors.New("there is no image to turn into a tensor")
+		// A batch of none is refused: most inference servers refuse it too.
+		// The graph routes such events elsewhere (see the README).
+		return nil, errors.New("the list of images is empty (a crop with no boxes, say), so there is nothing to turn into a tensor; " +
+			"a switch in front of the node can route events without boxes elsewhere")
 	}
 	dtype := conf.DType
 	if dtype == "" {

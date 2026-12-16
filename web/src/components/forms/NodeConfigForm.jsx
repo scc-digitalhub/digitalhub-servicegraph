@@ -62,7 +62,9 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [], ctx = {} }
 
   // ── Ensemble ──────────────────────────────────────────────────────────
   const renderEnsemble = () => {
-    const mode = spec.merge_mode || 'concat'
+    // The application lowercases the merge mode: a graph written with EXPR
+    // shows the expression field too.
+    const mode = (typeof spec.merge_mode === 'string' ? spec.merge_mode.toLowerCase() : spec.merge_mode) || 'concat'
     return (<>
       <SelectField label="Merge Mode" value={mode} field="merge_mode" errors={errors}
         options={[

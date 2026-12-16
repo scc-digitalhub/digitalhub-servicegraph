@@ -44,6 +44,17 @@ type Configuration struct {
 	outTemplateObj *template.Template
 	inExpr         *expr.Program
 	outExpr        *expr.Program
+	// name is the label of the node, which its errors name.
+	name string
+}
+
+// failure returns err as the failure of the node: its message names the node.
+func (c *Configuration) failure(err error) error {
+	name := c.name
+	if name == "" {
+		name = "websocket"
+	}
+	return fmt.Errorf("node %q: %w", name, err)
 }
 
 func NewConfiguration(url string, params, headers map[string]string, msgType int) *Configuration {

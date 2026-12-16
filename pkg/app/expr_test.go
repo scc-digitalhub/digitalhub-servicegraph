@@ -123,6 +123,24 @@ func TestSwitch_WhenFailureIsUnprocessable(t *testing.T) {
 	assert.Equal(t, "cats", r.body)
 }
 
+// A switch without a name is named by its label in errors, not as "".
+func TestSwitch_UnnamedSwitchIsNamedByItsLabel(t *testing.T) {
+	cats := namedService("cats", nil)
+	defer cats.Close()
+	dogs := namedService("dogs", nil)
+	defer dogs.Close()
+	flowYAML := "  type: switch\n  nodes:\n" + whenBranch("cats", cats.URL, `body.kind == "cat"`) +
+		whenBranch("dogs", dogs.URL, `has(body.kind) && body.kind == "dog"`)
+	port := startYAML(t, syncGraph(flowYAML))
+
+	r := postTo(t, port, `{"type": "cat"}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, `switch \"switch-1\": branch \"cats\": when`)
+	r = postTo(t, port, `{"kind": "bird"}`, jsonHeader)
+	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
+	assert.Contains(t, r.body, `switch \"switch-1\": the event matches no branch`)
+}
+
 func TestSwitch_WhenIsValidatedAtStartup(t *testing.T) {
 	service := func(condition, when string) model.Node {
 		return model.Node{Type: model.Service, Name: "b", Condition: condition, When: when,
@@ -200,7 +218,8 @@ func TestEnsemble_ExprMergeFailureIsUnprocessable(t *testing.T) {
 
 	r := postTo(t, port, `{}`, jsonHeader)
 	assert.Equal(t, http.StatusUnprocessableEntity, r.status)
-	assert.Contains(t, r.body, "ensemble merge failed")
+	// The message names the ensemble, by its label when it has no name.
+	assert.Contains(t, r.body, `ensemble \"ensemble-1\": merge failed`)
 	assert.Contains(t, r.body, "no such key: label")
 }
 

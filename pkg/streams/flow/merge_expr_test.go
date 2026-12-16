@@ -5,11 +5,16 @@
 package flow
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/png"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 func jsonResult(t *testing.T, body string) streams.Event {
@@ -69,5 +74,34 @@ func TestParseEnsembleSpec_Expr(t *testing.T) {
 		if _, err := ParseEnsembleSpec(bad); err == nil {
 			t.Errorf("%v must be rejected", bad)
 		}
+	}
+}
+
+// A part that is the whole result of the merge expression (the image one
+// branch returned) is passed on as it is, not serialized; the errors of the
+// merge name the ensemble.
+func TestExprMerge_PartsAndName(t *testing.T) {
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	picture, err := streams.NewGenericEvent(context.Background(), encoded.Bytes(), "", "", map[string]string{"Content-Type": "image/png"}, nil, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ParseEnsembleSpec(map[string]any{"merge_mode": "expr", "expr": `results[1].width > 0 ? results[1] : results[0]`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Name = "vote"
+	merged := spec.MergeFunction()([]any{jsonResult(t, `{}`), picture})
+	img, ok := streams.MainPart(merged).(*payload.Image)
+	if !ok || img.ContentType() != "image/png" || merged.GetContentType() != "image/png" {
+		t.Fatalf("expected the image of the branch, got %T (%s)", streams.MainPart(merged), merged.GetContentType())
+	}
+
+	failed := spec.MergeFunction()([]any{jsonResult(t, `{}`), jsonResult(t, `{}`)})
+	if failed.GetStatus() != http.StatusUnprocessableEntity || !strings.Contains(string(failed.GetBody()), `ensemble \"vote\": merge failed`) {
+		t.Fatalf("got %d %s", failed.GetStatus(), failed.GetBody())
 	}
 }
