@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Speech comes from Speaches; the chat model, which must support tools, from
+# Ollama. With Ollama installed on this machine:  docker compose up -d
+# To run Ollama in a container as well:           docker compose --profile ollama up -d
+
+services:
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    ports:
+      - "8000:8000"
+    volumes:
+      - speaches:/home/ubuntu/.cache/huggingface/hub
+
+  # Stands in for a home automation API.
+  home:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ./home.py:/workspace/home.py:ro
+    command: ["python", "home.py"]
+    environment:
+      - PORT=8097
+    ports:
+      - "8097:8097"
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  pull-model:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${TOOLS_MODEL:-qwen2.5:3b}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  speaches:
+  ollama:

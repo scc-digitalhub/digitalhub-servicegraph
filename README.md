@@ -90,7 +90,9 @@ Receives WebSocket messages and converts them into stream events.
 - `capacity` (int): Maximum number of concurrent client connections (default: 10). Further connection attempts are rejected with HTTP 503.
 - `max_message_size` (int): Largest message accepted from a client, in bytes (default: 10 MB). A larger message closes the connection with status 1009 (message too big).
 
-Clients connect to the `/ws` path. In request/reply mode (no output configured) a failed message is answered with a text message `{"status": <code>, "error": <details>}` (see [Error handling](#error-handling)).
+Clients connect to the `/ws` path. A text message becomes an event with content type `text/plain`, and a binary message one with `application/octet-stream`. A JPEG or PNG sent as a binary message is therefore bytes in [expressions](#variables); `image(body)` makes a picture of it.
+
+In request/reply mode (no output configured) each result is sent back on the connection its message came from, in the order the messages came. A result whose content is textual (`text/...`, JSON, XML, or no content type) and valid UTF-8 is sent as a text message. Any other result, such as a picture or audio, is sent as a binary message. A failed message is answered with a text message `{"status": <code>, "error": <details>}` (see [Error handling](#error-handling)). See the [`browser-webcam` example](examples/browser-webcam/).
 
 **Usage:**
 ```yaml
@@ -1882,6 +1884,26 @@ The [`examples/`](examples/) directory contains complete scenarios: services sta
 | [llm-gateway](examples/llm-gateway/) | OpenAI chat request | A graph between an OpenAI client and a model: a check, the operator's instructions, refusals in the API's format |
 | [voice-assistant](examples/voice-assistant/) | HTTP request (a recording) | Speech recognition, a chat model and speech synthesis through the OpenAI API: a spoken question in, a spoken answer out |
 | [audio-chat](examples/audio-chat/) | RTSP audio | Audio inside a chat message, for a model that hears it (not run yet) |
+| [ppe-compliance](examples/ppe-compliance/) | RTSP video; HTTP request | Hard hats on a work site: two detectors in an ensemble, geometry in CEL, alerts, an annotated MJPEG stream |
+| [browser-webcam](examples/browser-webcam/) | WebSocket (a web page) | Object detection on a browser's camera, through the WebSocket source in request/reply mode |
+| [shadow-model](examples/shadow-model/) | HTTP request | A candidate model in the shadow of production: partial ensemble, circuit breaker, failover, a monitor |
+| [model-cascade](examples/model-cascade/) | HTTP request | KServe InferenceGraph examples written as service graphs |
+| [pose-triton](examples/pose-triton/) | RTSP video | A pose model over the Open Inference Protocol, with no code in the path: people lying down raise an alert |
+| [sound-alarm](examples/sound-alarm/) | RTSP audio | A sound classifier over the Open Inference Protocol: alarms and sirens raise an alert |
+| [frame-to-frame](examples/frame-to-frame/) | MJPEG stream; HTTP request | A model that returns a picture: tensors in and out, a live stream in the style of a mosaic |
+| [rag-rerank](examples/rag-rerank/) | HTTP request | Retrieval with two searches and a reranker, a streamed answer, and fallbacks when a step fails |
+| [voicemail-triage](examples/voicemail-triage/) | HTTP request (a recording) | Voicemails in any language transcribed, translated, classified and routed by urgency |
+| [upload-moderation](examples/upload-moderation/) | HTTP request (a picture) | Caption, picture and face checks at once before publishing; faces pixelated |
+| [answer-guard](examples/answer-guard/) | HTTP request | A chat model with Llama Guard on both sides |
+| [plate-reader](examples/plate-reader/) | HTTP request (a picture) | Licence plates read by OCR and a vision model at once, checked by shape, against a watch list |
+| [document-intake](examples/document-intake/) | HTTP request (a receipt) | Receipts into records, the model's reading checked in CEL (sums, VAT check digit) |
+| [zone-occupancy](examples/zone-occupancy/) | MJPEG stream | People per zone, point-in-polygon in CEL, counts to InfluxDB |
+| [visual-search](examples/visual-search/) | HTTP request | Picture search by picture or by words, and zero-shot labels, with CLIP on an inference server |
+| [voice-actions](examples/voice-actions/) | HTTP request (a recording) | Spoken commands to devices with one round of function calling |
+| [hard-examples](examples/hard-examples/) | MJPEG stream | Uncertain detections collected with annotations and crops, for labelling |
+| [vehicle-attributes](examples/vehicle-attributes/) | HTTP request (a picture) | Each vehicle's type, colour (CLIP, zero-shot) and maker (a vision model) |
+| [shelf-audit](examples/shelf-audit/) | HTTP request (a large picture) | Small objects found by detecting on overlapping tiles and merging the results |
+| [city-report](examples/city-report/) | HTTP request (a report) | Citizens' reports classified from photo and text, anonymized, sent as Open311 service requests |
 
 ## Security Policy
 

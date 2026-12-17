@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# scene.mp4 is made by setup.sh: 15 seconds of a street (people upright), then
+# two photographs of people lying down, 5 seconds each. go2rtc plays it in a
+# loop as MJPEG over RTSP, with a set JPEG quality (go2rtc's plain
+# "#video=mjpeg" encodes at FFmpeg's default 200 kbit/s).
+streams:
+  scene: >-
+    exec:ffmpeg -hide_banner -v error -re -stream_loop -1 -i /config/scene.mp4 -an
+    -c:v mjpeg -q:v 3 -huffman 0 -force_duplicated_matrix 1 -pix_fmt yuvj420p
+    -f rtsp {output}

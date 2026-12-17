@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Downloaded or made by setup.sh
+models/
+go2rtc/siren.ogg
+go2rtc/scene.wav

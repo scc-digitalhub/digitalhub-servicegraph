@@ -1,0 +1,199 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Spoken commands to the devices of a home, with one round of function
+# calling.
+#
+# The recording is transcribed; a chat model given three functions
+# (set_light, set_temperature, get_status) chooses one and its arguments; a
+# switch calls the device API for that function; a chat model says in one
+# sentence what was done, and the sentence is spoken. The reply is the spoken
+# answer (MP3), with the command, the action and the answer as headers.
+#
+#   curl --data-binary @examples/voice-actions/light-kitchen.mp3 \
+#     -H 'Content-Type: audio/mpeg' -D - http://localhost:8080/ -o answer.mp3
+#
+# The graph makes one call to a function, chosen by the model, never a loop:
+# every call it can make is a branch you can see.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+    response_headers: ["X-Command", "X-Action", "X-Answer"]
+
+flow:
+  type: "sequence"
+  name: "voice-actions"
+  nodes:
+    - type: "service"
+      name: "transcribe"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+          operation: "transcription"
+          model: "${STT_MODEL:-Systran/faster-whisper-small}"
+          timeout: 60
+          params: {language: "en"}
+          param_exprs:
+            file: 'body'
+          output: "text"
+          output_part: "command"
+
+    # tool_choice "required" asks for a function call; a model that answers
+    # with text all the same (a joke, a request no function covers) gets
+    # "none" and takes the default branch below.
+    - type: "service"
+      name: "choose"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${TOOLS_MODEL:-qwen2.5:3b}"
+          timeout: 60
+          params:
+            temperature: 0
+            tool_choice: "required"
+            tools:
+              - type: "function"
+                function:
+                  name: "set_light"
+                  description: "Switch the light of a room on or off."
+                  parameters:
+                    type: "object"
+                    properties:
+                      room: {type: "string", enum: ["kitchen", "living_room", "bedroom", "bathroom"]}
+                      "on": {type: "boolean"}
+                    required: ["room", "on"]
+              - type: "function"
+                function:
+                  name: "set_temperature"
+                  description: "Set the thermostat of a room, in degrees Celsius."
+                  parameters:
+                    type: "object"
+                    properties:
+                      room: {type: "string", enum: ["kitchen", "living_room", "bedroom", "bathroom"]}
+                      degrees: {type: "number"}
+                    required: ["room", "degrees"]
+              - type: "function"
+                function:
+                  name: "get_status"
+                  description: "Tell the state of a door or of the lights."
+                  parameters:
+                    type: "object"
+                    properties:
+                      device: {type: "string", enum: ["garage_door", "front_door", "lights"]}
+                    required: ["device"]
+          messages:
+            - role: "system"
+              content: "You control the devices of a home. Call exactly one function for each request."
+            - expr: '{"role": "user", "content": parts.command}'
+          output: "response"
+          # The arguments come as a JSON string, as the OpenAI API gives them.
+          output_expr: |
+            cel.bind(calls, body.choices[0].message.?tool_calls.orValue([]),
+              size(calls) == 0
+                ? {"function": "none", "arguments": {}}
+                : {"function": calls[0].function.name,
+                   "arguments": json.parse(calls[0].function.arguments).orValue({})})
+
+    - type: "service"
+      name: "keep-action"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            action: 'body'
+
+    - type: "switch"
+      name: "call"
+      nodes:
+        - type: "service"
+          name: "lights"
+          when: 'body.function == "set_light"'
+          config:
+            kind: "http"
+            spec:
+              url: "${HOME_API:-http://localhost:8097}/lights"
+              forward_headers: []
+              input_expr: 'body.arguments'
+        - type: "service"
+          name: "thermostat"
+          when: 'body.function == "set_temperature"'
+          config:
+            kind: "http"
+            spec:
+              url: "${HOME_API:-http://localhost:8097}/thermostat"
+              forward_headers: []
+              input_expr: 'body.arguments'
+        - type: "service"
+          name: "status"
+          when: 'body.function == "get_status"'
+          config:
+            kind: "http"
+            spec:
+              url: "${HOME_API:-http://localhost:8097}/status"
+              forward_headers: []
+              input_expr: 'body.arguments'
+        - type: "service"
+          name: "not-understood"
+          config:
+            kind: "transform"
+            spec:
+              expr: '{"ok": false, "message": "no device can do that"}'
+
+    # One sentence for the person who asked, from the command and what the
+    # device answered.
+    - type: "service"
+      name: "confirm"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${TOOLS_MODEL:-qwen2.5:3b}"
+          timeout: 60
+          params: {temperature: 0, max_tokens: 60}
+          messages:
+            - role: "system"
+              content: |
+                You are the voice of a home. In one short sentence, tell the person what was done,
+                or what the state is, from the device's answer. If ok is false, say why it could not be done.
+            - expr: |
+                {"role": "user", "content": "Request: " + parts.command + "\nDevice answer: " + json.encode(body)}
+          output: "text"
+          output_part: "answer"
+
+    - type: "service"
+      name: "speak"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+          operation: "speech"
+          model: "${TTS_MODEL:-speaches-ai/Kokoro-82M-v1.0-ONNX}"
+          timeout: 60
+          params:
+            voice: "${TTS_VOICE:-bf_emma}"
+            response_format: "mp3"
+          param_exprs:
+            input: 'parts.answer'
+
+    # The headers are set after the speech: the result of a service node
+    # carries the headers of its service.
+    - type: "service"
+      name: "headers"
+      config:
+        kind: "transform"
+        spec:
+          headers:
+            X-Command: 'parts.command.trim()'
+            X-Action: 'parts.action.function + " " + json.encode(parts.action.arguments)'
+            X-Answer: 'parts.answer.trim()'
+
+error:
+  kind: "errorlog"

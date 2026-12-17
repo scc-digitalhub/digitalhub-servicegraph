@@ -340,6 +340,14 @@ Minor:
 - [x] `TestThrottler_WithDiscard` could not tell a throttler that lets too few events through. `TestThrottler_DiscardModeAppliesTheQuota` checks the quota exactly (discard mode with room for the whole input); it passes on `a43905d` too, as the throttler is unchanged.
 - [x] README: a stream source held back by an output that cannot deliver does not notice that its stream has ended, so the application keeps running until it is asked to stop. Documented.
 
+## Defects found while building the new examples (17 December 2026)
+
+- [x] The WebSocket source sent every result as a text message unless its content type was exactly `application/octet-stream`. A picture (`image/jpeg`) or audio returned by the graph went out as a text message with bytes that are not UTF-8, and a browser closes the connection on such a message: the `browser-webcam` example could not work. Results are now sent as text when their content is textual (`text/...`, JSON, XML, or no content type) and valid UTF-8, and as binary otherwise. The README states the rule, and how messages become events.
+
+Regression tests: `pkg/sources/websocket/frames_test.go` (the rule, and a client that sends a picture and must receive a binary message; it fails with the old code).
+
+- [x] `video-anonymization`: the face service required `opencv-python>=4.8.0` with no upper bound. A build now installs OpenCV 5, which removed `cv2.dnn.readNetFromCaffe`, and the service crashed at start-up whenever the DNN model files of its `setup.sh` were present (its container image, which has no models, fell back to the Haar cascade and hid it). Pinned below 5 in `examples/video-anonymization/requirements.txt`; found when `upload-moderation` reused the service with the models mounted.
+
 ## Phase 5 — Security and expressiveness
 
 Scheduled by demand.

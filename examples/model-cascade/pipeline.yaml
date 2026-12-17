@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# KServe's image pipeline as a service graph.
+#
+# A first model says whether the picture shows a cat or a dog. Only for a dog
+# is the picture sent to a second model, which names the breed. For anything
+# else the answer of the first model is the reply. In KServe this is an
+# InferenceGraph with a Sequence node and a condition on its second step (see
+# the README).
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "dog-breed-pipeline"
+  nodes:
+    # The picture is needed again by the second model: KServe's
+    # "data: $request".
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    - type: "service"
+      name: "cat-dog-classifier"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8084/predict"
+          forward_headers: []
+
+    # KServe's condition [@this].#(predictions.0=="dog"), written in CEL. The
+    # default branch passes the first answer on: KServe's short-circuit.
+    - type: "switch"
+      name: "dog?"
+      nodes:
+        - type: "service"
+          name: "dog-breed-classifier"
+          when: 'body.predictions[0] == "dog"'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8083/predict"
+              params: {top_k: "3"}
+              forward_headers: []
+              input_expr: 'parts.image'
+              output_expr: |
+                {
+                  "predictions": ["dog"],
+                  "breeds": body.predictions.map(p, {"breed": p.breed, "score": p.score})
+                }
+        - type: "service"
+          name: "not-a-dog"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+error:
+  kind: "errorlog"

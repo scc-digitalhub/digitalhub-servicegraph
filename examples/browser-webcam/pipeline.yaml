@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Object detection on the camera of a browser.
+#
+# The page (http://localhost:8000, served by docker compose) sends each frame
+# of the camera as a JPEG over a WebSocket, and shows the reply: the frame
+# with the detected objects outlined. It sends the next frame when the reply
+# has arrived, so the graph is never asked for more than it can do.
+#
+# The WebSocket source replies on the connection a message came from, in the
+# order the messages came. A picture is sent back as a binary message.
+
+input:
+  kind: "websocket"
+  spec:
+    port: 8080
+    capacity: 10                # browsers connected at once
+    max_message_size: 4194304   # 4 MB: a 1080p JPEG is well under 1 MB
+
+flow:
+  type: "sequence"
+  name: "webcam"
+  nodes:
+    # A binary message is bytes (application/octet-stream). image() reads
+    # them as the picture they are, for the media node at the end.
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'image(body)'
+
+    - type: "service"
+      name: "detect"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8081/detect"
+          headers:
+            Content-Type: "image/jpeg"
+          params: {threshold: "0.4"}
+          forward_headers: []
+          output_expr: 'body.detections'
+
+    - type: "service"
+      name: "draw"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - draw_boxes:
+                boxes: 'body.map(d, d.box)'
+                labels: 'body.map(d, d.label + " " + string(int(d.score * 100.0)) + "%")'
+                color: [0, 255, 128]
+            - encode: {quality: 80}
+
+error:
+  kind: "errorlog"

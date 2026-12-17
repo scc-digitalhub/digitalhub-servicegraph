@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 flask>=2.3.0
-opencv-python>=4.8.0
-opencv-contrib-python>=4.8.0
+# OpenCV 5 removed cv2.dnn.readNetFromCaffe, which the DNN face detector uses.
+opencv-python>=4.8.0,<5
+opencv-contrib-python>=4.8.0,<5
 numpy>=1.24.0
 pillow>=10.0.0
 requests>=2.31.0

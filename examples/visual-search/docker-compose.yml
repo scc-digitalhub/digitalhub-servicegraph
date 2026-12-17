@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads CLIP and the pictures.
+
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant:/qdrant/storage
+
+  # CLIP's two halves, models/clip-image.onnx and models/clip-text.onnx,
+  # served over the Open Inference Protocol by Triton's server
+  # (see ../onnx-server).
+  onnx-server:
+    build: ../onnx-server
+    image: servicegraph-examples/onnx-server:latest
+    volumes:
+      - "./models:/models:ro"
+    ports:
+      - "8000:8000"   # HTTP
+      - "8001:8001"   # gRPC
+
+  # Text to CLIP's token numbers.
+  tokenizer:
+    build:
+      context: .
+      dockerfile: Dockerfile-tokenizer
+    image: servicegraph-examples/clip-tokenizer:latest
+    volumes:
+      - "./models/tokenizer.json:/models/tokenizer.json:ro"
+    ports:
+      - "8089:8089"
+
+volumes:
+  qdrant:

@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Two versions of a detector: the one in production (YOLOv8n) and a candidate
+# (YOLOv8s, larger). Both are the detector service of the detections_consensus
+# example, built from its Dockerfile.
+
+services:
+  production:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  candidate:
+    image: servicegraph-examples/detector:latest
+    depends_on:
+      - production   # which builds the image
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8082
+      # Downloaded by Ultralytics when the service starts (22 MB).
+      - OBJECT_DETECTION_MODEL=yolov8s.pt
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8082/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # Stands in for a model monitoring system: keeps totals of the comparisons.
+  monitor:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ./monitor.py:/workspace/monitor.py:ro
+    command: ["python", "monitor.py"]
+    environment:
+      - PORT=8096
+    ports:
+      - "8096:8096"

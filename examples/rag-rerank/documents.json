@@ -1,0 +1,28 @@
+{
+  "documents": [
+    {"id": 1, "text": "Service Graph runs a graph of nodes over events: a source receives data, nodes call services or transform the data, and sinks deliver the results."},
+    {"id": 2, "text": "The HTTP source replies to its caller when the graph has no output section; with an output section it answers ack at once and sends the result to the sinks."},
+    {"id": 3, "text": "The WebSocket source turns each message into an event. In request/reply mode it sends each result back on the connection the message came from, as a text message for text and JSON and as a binary message for pictures and audio."},
+    {"id": 4, "text": "The RTSP source reads video frames or audio from a camera. H.264 video needs the media build of Service Graph; MJPEG video and audio work in the default build."},
+    {"id": 5, "text": "The MJPEG source reads a multipart MJPEG stream and emits one event per JPEG frame; frame_interval keeps one frame out of every N."},
+    {"id": 6, "text": "A transform node with parts keeps a value, such as the picture a caller sent, as a named part. Named parts travel with the event, so a later node can still use the picture after a detector replaced the body with JSON."},
+    {"id": 7, "text": "The media node crops, resizes, blurs and pixelates images, converts them to tensors and back, and resamples audio, without calling a service."},
+    {"id": 8, "text": "A foreach node processes every element of a list on its own, for example every crop of a picture, and gathers the results into one event in the order of the elements."},
+    {"id": 9, "text": "An ensemble node sends the event to all its branches in parallel and merges their results; with on_error partial a branch that fails gives null in the merge and the ensemble fails only when every branch does."},
+    {"id": 10, "text": "A switch node sends an event to the first branch whose condition matches; a branch without a condition is the default. Without a default, an event that matches nothing becomes an error with status 422."},
+    {"id": 11, "text": "A queue in front of a node with overflow drop_oldest keeps a live stream in real time: when the node is slow, the oldest waiting event is dropped and counted in a metric."},
+    {"id": 12, "text": "Expressions are written in CEL. JSON numbers are doubles, so body.count + 1 is an error; write body.count + 1.0. Reading a missing field is an error; test it with has() or give a default with .?field.orValue()."},
+    {"id": 13, "text": "The openai node calls services that speak the OpenAI API, such as vLLM, Ollama, llama.cpp or KubeAI: chat, embeddings, rerank, transcription, translation and speech."},
+    {"id": 14, "text": "With stream: true the openai node reads the answer of the model as it is generated and assembles it; the timeout then bounds the silence between two pieces, and the time to the first piece is measured."},
+    {"id": 15, "text": "Ask a chat model for JSON with response_format and a JSON schema, read it with output: json, and route on fields with a closed set of values: model output is data."},
+    {"id": 16, "text": "The openinference node calls a Triton or KServe server over the Open Inference Protocol, with gRPC or REST. A tensor made by the media node is sent to the input of the same name as it is."},
+    {"id": 17, "text": "A circuit breaker stops calling a service after a number of consecutive failures; events then fail at once without calling it, until a trial call after reset_timeout seconds succeeds."},
+    {"id": 18, "text": "HTTP and openai nodes retry a failed call max_retries times, with a back-off that doubles each time and respects the Retry-After header of a 429 or 503 answer."},
+    {"id": 19, "text": "Every enabled sink receives every event. The webhook sink posts each event to a URL, the MJPEG sink serves frames as a live stream, the file and folder sinks write them to disk."},
+    {"id": 20, "text": "The health server answers /health and /ready, and serves Prometheus metrics at /metrics on port 8090: events per node, durations, queue drops, circuit breaker rejections and model tokens."},
+    {"id": 21, "text": "A value given as key=value after the pipeline file overrides the configuration at start-up, for example input.port=18080 or detector.url=http://localhost:9000/detect, using the node's name."},
+    {"id": 22, "text": "servicegraph --validate checks a graph without running it: the kinds of the nodes, their settings and every expression and template, and prints the shape of the graph."},
+    {"id": 23, "text": "Environment variables are written ${NAME} or ${NAME:-default} in the YAML file; an api_key should always come from one, never be written in the file."},
+    {"id": 24, "text": "Error events carry the status of the failure. A graph with an error section sends them to the error sink, such as errorlog, which writes them to the log."}
+  ]
+}

@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The chat, vision and safety models come from Ollama. With Ollama installed
+# on this machine:                        docker compose up -d
+# To run Ollama in a container as well:   docker compose --profile ollama up -d
+
+services:
+  # The face detector of the video-anonymization example (POST /faces). It
+  # uses OpenCV's DNN face detector when that example's models/ folder has its
+  # files (run its setup.sh), and the Haar cascade otherwise.
+  faces:
+    build: ../video-anonymization
+    image: servicegraph-examples/face-detector:latest
+    volumes:
+      - ../video-anonymization/models:/app/models:ro
+    ports:
+      - "8092:8000"
+
+  # Stands in for an object store: keeps the accepted pictures, serves them at
+  # http://localhost:8098/files/<name>.
+  store:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ./store.py:/workspace/store.py:ro
+      - store:/data
+    command: ["python", "store.py"]
+    environment:
+      - PORT=8098
+    ports:
+      - "8098:8098"
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  pull-models:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull ${VISION_MODEL:-gemma3} && ollama pull ${GUARD_MODEL:-llama-guard3:1b}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  store:
+  ollama:

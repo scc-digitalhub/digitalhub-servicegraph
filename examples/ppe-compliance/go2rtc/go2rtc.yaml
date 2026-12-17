@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# site.mp4 is made by setup.sh from pictures of the Hard Hats dataset (see the
+# README). go2rtc plays it in a loop.
+streams:
+  # MJPEG over RTSP: read by the default build of Service Graph. The quality is
+  # set (-q:v 3): with go2rtc's plain "#video=mjpeg" FFmpeg encodes at its
+  # default 200 kbit/s, about 20 KB a frame here, blurry enough for the model
+  # to miss faces without a hard hat after the first frames.
+  site: >-
+    exec:ffmpeg -hide_banner -v error -re -stream_loop -1 -i /config/site.mp4 -an
+    -c:v mjpeg -q:v 3 -huffman 0 -force_duplicated_matrix 1 -pix_fmt yuvj420p
+    -f rtsp {output}
+  # The H.264 of the file as it is: read by the media build only.
+  site-h264: ffmpeg:/config/site.mp4#video=copy

@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Collects the frames a detector is unsure about, to label and retrain with.
+#
+# A detection scored between 0.3 and 0.6 is one the model hesitated over:
+# the frames that have one are the most useful to label next (active
+# learning). Such a frame is stored with an annotation of everything the
+# model found, and each uncertain object is stored as a crop. One line per
+# frame goes to the terminal.
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://${GO2RTC_HOST:-localhost}:1985/api/stream.mjpeg?src=street"
+    frame_interval: 30         # 30 frames a second: one a second
+
+output:
+  kind: "stdout"
+
+flow:
+  type: "sequence"
+  name: "collect"
+  nodes:
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    - type: "service"
+      name: "detect"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8081/detect"
+          params: {threshold: "0.3"}
+          forward_headers: []
+          output_expr: |
+            body.detections.map(d, merge(d, {"uncertain": d.score < 0.6}))
+
+    - type: "service"
+      name: "keep-detections"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            detections: 'body'
+
+    - type: "switch"
+      name: "uncertain?"
+      nodes:
+        - type: "sequence"
+          name: "store"
+          when: 'body.exists(d, d.uncertain)'
+          nodes:
+            # The frame, under the event's ID: <id>.jpg.
+            - type: "service"
+              name: "store-frame"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8098/"
+                  forward_headers: []
+                  input_expr: 'parts.image'
+            # Its annotation: <id>.json, every object the model found, with
+            # the uncertain ones marked for the person who will label it.
+            - type: "service"
+              name: "store-annotation"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8098/"
+                  forward_headers: []
+                  input_expr: |
+                    {
+                      "image": body.url.split("/files/")[1],
+                      "frame": origin.headers["x-frame-number"],
+                      "width": parts.image.width,
+                      "height": parts.image.height,
+                      "objects": parts.detections
+                    }
+            # Each uncertain object, cut out with a margin: <id>_<n>.jpg.
+            - type: "service"
+              name: "crop"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - crop:
+                        boxes: |
+                          parts.detections.filter(d, d.uncertain).map(d,
+                            [d.box.xmin - 10.0, d.box.ymin - 10.0, d.box.xmax + 10.0, d.box.ymax + 10.0])
+                    - encode: {quality: 92}
+                  output_part: "crops"
+            - type: "foreach"
+              name: "store-crops"
+              config:
+                spec:
+                  items: 'parts.crops'
+              nodes:
+                - type: "service"
+                  name: "store-crop"
+                  config:
+                    kind: "http"
+                    spec:
+                      url: "http://localhost:8098/"
+                      forward_headers: []
+                      num_instances: 4
+            - type: "service"
+              name: "stored"
+              config:
+                kind: "transform"
+                spec:
+                  expr: |
+                    {
+                      "frame": origin.headers["x-frame-number"],
+                      "objects": size(parts.detections),
+                      "uncertain": parts.detections.filter(d, d.uncertain).map(d, d.label + " " + string(math.round(d.score * 100.0) / 100.0)),
+                      "stored": true
+                    }
+        - type: "service"
+          name: "not-stored"
+          config:
+            kind: "transform"
+            spec:
+              expr: |
+                {"frame": origin.headers["x-frame-number"], "objects": size(body), "uncertain": [], "stored": false}
+
+error:
+  kind: "errorlog"

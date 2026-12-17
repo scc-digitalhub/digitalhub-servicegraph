@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The graph of pipeline.yaml that replies with the detections, as JSON, in
+# place of the annotated frame. The page draws the boxes itself, over the
+# camera. A reply of a few hundred bytes in place of a JPEG: the choice for a
+# slow network, or for a page that does more with the boxes than show them.
+
+input:
+  kind: "websocket"
+  spec:
+    port: 8080
+    capacity: 10
+    max_message_size: 4194304
+
+flow:
+  type: "service"
+  name: "detect"
+  config:
+    kind: "http"
+    spec:
+      url: "http://localhost:8081/detect"
+      headers:
+        Content-Type: "image/jpeg"
+      params: {threshold: "0.4"}
+      forward_headers: []
+      output_expr: |
+        {"detections": body.detections.map(d, {"label": d.label, "score": d.score, "box": d.box})}
+
+error:
+  kind: "errorlog"

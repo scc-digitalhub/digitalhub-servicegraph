@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -435,15 +436,14 @@ func (s *WSSource) handleOutput(conn *websocket.Conn, output chan any) {
 		case streams.Event:
 			if streams.IsError(message) {
 				err = conn.WriteMessage(websocket.TextMessage, errorMessage(message))
-			} else if strings.EqualFold("application/octet-stream", message.GetContentType()) {
-				err = conn.WriteMessage(websocket.BinaryMessage, message.GetBody())
 			} else {
-				err = conn.WriteMessage(websocket.TextMessage, message.GetBody())
+				body := message.GetBody()
+				err = conn.WriteMessage(frameType(message.GetContentType(), body), body)
 			}
 		case string:
 			err = conn.WriteMessage(websocket.TextMessage, []byte(message))
 		case []byte:
-			err = conn.WriteMessage(websocket.TextMessage, message)
+			err = conn.WriteMessage(frameType("", message), message)
 		default:
 			s.logger.Error("Unsuppported message type")
 		}
@@ -454,6 +454,24 @@ func (s *WSSource) handleOutput(conn *websocket.Conn, output chan any) {
 		}
 	}
 	s.logger.Info("Output processing closed")
+}
+
+// frameType gives the kind of WebSocket message a result is sent as. A text
+// message must hold UTF-8, and clients close the connection on one that does
+// not (browsers do), so only textual content (text, JSON, XML, or no content
+// type) that is valid UTF-8 is sent as text. Everything else, such as a
+// picture, audio or a tensor, is sent as a binary message.
+func frameType(contentType string, body []byte) int {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	textual := mediaType == "" ||
+		strings.HasPrefix(mediaType, "text/") ||
+		mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") ||
+		mediaType == "application/xml" || strings.HasSuffix(mediaType, "+xml")
+	if textual && utf8.Valid(body) {
+		return websocket.TextMessage
+	}
+	return websocket.BinaryMessage
 }
 
 // errorMessage renders an error event as the text message sent to the client:

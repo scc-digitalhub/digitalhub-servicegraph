@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads the plate detector and the pictures.
+# The vision model comes from Ollama on this machine; to run it in a
+# container as well:  docker compose --profile ollama up -d
+
+services:
+  # The detector service of the detections_consensus example, with a model
+  # that finds licence plates.
+  plate-detector:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ./models:/workspace/models:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8082
+      - OBJECT_DETECTION_MODEL=/workspace/models/plate.pt
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8082/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # Text in pictures (see ../ocr-server).
+  ocr:
+    build: ../ocr-server
+    image: servicegraph-examples/ocr-server:latest
+    ports:
+      - "8088:8088"
+
+  # Stands in for the alerting system (the receiver of ppe-compliance).
+  receiver:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ../ppe-compliance/receiver.py:/workspace/receiver.py:ro
+    command: ["python", "receiver.py"]
+    environment:
+      - PORT=8095
+    ports:
+      - "8095:8095"
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  pull-model:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${VISION_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  ollama:

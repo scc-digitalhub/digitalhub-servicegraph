@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Made or downloaded by setup.sh
+models/
+go2rtc/lying-*.jpg
+go2rtc/scene.mp4

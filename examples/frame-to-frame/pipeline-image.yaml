@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The graph of pipeline.yaml for one picture: post a picture, get it back in
+# the style of a mosaic, 448 x 448 pixels.
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/ -o mosaic.jpg
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "style-picture"
+  nodes:
+    - type: "service"
+      name: "to-tensor"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resize: {width: 224, height: 224, mode: "fill"}
+            - to_tensor:
+                name: "input1"
+                dtype: "FP32"
+                layout: "NCHW"
+
+    - type: "service"
+      name: "mosaic"
+      config:
+        kind: "openinference"
+        spec:
+          address: "localhost:8001"
+          model_name: "mosaic"
+          protocol: "grpc"
+          timeout: 10
+          input_tensor_spec:
+            - name: "input1"
+              datatype: "FP32"
+              shape: [1, 3, 224, 224]
+          output_tensor_spec:
+            - name: "output1"
+              datatype: "FP32"
+              shape: [1, 3, 224, 224]
+
+    - type: "service"
+      name: "to-picture"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.output1'
+          ops:
+            - from_tensor: {layout: "NCHW"}
+            - resize: {width: 448, height: 448, interpolation: "bicubic"}
+            - encode: {quality: 90}
+
+error:
+  kind: "errorlog"

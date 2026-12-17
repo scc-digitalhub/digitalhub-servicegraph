@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads the model and makes go2rtc/scene.wav.
+
+services:
+  # Plays go2rtc/scene.wav in a loop, as an RTSP audio stream.
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "./go2rtc:/config"
+    ports:
+      - "1985:1984"
+      - "8554:8554"
+
+  # YAMNet served over the Open Inference Protocol by Triton's server
+  # (see ../onnx-server).
+  onnx-server:
+    build: ../onnx-server
+    image: servicegraph-examples/onnx-server:latest
+    volumes:
+      - "./models:/models:ro"
+    ports:
+      - "8000:8000"   # HTTP
+      - "8001:8001"   # gRPC
+
+  # Stands in for the alerting system (the receiver of ppe-compliance).
+  receiver:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ../ppe-compliance/receiver.py:/workspace/receiver.py:ro
+    command: ["python", "receiver.py"]
+    environment:
+      - PORT=8095
+    ports:
+      - "8095:8095"

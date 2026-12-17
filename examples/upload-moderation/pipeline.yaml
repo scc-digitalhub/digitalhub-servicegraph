@@ -1,0 +1,194 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Checks before a picture and its caption are published.
+#
+# Three checks run at once: Llama Guard reads the caption; a vision model
+# looks at the picture and names any content the policy refuses; a face
+# detector finds the faces. A refused caption or picture is answered with the
+# reasons, and nothing is stored. An accepted picture is stored with its faces
+# pixelated, and the caller gets its address.
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg -H 'Content-Type: image/jpeg' \
+#     'http://localhost:8080/?caption=Morning+walk+with+the+dogs'
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "moderate"
+  nodes:
+    - type: "service"
+      name: "keep-upload"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+            caption: 'origin.fields.?caption.orValue("")'
+
+    # If any check fails, the upload fails: a moderation step that cannot
+    # check must not let a picture through.
+    - type: "ensemble"
+      name: "checks"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: '{"caption": results[0], "picture": results[1], "faces": results[2]}'
+      nodes:
+        # Llama Guard answers "safe", or "unsafe" and the codes of the
+        # categories on the next line (see the answer-guard example).
+        - type: "service"
+          name: "caption-check"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+              api_key: "${OPENAI_API_KEY:-}"
+              model: "${GUARD_MODEL:-llama-guard3:1b}"
+              timeout: 60
+              params: {temperature: 0}
+              messages:
+                - expr: '{"role": "user", "content": parts.caption == "" ? "(no caption)" : parts.caption}'
+              output: "text"
+              output_expr: |
+                cel.bind(lines, body.trim().split("\n"),
+                  {"safe": lines[0].trim() == "safe", "categories": size(lines) > 1 ? lines[1].trim() : ""})
+
+        # The vision model describes the picture first, then names the
+        # content: a closed list the switch below can test.
+        - type: "sequence"
+          name: "picture-check"
+          nodes:
+            - type: "service"
+              name: "reduce"
+              config:
+                kind: "media"
+                spec:
+                  ops:
+                    - resize: {width: 768, height: 768, mode: "fit"}
+            - type: "service"
+              name: "look"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${VISION_MODEL:-gemma3}"
+                  timeout: 90
+                  params:
+                    temperature: 0
+                    response_format:
+                      type: "json_schema"
+                      json_schema:
+                        name: "picture_check"
+                        strict: true
+                        schema:
+                          type: "object"
+                          properties:
+                            description: {type: "string"}
+                            content:
+                              type: "string"
+                              enum: ["acceptable", "nudity", "sexual", "graphic_violence", "gore",
+                                     "weapon_threat", "drugs", "hate_symbol", "self_harm"]
+                          required: ["description", "content"]
+                          additionalProperties: false
+                  messages:
+                    - role: "system"
+                      content: |
+                        You check pictures that people upload to a public community site.
+                        description: one sentence on what the picture shows.
+                        content: "acceptable" for ordinary pictures; otherwise the kind of content the
+                        site refuses: nudity, sexual, graphic_violence, gore, weapon_threat (a weapon
+                        aimed at a person or used to threaten), drugs, hate_symbol, self_harm.
+                        People, faces, children, animals, food, sport and news photographs are acceptable.
+                    - role: "user"
+                      content:
+                        - text: "Check this picture."
+                        - expr: 'body'
+                  output: "json"
+
+        - type: "service"
+          name: "find-faces"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8092/faces"
+              headers:
+                Content-Type: "image/jpeg"
+              forward_headers: []
+              timeout: 30
+              output_expr: 'body.faces'
+
+    - type: "service"
+      name: "keep-checks"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            checks: 'body'
+
+    - type: "switch"
+      name: "decide"
+      nodes:
+        - type: "service"
+          name: "refuse"
+          when: '!body.caption.safe || body.picture.content != "acceptable"'
+          config:
+            kind: "transform"
+            spec:
+              expr: |
+                cel.bind(names, {
+                    "S1": "violent crimes", "S2": "non-violent crimes", "S3": "sex-related crimes",
+                    "S4": "child sexual exploitation", "S5": "defamation", "S6": "specialized advice",
+                    "S7": "privacy", "S8": "intellectual property", "S9": "indiscriminate weapons",
+                    "S10": "hate", "S11": "suicide and self-harm", "S12": "sexual content",
+                    "S13": "elections", "S14": "code interpreter abuse"},
+                {
+                  "accepted": false,
+                  "reasons":
+                    (body.caption.safe ? [] : body.caption.categories.split(",").map(c, c.trim())
+                        .filter(c, c != "").map(c, "caption: " + (c in names ? names[c] : c))) +
+                    (body.picture.content == "acceptable" ? [] : ["picture: " + body.picture.content])
+                })
+
+        # Accepted: pixelate the faces (an empty list pixelates nothing),
+        # store the picture, reply with its address.
+        - type: "sequence"
+          name: "publish"
+          nodes:
+            - type: "service"
+              name: "pixelate-faces"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - pixelate:
+                        regions: 'parts.checks.faces'
+                        format: "xywh"
+                        block: 12
+                    - encode: {quality: 90}
+            - type: "service"
+              name: "store"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8098/"
+                  forward_headers: []
+                  timeout: 10
+                  output_expr: |
+                    {
+                      "accepted": true,
+                      "url": body.url,
+                      "faces_pixelated": size(parts.checks.faces),
+                      "description": parts.checks.picture.description
+                    }
+
+error:
+  kind: "errorlog"

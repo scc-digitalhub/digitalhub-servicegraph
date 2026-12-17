@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Small objects on a large picture: the picture is cut into overlapping tiles,
+# each tile goes to the detector, and the detections are put back together.
+#
+# A detector sees a picture at 640 pixels: on a 4000-pixel photograph of a
+# shelf, a book's spine is a few pixels wide and is missed. Each tile is
+# seen at that size instead, as in SAHI (slicing aided hyper inference). The
+# boxes found in a tile are moved by the tile's offset; an object seen in two
+# overlapping tiles is kept once.
+#
+#   curl --data-binary @examples/shelf-audit/pictures/bookshelf.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/
+#
+# Query parameters: rows and cols (the grid, default 2 x 3), tiled=false (the
+# whole picture at once, to compare), annotate=true (the picture with the
+# objects outlined, in place of the JSON).
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+# Removing duplicates compares every pair of objects: a few hundred objects
+# are some ten thousand pairs, over the default cost limit of an expression.
+expressions:
+  cost_limit: 20000000
+
+flow:
+  type: "sequence"
+  name: "shelf-audit"
+  nodes:
+    # The grid: rows x cols tiles, each overlapping its neighbours by 20 %, as
+    # [left, top, right, bottom] in the picture's pixels.
+    - type: "service"
+      name: "plan"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+            tiles: |
+              cel.bind(W, double(body.width), cel.bind(H, double(body.height),
+              cel.bind(rows, int(origin.fields.?rows.orValue("2")),
+              cel.bind(cols, int(origin.fields.?cols.orValue("3")),
+              cel.bind(ov, 0.2,
+              cel.bind(tw, W / (double(cols) - double(cols - 1) * ov),
+              cel.bind(th, H / (double(rows) - double(rows - 1) * ov),
+                lists.range(rows * cols).map(k,
+                  cel.bind(x0, double(k % cols) * tw * (1.0 - ov),
+                  cel.bind(y0, double(k / cols) * th * (1.0 - ov),
+                    [x0, y0, x0 + tw, y0 + th]))))))))))
+
+    - type: "switch"
+      name: "how"
+      nodes:
+        - type: "service"
+          name: "whole"
+          when: 'origin.fields.?tiled.orValue("true") == "false"'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8081/detect"
+              params: {threshold: "0.35"}
+              forward_headers: []
+              output_expr: '{"mode": "whole", "found": size(body.detections), "objects": body.detections}'
+
+        - type: "sequence"
+          name: "tiled"
+          nodes:
+            - type: "service"
+              name: "cut"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - crop:
+                        boxes: 'parts.tiles'
+                    - encode: {quality: 92}
+
+            # Each tile to the detector, three at a time; its boxes moved by the
+            # tile's offset into the picture's coordinates.
+            - type: "foreach"
+              name: "detect-tiles"
+              config:
+                spec:
+                  items: 'body'
+              nodes:
+                - type: "service"
+                  name: "detect"
+                  config:
+                    kind: "http"
+                    spec:
+                      url: "http://localhost:8081/detect"
+                      params: {threshold: "0.35"}
+                      forward_headers: []
+                      num_instances: 3
+                      output_expr: |
+                        cel.bind(t, parts.tiles[int(parts.foreach.index)],
+                          body.detections.map(d, merge(d, {
+                            "tile": parts.foreach.index,
+                            "box": {"xmin": d.box.xmin + t[0], "ymin": d.box.ymin + t[1],
+                                    "xmax": d.box.xmax + t[0], "ymax": d.box.ymax + t[1]}})))
+
+            # An object in an overlap is found twice, whole in one tile and
+            # sometimes cut in the other. Of two boxes of the same label whose
+            # intersection covers more than 60 % of the smaller one, the one
+            # with the lower score is dropped.
+            - type: "service"
+              name: "merge"
+              config:
+                kind: "transform"
+                spec:
+                  expr: |
+                    cel.bind(all, body.flatten(),
+                    {
+                      "mode": "tiled",
+                      "tiles": size(parts.tiles),
+                      "found": size(all),
+                      "objects": all.filter(d, !all.exists(o, o.label == d.label
+                        && (o.score > d.score || (o.score == d.score && o.tile < d.tile))
+                        && cel.bind(iw, math.greatest(0.0, math.least(d.box.xmax, o.box.xmax) - math.greatest(d.box.xmin, o.box.xmin)),
+                           cel.bind(ih, math.greatest(0.0, math.least(d.box.ymax, o.box.ymax) - math.greatest(d.box.ymin, o.box.ymin)),
+                             iw * ih > 0.6 * math.least(
+                               (d.box.xmax - d.box.xmin) * (d.box.ymax - d.box.ymin),
+                               (o.box.xmax - o.box.xmin) * (o.box.ymax - o.box.ymin))))))
+                    })
+
+    # Counts by label.
+    - type: "service"
+      name: "count"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            merge(body, {
+              "kept": size(body.objects),
+              "counts": group_by(body.objects, "label").transformMap(label, list, size(list))
+            })
+
+    - type: "switch"
+      name: "answer"
+      nodes:
+        - type: "service"
+          name: "annotated-picture"
+          when: 'origin.fields.?annotate.orValue("") == "true"'
+          config:
+            kind: "media"
+            spec:
+              input: 'parts.image'
+              ops:
+                - draw_boxes:
+                    boxes: 'body.objects.map(o, o.box)'
+                    color: [255, 40, 40]
+                    thickness: 3
+                - encode: {quality: 85}
+        - type: "service"
+          name: "report"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'without(body, ["objects"])'
+
+error:
+  kind: "errorlog"

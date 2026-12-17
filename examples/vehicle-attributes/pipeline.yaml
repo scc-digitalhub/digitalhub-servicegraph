@@ -1,0 +1,246 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The vehicles of a picture, each described: body type, colour and maker.
+#
+# A detector finds the vehicles. Each one is cut out and described by two
+# models at once: CLIP picks its body type and its colour from lists of
+# words (zero-shot, no classifier trained), and a vision model names the
+# maker. The embeddings of the words are made once per request, while the
+# detector runs.
+#
+#   curl --data-binary @examples/vehicle-attributes/pictures/t2-paimpol.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/
+#
+# With ?annotate=true the reply is the picture with the vehicles labelled.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "vehicles"
+  nodes:
+    # The picture, and the words CLIP chooses from.
+    - type: "service"
+      name: "vocabulary"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+            vocab: |
+              {
+                "types": ["car", "van", "camper van", "pickup truck", "truck", "bus", "motorcycle", "scooter"],
+                "colours": ["white", "black", "grey", "silver", "red", "blue", "green", "yellow", "orange", "beige"]
+              }
+
+    # At once: the vehicles, and one CLIP embedding per word.
+    - type: "ensemble"
+      name: "prepare"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: '{"vehicles": results[0], "labels": results[1]}'
+      nodes:
+        - type: "service"
+          name: "detect"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8081/detect"
+              params: {threshold: "0.4", class_filter: "car,truck,bus,motorcycle"}
+              forward_headers: []
+              # The detector keeps overlapping boxes of different classes: a
+              # van found as both a bus and a truck. A box is dropped when a
+              # box with a higher score covers it with an IoU above 0.7.
+              output_expr: |
+                body.detections.filter(d, !body.detections.exists(o, o.score > d.score &&
+                  cel.bind(iw, math.greatest(0.0, math.least(d.box.xmax, o.box.xmax) - math.greatest(d.box.xmin, o.box.xmin)),
+                  cel.bind(ih, math.greatest(0.0, math.least(d.box.ymax, o.box.ymax) - math.greatest(d.box.ymin, o.box.ymin)),
+                    iw * ih > 0.7 * ((d.box.xmax - d.box.xmin) * (d.box.ymax - d.box.ymin)
+                                    + (o.box.xmax - o.box.xmin) * (o.box.ymax - o.box.ymin) - iw * ih)))))
+        - type: "foreach"
+          name: "label-embeddings"
+          config:
+            spec:
+              items: |
+                parts.vocab.types.map(t, "a photo of a " + t)
+                  + parts.vocab.colours.map(c, "a photo of a " + c + " vehicle")
+          nodes:
+            - type: "service"
+              name: "tokenize"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8089/tokenize"
+                  forward_headers: []
+                  num_instances: 4
+                  input_expr: '{"text": body}'
+                  output_expr: 'body.input_ids'
+            - type: "service"
+              name: "clip-text"
+              config:
+                kind: "openinference"
+                spec:
+                  address: "localhost:8001"
+                  model_name: "clip-text"
+                  num_instances: 4
+                  timeout: 30
+                  input_tensor_spec:
+                    - {name: "input_ids", datatype: "INT64", shape: [1, -1]}
+                  input_exprs:
+                    - {name: "input_ids", expr: 'body'}
+                  output_tensor_spec:
+                    - {name: "text_embeds", datatype: "FP32", shape: [1, 512]}
+                  output_expr: 'body.outputs[0].data'
+
+    - type: "service"
+      name: "keep"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            vehicles: 'body.vehicles'
+            labels: 'body.labels'
+
+    - type: "service"
+      name: "crop"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - crop:
+                boxes: 'body.vehicles.map(d, d.box)'
+            - encode: {quality: 92}
+          output_part: "crops"
+
+    # For each vehicle, two descriptions at once. The parts of the request
+    # (the words and their embeddings) are seen inside the foreach.
+    - type: "foreach"
+      name: "describe"
+      config:
+        spec:
+          items: 'parts.crops'
+          on_error: "partial"
+      nodes:
+        - type: "ensemble"
+          name: "describe-vehicle"
+          config:
+            spec:
+              on_error: "partial"
+              merge_mode: "expr"
+              expr: |
+                merge(results[0] == null ? {"type": "", "colour": ""} : results[0],
+                      results[1] == null ? {"make": "unknown"} : results[1])
+          nodes:
+            - type: "sequence"
+              name: "clip"
+              nodes:
+                - type: "service"
+                  name: "to-tensor"
+                  config:
+                    kind: "media"
+                    spec:
+                      ops:
+                        - resize: {width: 224, height: 224, mode: "fill", interpolation: "bicubic"}
+                        - to_tensor:
+                            name: "pixel_values"
+                            scale: 0.00392156862745098
+                            mean: [0.48145466, 0.4578275, 0.40821073]
+                            std: [0.26862954, 0.26130258, 0.27577711]
+                # The word of each list whose embedding is nearest (cosine)
+                # to the vehicle's.
+                - type: "service"
+                  name: "clip-image"
+                  config:
+                    kind: "openinference"
+                    spec:
+                      address: "localhost:8001"
+                      model_name: "clip-image"
+                      timeout: 30
+                      input_tensor_spec:
+                        - {name: "pixel_values", datatype: "FP32", shape: [1, 3, 224, 224]}
+                      output_tensor_spec:
+                        - {name: "image_embeds", datatype: "FP32", shape: [1, 512]}
+                      output_expr: |
+                        cel.bind(e, body.outputs[0].data,
+                        cel.bind(nt, size(parts.vocab.types),
+                          {
+                            "type": parts.vocab.types[
+                              lists.range(nt).sortBy(i, -cosine(e, parts.labels[i]))[0]],
+                            "colour": parts.vocab.colours[
+                              lists.range(size(parts.vocab.colours)).sortBy(i, -cosine(e, parts.labels[nt + i]))[0]]
+                          }))
+            - type: "service"
+              name: "maker"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${VISION_MODEL:-gemma3}"
+                  timeout: 60
+                  params:
+                    temperature: 0
+                    response_format:
+                      type: "json_schema"
+                      json_schema:
+                        name: "maker"
+                        strict: true
+                        schema:
+                          type: "object"
+                          properties:
+                            make: {type: "string"}
+                          required: ["make"]
+                          additionalProperties: false
+                  messages:
+                    - role: "user"
+                      content:
+                        - text: |
+                            Which company made this vehicle? Answer with the brand only, such as
+                            "Fiat" or "Volkswagen", or "unknown" if you cannot tell from the picture.
+                        - expr: 'body'
+                  output: "json"
+
+    - type: "service"
+      name: "result"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            {"vehicles": zip(parts.vehicles, body).map(p,
+              merge(p[1] == null ? {"type": "", "colour": "", "make": "unknown"} : p[1],
+                    {"detected_as": p[0].label, "score": p[0].score, "box": p[0].box}))}
+
+    - type: "switch"
+      name: "answer"
+      nodes:
+        - type: "service"
+          name: "annotated-picture"
+          when: 'origin.fields.?annotate.orValue("") == "true"'
+          config:
+            kind: "media"
+            spec:
+              input: 'parts.image'
+              ops:
+                - draw_boxes:
+                    boxes: 'body.vehicles.map(v, v.box)'
+                    labels: 'body.vehicles.map(v, v.colour + " " + v.type + " (" + v.make + ")")'
+                    color: [255, 200, 0]
+                    thickness: 3
+                - encode: {quality: 90}
+        - type: "service"
+          name: "description"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+error:
+  kind: "errorlog"

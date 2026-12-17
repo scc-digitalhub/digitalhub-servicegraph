@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Alarms, sirens, screams and breaking glass, heard on a microphone.
+#
+# Every second the last two seconds of the audio stream go to YAMNet, a sound
+# classifier with 521 classes, on an inference server. The audio becomes the
+# model's input tensor in a media node: 16 kHz, mono, samples from -1 to 1,
+# with no service to prepare it. An expression picks the watched classes out
+# of the model's scores. A watched sound heard with a score of 0.5 or more
+# raises an alert; every second's report goes to the terminal.
+#
+# The microphone is go2rtc playing the audio setup.sh made (docker compose
+# up -d): speech, a smoke alarm, silence, a siren.
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/scene"
+    media_type: "audio"
+    audio_processing_interval: 1000   # every second...
+    audio_max_size: 64000             # ...the last 2 s of 16-bit samples at 16 kHz
+    audio_chunk_size: 64000
+
+output:
+  kind: "stdout"
+
+flow:
+  type: "sequence"
+  name: "listen"
+  nodes:
+    # YAMNet takes the waveform itself, [samples], at 16 kHz, mono, as 32-bit
+    # floats from -1 to 1. resample changes nothing for audio already at
+    # 16 kHz; it is there for a microphone that is not.
+    - type: "service"
+      name: "to-tensor"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resample: {rate: 16000}
+            - pcm: {format: "f32", channels: "mono"}
+            - to_tensor: {name: "waveform", dtype: "FP32"}
+
+    # output_0 is [frames, 521]: the score of every class for each 0.96 s
+    # frame of the audio, 0.48 s apart. A class's score is its highest over
+    # the frames. The watched classes and their numbers are those of
+    # models/yamnet_class_map.csv.
+    - type: "service"
+      name: "classify"
+      config:
+        kind: "openinference"
+        spec:
+          address: "localhost:8001"
+          model_name: "yamnet"
+          protocol: "grpc"
+          timeout: 10
+          input_tensor_spec:
+            - name: "waveform"
+              datatype: "FP32"
+              shape: [-1]
+          output_tensor_spec:
+            - name: "output_0"
+              datatype: "FP32"
+              shape: [-1, 521]
+          output_expr: |
+            cel.bind(d, body.outputs.filter(o, o.name == "output_0")[0].data,
+            cel.bind(frames, size(d) / 521,
+            cel.bind(scores, [
+                {"index": 11,  "name": "Screaming"},
+                {"index": 20,  "name": "Baby cry, infant cry"},
+                {"index": 70,  "name": "Bark"},
+                {"index": 304, "name": "Car alarm"},
+                {"index": 317, "name": "Police car (siren)"},
+                {"index": 318, "name": "Ambulance (siren)"},
+                {"index": 319, "name": "Fire engine, fire truck (siren)"},
+                {"index": 382, "name": "Alarm"},
+                {"index": 390, "name": "Siren"},
+                {"index": 391, "name": "Civil defense siren"},
+                {"index": 393, "name": "Smoke detector, smoke alarm"},
+                {"index": 394, "name": "Fire alarm"},
+                {"index": 421, "name": "Gunshot, gunfire"},
+                {"index": 437, "name": "Shatter"}
+              ].map(c, {
+                "sound": c.name,
+                "score": math.greatest(lists.range(frames).map(f, d[f * 521 + int(c.index)]))
+              }),
+            {
+              "heard": scores.filter(s, s.score >= 0.5).sortBy(s, -s.score),
+              "speech": math.greatest(lists.range(frames).map(f, d[f * 521])),
+              "music": math.greatest(lists.range(frames).map(f, d[f * 521 + 132])),
+              "silence": math.greatest(lists.range(frames).map(f, d[f * 521 + 494]))
+            })))
+
+    - type: "service"
+      name: "keep-report"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            report: 'body'
+
+    # A watched sound raises an alert, posted on the way (see ppe-compliance).
+    - type: "switch"
+      name: "alert-if-needed"
+      nodes:
+        - type: "service"
+          name: "alert"
+          when: 'size(body.heard) > 0'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/alerts"
+              forward_headers: []
+              timeout: 5
+              input_expr: '{"microphone": "scene", "heard": parts.report.heard}'
+        - type: "service"
+          name: "no-alert"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    # The report of the second, for the terminal.
+    - type: "service"
+      name: "report"
+      config:
+        kind: "transform"
+        spec:
+          expr: 'parts.report'
+
+error:
+  kind: "errorlog"

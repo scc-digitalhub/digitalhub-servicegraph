@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  # The street scene of the "pipeline" example, in a loop, as MJPEG.
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "./go2rtc:/config"
+      - "../pipeline/config/video.mp4:/media/video.mp4:ro"
+    ports:
+      - "1985:1984"
+
+  # The detector service of the detections_consensus example, with the COCO
+  # model of the other examples (asked for people only).
+  detector:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # The time series of the counts. Set up on first start with the
+  # organization, bucket and token the graph uses; its web interface is at
+  # http://localhost:8086 (user examples, password examples-password).
+  influxdb:
+    image: influxdb:2.7-alpine
+    environment:
+      - DOCKER_INFLUXDB_INIT_MODE=setup
+      - DOCKER_INFLUXDB_INIT_USERNAME=examples
+      - DOCKER_INFLUXDB_INIT_PASSWORD=examples-password
+      - DOCKER_INFLUXDB_INIT_ORG=examples
+      - DOCKER_INFLUXDB_INIT_BUCKET=occupancy
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=examples-token
+    volumes:
+      - influxdb:/var/lib/influxdb2
+    ports:
+      - "8086:8086"
+
+volumes:
+  influxdb:
