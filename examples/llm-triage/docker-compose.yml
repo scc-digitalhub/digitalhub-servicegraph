@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ollama serves the chat model of pipeline.yaml and the embedding model of
+# pipeline-embeddings.yaml. Not needed when Ollama already runs on this
+# machine.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  # Downloads the two models into the Ollama service once, then exits.
+  pull-models:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull ${CHAT_MODEL:-gemma3} && ollama pull ${EMBEDDING_MODEL:-all-minilm}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  ollama:

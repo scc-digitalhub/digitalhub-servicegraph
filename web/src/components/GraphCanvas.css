@@ -91,6 +91,13 @@
   border: 1px solid rgba(0,0,0,0.2);
 }
 
+.sn-wrap .sn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .sn-selected {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.6);
 }

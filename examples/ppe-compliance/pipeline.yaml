@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Hard hats on a work site, watched on a camera.
+#
+# Every frame processed goes to two detectors at once: one finds the people,
+# the other the heads, with and without a hard hat. The graph matches each
+# head to the person it belongs to, posts an alert when a head without a hard
+# hat is seen, and serves the frame with the boxes drawn as an MJPEG stream at
+# http://localhost:7777/stream.
+#
+# The camera is go2rtc playing the video setup.sh made (docker compose up -d).
+# With the media build of Service Graph, read the H.264 stream instead:
+#   input.url=rtsp://localhost:8554/site-h264
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/site"
+    media_type: "video"
+    frame_interval: 10        # the video has 10 frames a second: one a second
+
+output:
+  kind: "mjpeg"
+  spec:
+    port: 7777
+    path: "/stream"
+
+flow:
+  type: "sequence"
+  name: "ppe"
+  nodes:
+    # The detectors answer with JSON; the frame is needed again to draw on.
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    # Both detectors receive the frame, in parallel. The queue in front keeps
+    # the graph on the latest frame when the detectors are slower than the
+    # camera: older frames are dropped.
+    - type: "ensemble"
+      name: "detect"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        spec:
+          merge_mode: "expr"
+          # results[0]: the people; results[1]: the heads. A person's head is
+          # a head whose centre lies in the upper half of the person's box.
+          expr: |
+            cel.bind(people, results[0],
+            cel.bind(heads, results[1],
+            cel.bind(workers, people.map(p,
+                cel.bind(mine, heads.filter(h,
+                    (h.box.xmin + h.box.xmax) / 2.0 >= p.box.xmin &&
+                    (h.box.xmin + h.box.xmax) / 2.0 <= p.box.xmax &&
+                    (h.box.ymin + h.box.ymax) / 2.0 >= p.box.ymin &&
+                    (h.box.ymin + h.box.ymax) / 2.0 <= (p.box.ymin + p.box.ymax) / 2.0),
+                  {
+                    "box": p.box,
+                    "status": mine.exists(h, h.label == "NO-Hardhat") ? "no_helmet"
+                            : mine.exists(h, h.label == "Hardhat") ? "helmet"
+                            : "unknown"
+                  })),
+              {
+                "workers": workers,
+                "heads": heads,
+                "summary": {
+                  "people": size(workers),
+                  "with_helmet": size(workers.filter(w, w.status == "helmet")),
+                  "without_helmet": size(workers.filter(w, w.status == "no_helmet")),
+                  "head_not_seen": size(workers.filter(w, w.status == "unknown")),
+                  "bare_heads": size(heads.filter(h, h.label == "NO-Hardhat"))
+                }
+              })))
+      nodes:
+        - type: "service"
+          name: "people"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8081/detect"
+              params: {threshold: "0.4", class_filter: "person"}
+              forward_headers: []
+              output_expr: 'body.detections'
+        - type: "service"
+          name: "heads"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8082/detect"
+              params: {threshold: "0.4"}
+              forward_headers: []
+              output_expr: 'body.detections'
+
+    # Keep the report: the alert below replaces the content of the event.
+    - type: "service"
+      name: "keep-report"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            report: 'merge(body, {"frame": origin.headers["x-frame-number"]})'
+
+    # A head without a hard hat raises an alert. The alert is a call made on
+    # the way: both branches go on to the drawing, and the stream shows every
+    # frame. Bare heads count even when the person detector missed the body
+    # (a close-up, a person half hidden).
+    - type: "switch"
+      name: "alert-if-needed"
+      nodes:
+        - type: "service"
+          name: "alert"
+          when: 'body.summary.bare_heads > 0'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/alerts"
+              forward_headers: []
+              timeout: 5
+              input_expr: |
+                {
+                  "camera": "site",
+                  "frame": parts.report.frame,
+                  "bare_heads": parts.report.summary.bare_heads,
+                  "summary": parts.report.summary,
+                  "boxes": parts.report.heads.filter(h, h.label == "NO-Hardhat").map(h, h.box)
+                }
+        - type: "service"
+          name: "no-alert"           # the default branch
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    # Grey: a person. Green: a head with a hard hat. Red: a head without.
+    - type: "service"
+      name: "draw"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - draw_boxes:
+                boxes: 'parts.report.workers.map(w, w.box)'
+                color: [200, 200, 200]
+                thickness: 1
+            - draw_boxes:
+                boxes: 'parts.report.heads.filter(h, h.label == "Hardhat").map(h, h.box)'
+                labels: 'parts.report.heads.filter(h, h.label == "Hardhat").map(h, "helmet")'
+                color: [0, 200, 0]
+            - draw_boxes:
+                boxes: 'parts.report.heads.filter(h, h.label == "NO-Hardhat").map(h, h.box)'
+                labels: 'parts.report.heads.filter(h, h.label == "NO-Hardhat").map(h, "NO HELMET")'
+                color: [255, 0, 0]
+                thickness: 3
+            - encode: {quality: 85}
+
+error:
+  kind: "errorlog"

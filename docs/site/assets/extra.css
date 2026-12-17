@@ -1,0 +1,20 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Long reference tables (configuration fields, examples) read better full width. */
+.md-typeset table:not([class]) {
+  display: table;
+  width: 100%;
+}
+
+.md-typeset table:not([class]) td:first-child code {
+  white-space: nowrap;
+}
+
+/* The diagram on the home page. */
+.md-typeset .mermaid {
+  text-align: center;
+}

@@ -5,6 +5,10 @@ package h264
 
 import "fmt"
 
+// Available reports whether this binary can decode H.264: it can when built
+// with the openh264 tag.
+const Available = false
+
 // OpenH264Decoder stub when OpenH264 is not available at build time.
 type OpenH264Decoder struct{}
 

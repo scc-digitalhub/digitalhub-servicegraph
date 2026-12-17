@@ -956,10 +956,10 @@ func TestOpenInferenceProcessor_Validate(t *testing.T) {
 					"input_templates": []interface{}{
 						map[string]interface{}{
 							"name":     "input",
-							"template": "{{fromJson .}}",
+							"template": "{{. | json}}",
 						},
 					},
-					"output_template": "{{toJson .}}",
+					"output_template": "{{. | json}}",
 				},
 			},
 			expectErr: false,

@@ -13,7 +13,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v2/health/ready', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -26,6 +26,19 @@ services:
     #         - driver: nvidia
     #           count: 1
     #           capabilities: [gpu]
+
+  # Sample video source: serves the video of the video-anonymization example as
+  # the MJPEG stream "camera" that both pipelines read by default
+  # (http://localhost:1984/api/stream.mjpeg?src=camera). Remove it, and change
+  # the pipeline's input URL, to use a real camera.
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "./config:/config"
+      - "../video-anonymization/config/video.mp4:/media/video.mp4:ro"
+    ports:
+      - "1984:1984"
 
   # Example: Service graph runner (requires building the Go binary)
   # Uncomment to run the full pipeline

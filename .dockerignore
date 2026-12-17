@@ -19,10 +19,8 @@ dist/
 
 # Python virtual environments (examples)
 .venv/
-examples/**/venv/
-examples/**/__pycache__/
-examples/**/*.pyc
-examples/**/output/
+examples/
+
 
 # Git
 .git/

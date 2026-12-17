@@ -8,19 +8,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
@@ -39,17 +48,56 @@ type OpenInferenceClient struct {
 	client pb.GRPCInferenceServiceClient
 	conn   *grpc.ClientConn
 	logger *slog.Logger
+	// name identifies the node in errors and logs; breaker and metrics are
+	// shared by all the flows of the node (nil when the flow was created
+	// outside a graph).
+	name    string
+	breaker *resilience.Breaker
+	metrics *metrics.Node
+	// ownsConn is set when the flow opened conn itself and must close it when
+	// it ends; flows created by a Factory share the node's connection.
+	ownsConn bool
+	// shapeWarn makes the "data does not fit the configured shape" warning
+	// fire once per client instead of once per event.
+	shapeWarn sync.Once
 }
 
 // Verify OpenInferenceClient satisfies the Flow interface
 var _ streams.Flow = (*OpenInferenceClient)(nil)
 
-// NewOpenInferenceClient creates a new OpenInferenceClient operator
+// NewOpenInferenceClient creates a new OpenInferenceClient operator with a
+// connection of its own, closed when the flow ends. Inside a graph, flows are
+// created through the node's Factory instead, so that all flows of a node
+// share one gRPC connection.
 func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
-	// Ensure protocol default
-	if conf.Protocol == "" {
-		conf.Protocol = "grpc"
+	shared, err := newConnection(&conf)
+	if err != nil {
+		return nil, err
 	}
+	oic := newFlow(conf, shared)
+	oic.ownsConn = true
+	oic.name = conf.ModelName
+	// Start processing stream elements
+	go oic.stream()
+	return oic, nil
+}
+
+// connection is what the flows of one node share: the gRPC connection and
+// its client stub (nil for the REST protocol, which uses the process-wide
+// HTTP connection pool).
+type connection struct {
+	conn   *grpc.ClientConn
+	client pb.GRPCInferenceServiceClient
+	logger *slog.Logger
+}
+
+// newConnection applies the configuration defaults and opens the node's
+// connection. gRPC connections are established lazily, so this does not fail
+// when the inference server is not reachable yet.
+func newConnection(conf *Configuration) (*connection, error) {
+	// Ensure defaults (num_instances, timeout, protocol) also for
+	// configurations built without parseConfiguration.
+	conf.applyDefaults()
 
 	logger := slog.Default().With(
 		slog.Group("node",
@@ -64,47 +112,62 @@ func NewOpenInferenceClient(conf Configuration) (*OpenInferenceClient, error) {
 		slog.Int("timeout", conf.Timeout),
 	)
 
-	proto := strings.ToLower(conf.Protocol)
-	if proto == "grpc" {
-		// Create gRPC connection
-		conn, err := createGRPCConnection(conf, logger)
+	switch strings.ToLower(conf.Protocol) {
+	case "grpc":
+		conn, err := createGRPCConnection(*conf, logger)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create gRPC connection: %w", err)
 		}
-
-		// Create gRPC client
-		client := pb.NewGRPCInferenceServiceClient(conn)
-
 		logger.Debug("gRPC connection established")
-
-		oic := &OpenInferenceClient{
-			conf:   conf,
-			in:     make(chan any),
-			out:    make(chan any),
-			client: client,
-			conn:   conn,
-			logger: logger,
-		}
-
-		// Start processing stream elements
-		go oic.stream()
-
-		return oic, nil
-	}
-
-	if proto == "rest" {
+		return &connection{conn: conn, client: pb.NewGRPCInferenceServiceClient(conn), logger: logger}, nil
+	case "rest":
 		logger.Debug("REST client initialized")
-		oic := &OpenInferenceClient{
-			conf:   conf,
-			in:     make(chan any),
-			out:    make(chan any),
-			logger: logger,
-		}
-		go oic.stream()
-		return oic, nil
+		return &connection{logger: logger}, nil
 	}
-
 	return nil, fmt.Errorf("unsupported protocol: %s", conf.Protocol)
+}
+
+func (c *connection) Close() error {
+	if c.conn != nil {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+// newFlow returns a flow that uses the given connection. The caller starts it
+// (go oic.stream()) once it has finished setting it up.
+func newFlow(conf Configuration, shared *connection) *OpenInferenceClient {
+	oic := &OpenInferenceClient{
+		conf:   conf,
+		in:     make(chan any),
+		out:    make(chan any),
+		client: shared.client,
+		conn:   shared.conn,
+		logger: shared.logger,
+	}
+	return oic
+}
+
+// factory creates the flows of one OpenInference node; they all share the
+// node's connection.
+type factory struct {
+	conf    *Configuration
+	shared  *connection
+	name    string
+	breaker *resilience.Breaker
+	metrics *metrics.Node
+}
+
+func (f *factory) NewFlow(ctx context.Context) (streams.Flow, error) {
+	oic := newFlow(*f.conf, f.shared)
+	oic.name, oic.breaker, oic.metrics = f.name, f.breaker, f.metrics
+	// Start processing stream elements
+	go oic.stream()
+	return oic, nil
+}
+
+func (f *factory) Close() error {
+	return f.shared.Close()
 }
 
 // Via asynchronously streams data to the given Flow and returns it
@@ -163,16 +226,16 @@ func (oic *OpenInferenceClient) stream() {
 		workerID := i
 		go func() {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					oic.getLogger().Error("Worker panic recovered", slog.Any("panic", r))
-				}
-			}()
 			oic.getLogger().Debug("Worker started", slog.Int("worker_id", workerID))
 			for element := range oic.in {
+				// Pass error events through without calling the model.
+				if streams.IsError(element) {
+					oic.out <- element
+					continue
+				}
 				oic.getLogger().Debug("Received element for inference", slog.String("model_name", oic.conf.ModelName), slog.Int("worker_id", workerID))
 				ctx := streams.ExtractContext(element)
-				oic.out <- oic.infer(streams.NewEventFrom(ctx, element))
+				oic.out <- oic.process(streams.NewEventFrom(ctx, element))
 			}
 			oic.getLogger().Debug("Worker stopped", slog.Int("worker_id", workerID))
 		}()
@@ -183,13 +246,129 @@ func (oic *OpenInferenceClient) stream() {
 	oic.getLogger().Debug("All workers finished, closing output channel")
 	// Close the output channel
 	close(oic.out)
-	// Close gRPC connection
-	_ = oic.Close()
+	// Close the gRPC connection, unless it is shared with other flows.
+	if oic.ownsConn {
+		_ = oic.Close()
+	}
 }
 
-// infer performs inference using the gRPC client
+// process handles one event: it consults the circuit breaker, calls the
+// inference server, and records the outcome in the breaker and the metrics.
+// It always returns an event - an unexpected panic becomes an error event for
+// this event, and the worker carries on with the next one.
+func (oic *OpenInferenceClient) process(msg streams.Event) (result streams.Event) {
+	// An event whose deadline has already passed (it waited too long
+	// upstream) is not sent: the answer could not be used, and the failure
+	// would be blamed on the server.
+	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", oic.name, ctx.Err()), transportErrorStatus(ctx.Err()))
+	}
+	ticket, allowed := oic.breaker.Allow()
+	if !allowed {
+		oic.metrics.BreakerRejected()
+		return streams.NewErrorEventFrom(msg,
+			fmt.Errorf("node %q: %w", oic.name, resilience.ErrOpen), http.StatusServiceUnavailable)
+	}
+	end := oic.metrics.Begin()
+	started := time.Now()
+	serviceFailed := false
+	defer func() {
+		if r := recover(); r != nil {
+			oic.getLogger().Error("Panic while processing an event", slog.Any("panic", r))
+			result = streams.NewErrorEventFrom(msg, fmt.Errorf("node %q failed unexpectedly: %v", oic.name, r),
+				http.StatusInternalServerError)
+			oic.breaker.Abandon(ticket)
+			end(false)
+			return
+		}
+		oic.breaker.RecordOutcome(resilience.Call{
+			Ticket:         ticket,
+			Ctx:            msg.GetContext(),
+			Started:        started,
+			BudgetStart:    streams.BudgetStart(msg.GetContext(), msg),
+			AttemptTimeout: time.Duration(oic.conf.Timeout) * time.Second,
+		}, serviceFailed)
+		end(!streams.IsError(result))
+	}()
+	result, serviceFailed = oic.inferCall(msg)
+	return result
+}
+
+// postREST sends one REST inference request bound to the event's context.
+func (oic *OpenInferenceClient) postREST(ctx context.Context, client *http.Client, url string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return client.Do(req)
+}
+
+// waitBackoff waits before a retry. It returns false, at once, when ctx ends
+// first: the caller has gone or its deadline has passed, so retrying is
+// pointless.
+func waitBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// transportErrorStatus maps a failed round trip (no response received) to the
+// status a gateway reports: 504 for timeouts, 502 for everything else.
+func transportErrorStatus(err error) int {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
+}
+
+// grpcErrorStatus maps a failed gRPC inference call to the HTTP status
+// reported for it, and says whether the failure is the server's.
+func grpcErrorStatus(err error) (httpStatus int, serviceFailed bool) {
+	switch status.Code(err) {
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout, true
+	case codes.Unavailable:
+		return http.StatusBadGateway, true
+	case codes.ResourceExhausted:
+		return http.StatusTooManyRequests, true
+	case codes.InvalidArgument, codes.OutOfRange, codes.FailedPrecondition:
+		return http.StatusBadRequest, false
+	case codes.NotFound:
+		return http.StatusNotFound, false
+	case codes.Unauthenticated:
+		return http.StatusUnauthorized, false
+	case codes.PermissionDenied:
+		return http.StatusForbidden, false
+	case codes.Unimplemented:
+		return http.StatusNotImplemented, false
+	case codes.Canceled:
+		return 499, false // the caller went away
+	default:
+		return http.StatusInternalServerError, true
+	}
+}
+
+// infer performs inference for one event and returns the resulting event.
 func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
+	result, _ := oic.inferCall(msg)
+	return result
+}
+
+// inferCall performs inference for one event. serviceFailed reports whether
+// the failure, if any, is the inference server's (unreachable, timed out,
+// overloaded, internal error) rather than the request's.
+func (oic *OpenInferenceClient) inferCall(msg streams.Event) (result streams.Event, serviceFailed bool) {
 	rootContext := msg.GetContext()
+	if rootContext == nil {
+		rootContext = context.Background()
+	}
 
 	tr := otel.Tracer("openinference/client")
 	proto := strings.ToLower(oic.conf.Protocol)
@@ -201,14 +380,14 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Build inference request from input
 		request, err := oic.buildInferRequest(msg)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to build request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to build request: %w", oic.name, err), mappingErrorStatus(err)), false
 		}
 
 		// Build REST JSON request according to Open Inference REST spec
 		restReq := buildRESTRequestFromProto(request)
 		reqJSON, err := json.Marshal(restReq)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to marshal rest request: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to marshal rest request: %w", oic.name, err), 500), false
 		}
 
 		// Prepare URL
@@ -232,16 +411,20 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		var body []byte
 		var restErr error
 		restStatusCode := 0
+		lastServerStatus := 0 // status of the last 5xx answer, if any
 		for attempt := 1; attempt <= oic.conf.MaxRetries+1; attempt++ {
 			var resp *http.Response
-			resp, restErr = httpClient.Post(url, "application/json", bytes.NewReader(reqJSON))
+			resp, restErr = oic.postREST(rootContext, httpClient, url, reqJSON)
 			if restErr != nil {
+				lastServerStatus = 0
 				if attempt <= oic.conf.MaxRetries {
 					oic.getLogger().Warn("REST inference request failed, retrying",
 						slog.Int("attempt", attempt),
 						slog.Duration("backoff", restBackoff),
 						slog.Any("error", restErr))
-					time.Sleep(restBackoff)
+					if !waitBackoff(rootContext, restBackoff) {
+						break
+					}
 					restBackoff = min(restBackoff*2, 5*time.Second)
 				}
 				continue
@@ -251,12 +434,15 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
 				restErr = fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b))
+				lastServerStatus = resp.StatusCode
 				if attempt <= oic.conf.MaxRetries {
 					oic.getLogger().Warn("REST inference server error, retrying",
 						slog.Int("attempt", attempt),
 						slog.Duration("backoff", restBackoff),
 						slog.Any("error", restErr))
-					time.Sleep(restBackoff)
+					if !waitBackoff(rootContext, restBackoff) {
+						break
+					}
 					restBackoff = min(restBackoff*2, 5*time.Second)
 				}
 				continue
@@ -264,19 +450,30 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
-				return streams.NewErrorEvent(rootContext, fmt.Errorf("rest inference returned status %d: %s", resp.StatusCode, string(b)), 500)
+				// The server refused the request: report its status.
+				status := resp.StatusCode
+				if status < 400 {
+					status = http.StatusBadGateway
+				}
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: rest inference returned status %d: %s", oic.name, resp.StatusCode, string(b)), status), false
 			}
 			body, restErr = io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if restErr != nil {
-				return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to read rest response: %w", restErr), 500)
+				return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to read rest response: %w", oic.name, restErr), http.StatusBadGateway), true
 			}
 			restStatusCode = resp.StatusCode
 			restErr = nil
 			break
 		}
 		if restErr != nil {
-			return streams.NewErrorEvent(rootContext, restErr, 500)
+			// The server could not be reached, timed out, or kept answering
+			// with a server error: report its status, or 502/504.
+			status := lastServerStatus
+			if status == 0 {
+				status = transportErrorStatus(restErr)
+			}
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", oic.name, restErr), status), true
 		}
 
 		oic.getLogger().Debug("Read REST response body", slog.Int("body_bytes", len(body)))
@@ -284,7 +481,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		// Unmarshal into REST response model
 		var restResp RESTInferResponse
 		if err := json.Unmarshal(body, &restResp); err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to unmarshal rest response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to unmarshal rest response: %w", oic.name, err), 500), false
 		}
 
 		oic.getLogger().Debug("Unmarshalled REST response",
@@ -296,11 +493,12 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 		response := convertRESTResponseToProto(&restResp)
 
 		// Process response, forwarding the actual HTTP status code.
-		result, err := oic.processResponse(rootContext, response, restStatusCode)
+		result, err := oic.processResponseFor(msg, rootContext, response, restStatusCode)
 		if err != nil {
-			return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to process response: %w", err), 500)
+			return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to process response: %w", oic.name, err), mappingErrorStatus(err)), false
 		}
-		return result
+		// The result continues the processing of msg: same ID and origin.
+		return streams.Inherit(result, msg), false
 	}
 
 	// Default: gRPC
@@ -310,7 +508,7 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	// Build inference request from input
 	request, err := oic.buildInferRequest(msg)
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to build request: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to build request: %w", oic.name, err), mappingErrorStatus(err)), false
 	}
 
 	oic.getLogger().Debug("Sending gRPC inference request",
@@ -328,7 +526,9 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	var response *pb.ModelInferResponse
 	var lastErr error
 	for attempt := 1; attempt <= oic.conf.MaxRetries+1; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// Derived from the event's context: a caller that went away stops
+		// the call.
+		ctx, cancel := context.WithTimeout(rootContext, timeout)
 		response, lastErr = oic.client.ModelInfer(ctx, request)
 		cancel()
 		if lastErr == nil {
@@ -342,12 +542,15 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 				slog.Int("attempt", attempt),
 				slog.Duration("backoff", grpcBackoff),
 				slog.Any("error", lastErr))
-			time.Sleep(grpcBackoff)
+			if !waitBackoff(rootContext, grpcBackoff) {
+				break
+			}
 			grpcBackoff = min(grpcBackoff*2, 5*time.Second)
 		}
 	}
 	if lastErr != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("inference failed: %w", lastErr), 500)
+		status, serviceFailed := grpcErrorStatus(lastErr)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: inference failed: %w", oic.name, lastErr), status), serviceFailed
 	}
 
 	oic.getLogger().Debug("Received gRPC inference response",
@@ -356,12 +559,255 @@ func (oic *OpenInferenceClient) infer(msg streams.Event) streams.Event {
 	)
 
 	// Process response
-	result, err := oic.processResponse(rootContext, response, 200)
+	result, err = oic.processResponseFor(msg, rootContext, response, 200)
 	if err != nil {
-		return streams.NewErrorEvent(rootContext, fmt.Errorf("failed to process response: %w", err), 500)
+		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: failed to process response: %w", oic.name, err), mappingErrorStatus(err)), false
 	}
 
-	return result
+	// The result continues the processing of msg: same ID and origin.
+	return streams.Inherit(result, msg), false
+}
+
+// mappingErrorStatus returns the status of the error event for a request that
+// could not be built, or a response that could not be processed: the status
+// of a failed expression (see expr.Status), and 500 for anything else.
+func mappingErrorStatus(err error) int {
+	var exprErr *expr.Error
+	if errors.As(err, &exprErr) {
+		return expr.Status(err)
+	}
+	return http.StatusInternalServerError
+}
+
+// tensorFromExpr evaluates the expression of an input tensor over msg. The
+// result is either a tensor (pixels(body), parts.features), returned as
+// such, or the raw contents of the tensor with its number of elements: bytes
+// are the contents as they are; a flat list of values, or a single value, is
+// converted according to the data type of the tensor.
+//
+// A result that is not tensor data is an error of the expression (422), as an
+// expression that fails is: the event does not hold what the expression
+// expects.
+func tensorFromExpr(program *expr.Program, msg streams.Event, spec TensorSpec) (*payload.Tensor, []byte, int64, error) {
+	value, err := program.Eval(msg.GetContext(), expr.EventVars(msg))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	wrong := func(err error) error {
+		return &expr.Error{Source: program.Source(), Err: err}
+	}
+	switch v := value.(type) {
+	case *payload.Tensor:
+		return v, nil, 0, nil
+	case *payload.Image:
+		return nil, nil, 0, wrong(errors.New("the result is an image; pixels(...) turns an image into a tensor"))
+	case streams.Part:
+		return nil, nil, 0, wrong(fmt.Errorf("the result is a part of type %q, not a tensor", v.ContentType()))
+	case []byte:
+		return nil, v, computeElementCount(spec.DataType, len(v)), nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, nil, 0, wrong(fmt.Errorf("the result cannot be encoded: %w", err))
+	}
+	data, length, err := util.ConvertTensorData(encoded, spec.DataType)
+	if err != nil {
+		return nil, nil, 0, wrong(fmt.Errorf("failed to convert tensor data: %w", err))
+	}
+	return nil, data, length, nil
+}
+
+// carriedTensors returns, by input name, the tensors msg carries for the
+// inputs of the model: a named part with the name of an input and, when the
+// content of the event is itself a tensor, that tensor for the input of the
+// same name (or for the only input of the model).
+func carriedTensors(msg streams.Event, specs []TensorSpec) map[string]*payload.Tensor {
+	var carried map[string]*payload.Tensor
+	use := func(name string, tensor *payload.Tensor) {
+		if carried == nil {
+			carried = make(map[string]*payload.Tensor)
+		}
+		carried[name] = tensor
+	}
+	named := streams.NamedParts(msg)
+	for _, spec := range specs {
+		if tensor, ok := named[spec.Name].(*payload.Tensor); ok {
+			use(spec.Name, tensor)
+		}
+	}
+	if main, ok := streams.MainPart(msg).(*payload.Tensor); ok {
+		for _, spec := range specs {
+			if main.Name() == spec.Name || len(specs) == 1 {
+				use(spec.Name, main)
+				break
+			}
+		}
+	}
+	return carried
+}
+
+// tensorShape returns the shape to send for a tensor of shape actual given
+// the configured shape of the input:
+//
+//   - actual, when it agrees with the configured shape (same number of
+//     dimensions, equal where the configuration is not -1);
+//   - actual with a leading 1, when the configured shape has one dimension
+//     more in front, 1 or -1: a batch of one;
+//   - the configured shape, when it has no -1 and holds exactly the elements
+//     of the tensor (a reshape). A configured shape with -1 that disagrees
+//     with the tensor is not used to reshape it: a gray image must not
+//     become a colour image a third as wide.
+//
+// Otherwise it returns actual and false: the tensor knows its shape better
+// than the configuration does.
+func tensorShape(configured, actual []int64) (shape []int64, fits bool) {
+	agrees := func(configured, actual []int64) bool {
+		if len(configured) != len(actual) {
+			return false
+		}
+		for i, dim := range configured {
+			if dim != -1 && dim != actual[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if agrees(configured, actual) {
+		return actual, true
+	}
+	if len(configured) == len(actual)+1 && (configured[0] == 1 || configured[0] == -1) && agrees(configured[1:], actual) {
+		return append([]int64{1}, actual...), true
+	}
+	elements, capacity := int64(1), int64(1)
+	for _, dim := range actual {
+		elements *= dim
+	}
+	for _, dim := range configured {
+		if dim <= 0 {
+			return actual, false
+		}
+		capacity *= dim
+	}
+	if len(configured) > 0 && capacity == elements {
+		return slices.Clone(configured), true
+	}
+	return actual, false
+}
+
+// outputTensors returns the output tensors of a response as named parts, by
+// output name. An output that cannot be represented as a tensor part is left
+// out; it is still in the response document.
+func outputTensors(response *pb.ModelInferResponse) map[string]streams.Part {
+	var parts map[string]streams.Part
+	for i, output := range response.Outputs {
+		if output.Name == "" {
+			continue
+		}
+		var raw []byte
+		switch {
+		case output.Contents != nil:
+			var ok bool
+			if raw, ok = rawContents(output.Datatype, output.Contents); !ok {
+				continue
+			}
+		case i < len(response.RawOutputContents):
+			raw = response.RawOutputContents[i]
+		default:
+			continue
+		}
+		tensor, err := payload.NewTensor(output.Name, output.Datatype, output.Shape, raw)
+		if err != nil {
+			continue
+		}
+		if parts == nil {
+			parts = make(map[string]streams.Part)
+		}
+		parts[output.Name] = tensor
+	}
+	return parts
+}
+
+// rawContents returns the typed contents of a tensor in the protocol's raw
+// form: elements of the size of the data type, in little-endian byte order.
+func rawContents(datatype string, contents *pb.InferTensorContents) ([]byte, bool) {
+	switch strings.ToUpper(datatype) {
+	case "BOOL":
+		raw := make([]byte, len(contents.BoolContents))
+		for i, v := range contents.BoolContents {
+			if v {
+				raw[i] = 1
+			}
+		}
+		return raw, true
+	case "INT8":
+		raw := make([]byte, len(contents.IntContents))
+		for i, v := range contents.IntContents {
+			raw[i] = byte(int8(v))
+		}
+		return raw, true
+	case "INT16":
+		raw := make([]byte, 0, 2*len(contents.IntContents))
+		for _, v := range contents.IntContents {
+			raw = binary.LittleEndian.AppendUint16(raw, uint16(int16(v)))
+		}
+		return raw, true
+	case "INT32":
+		raw := make([]byte, 0, 4*len(contents.IntContents))
+		for _, v := range contents.IntContents {
+			raw = binary.LittleEndian.AppendUint32(raw, uint32(v))
+		}
+		return raw, true
+	case "INT64":
+		raw := make([]byte, 0, 8*len(contents.Int64Contents))
+		for _, v := range contents.Int64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, uint64(v))
+		}
+		return raw, true
+	case "UINT8":
+		raw := make([]byte, len(contents.UintContents))
+		for i, v := range contents.UintContents {
+			raw[i] = byte(v)
+		}
+		return raw, true
+	case "UINT16":
+		raw := make([]byte, 0, 2*len(contents.UintContents))
+		for _, v := range contents.UintContents {
+			raw = binary.LittleEndian.AppendUint16(raw, uint16(v))
+		}
+		return raw, true
+	case "UINT32":
+		raw := make([]byte, 0, 4*len(contents.UintContents))
+		for _, v := range contents.UintContents {
+			raw = binary.LittleEndian.AppendUint32(raw, v)
+		}
+		return raw, true
+	case "UINT64":
+		raw := make([]byte, 0, 8*len(contents.Uint64Contents))
+		for _, v := range contents.Uint64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, v)
+		}
+		return raw, true
+	case "FP32":
+		raw := make([]byte, 0, 4*len(contents.Fp32Contents))
+		for _, v := range contents.Fp32Contents {
+			raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(v))
+		}
+		return raw, true
+	case "FP64":
+		raw := make([]byte, 0, 8*len(contents.Fp64Contents))
+		for _, v := range contents.Fp64Contents {
+			raw = binary.LittleEndian.AppendUint64(raw, math.Float64bits(v))
+		}
+		return raw, true
+	case "BYTES":
+		var raw []byte
+		for _, element := range contents.BytesContents {
+			raw = binary.LittleEndian.AppendUint32(raw, uint32(len(element)))
+			raw = append(raw, element...)
+		}
+		return raw, true
+	}
+	return nil, false
 }
 
 // buildInferRequest builds a ModelInferRequest from the input event
@@ -369,13 +815,65 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 	oic.getLogger().Debug("Building inference request",
 		slog.Int("input_tensor_count", len(oic.conf.InputTensorSpec)),
 		slog.Bool("has_templates", len(oic.conf.inputTemplateObjMap) > 0),
+		slog.Bool("has_expressions", len(oic.conf.inputExprMap) > 0),
 	)
-	// Process input through template if specified
+	// Process input through expressions or templates if specified
 	mapData := make(map[string][]byte)
 	mapLen := make(map[string]int64)
+	// mapShape holds the shape of the inputs that come as tensors, which
+	// know their own.
+	mapShape := make(map[string][]int64)
+	useTensor := func(tensorSpec TensorSpec, tensor *payload.Tensor) error {
+		if !strings.EqualFold(tensor.DataType(), tensorSpec.DataType) {
+			return fmt.Errorf("input tensor '%s' is declared %s, the tensor to send is %s",
+				tensorSpec.Name, strings.ToUpper(tensorSpec.DataType), tensor.DataType())
+		}
+		shape, fits := tensorShape(tensorSpec.Shape, tensor.Shape())
+		if !fits {
+			oic.shapeWarn.Do(func() {
+				oic.getLogger().Warn("A tensor does not fit the configured shape of the input; sending the shape of the tensor",
+					slog.String("tensor_name", tensorSpec.Name),
+					slog.Any("configured_shape", tensorSpec.Shape),
+					slog.Any("tensor_shape", tensor.Shape()))
+			})
+		}
+		mapData[tensorSpec.Name] = tensor.Data()
+		mapLen[tensorSpec.Name] = tensor.Elements()
+		mapShape[tensorSpec.Name] = shape
+		return nil
+	}
+	// The tensors the event carries for the inputs of the model: a named
+	// part with the name of an input, or the content of the event itself.
+	carried := carriedTensors(msg, oic.conf.InputTensorSpec)
 	// convert each single tensor
-	if len(oic.conf.inputTemplateObjMap) > 0 {
+	if len(oic.conf.inputTemplateObjMap) > 0 || len(oic.conf.inputExprMap) > 0 || len(carried) > 0 {
 		for _, tensorSpec := range oic.conf.InputTensorSpec {
+			if program := oic.conf.inputExprMap[tensorSpec.Name]; program != nil {
+				tensor, data, length, err := tensorFromExpr(program, msg, tensorSpec)
+				if err != nil {
+					return nil, fmt.Errorf("input expression '%s': %w", tensorSpec.Name, err)
+				}
+				if tensor != nil {
+					if err := useTensor(tensorSpec, tensor); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				oic.getLogger().Debug("Processed tensor via expression",
+					slog.String("tensor_name", tensorSpec.Name),
+					slog.String("datatype", tensorSpec.DataType),
+					slog.Int64("element_count", length),
+				)
+				mapData[tensorSpec.Name] = data
+				mapLen[tensorSpec.Name] = length
+				continue
+			}
+			if tensor := carried[tensorSpec.Name]; tensor != nil && oic.conf.inputTemplateObjMap[tensorSpec.Name] == nil {
+				if err := useTensor(tensorSpec, tensor); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if oic.conf.inputTemplateObjMap[tensorSpec.Name] != nil {
 				// data is a json representation of the input tensors, generated by applying the template to the input event
 				strBody := string(msg.GetBody())
@@ -405,9 +903,12 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 				mapLen[tensorSpec.Name] = length
 			}
 		}
-		// no templates: consider a single tensor using raw body as input
+		// no templates or expressions: consider a single tensor using raw body as input
 	} else {
 		// No templates: use raw body. Determine element count based on datatype
+		if len(oic.conf.InputTensorSpec) == 0 {
+			return nil, errors.New("no input tensor configured")
+		}
 		raw := msg.GetBody()
 		name := oic.conf.InputTensorSpec[0].Name
 		mapData[name] = raw
@@ -426,36 +927,32 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 	request := &pb.ModelInferRequest{
 		ModelName:    oic.conf.ModelName,
 		ModelVersion: oic.conf.ModelVersion,
+		// The protocol's request id carries the event ID, so the inference
+		// server's logs can be matched with servicegraph's.
+		Id: string(msg.GetID()),
 	}
 
-	// Add parameters if specified
-	if oic.conf.Params != nil {
-		request.Parameters = make(map[string]*pb.InferParameter)
+	// Add parameters if specified. Their values were checked when the
+	// configuration was parsed (see inferParameter).
+	if len(oic.conf.Params) > 0 {
+		request.Parameters = make(map[string]*pb.InferParameter, len(oic.conf.Params))
 		for key, value := range oic.conf.Params {
-			if strVal, ok := value.(string); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_StringParam{
-						StringParam: strVal,
-					},
-				}
-			} else if intVal, ok := value.(int); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_Int64Param{
-						Int64Param: int64(intVal),
-					},
-				}
-			} else if boolVal, ok := value.(bool); ok {
-				request.Parameters[key] = &pb.InferParameter{
-					ParameterChoice: &pb.InferParameter_BoolParam{
-						BoolParam: boolVal,
-					},
-				}
+			param, err := inferParameter(value)
+			if err != nil {
+				return nil, fmt.Errorf("parameter %q: %w", key, err)
 			}
+			request.Parameters[key] = param
 		}
 	}
 
 	// Extract inputs from the tensor request
 	for _, inputSpec := range oic.conf.InputTensorSpec {
+		if shape := mapShape[inputSpec.Name]; shape != nil {
+			request.Inputs = append(request.Inputs, &pb.ModelInferRequest_InferInputTensor{
+				Name: inputSpec.Name, Datatype: inputSpec.DataType, Shape: shape,
+			})
+			continue
+		}
 		tensorInput, err := oic.buildInferInputTensor(mapLen[inputSpec.Name], inputSpec)
 		if err != nil {
 			return nil, err
@@ -473,10 +970,22 @@ func (oic *OpenInferenceClient) buildInferRequest(msg streams.Event) (*pb.ModelI
 
 // buildInferInputTensor builds an InferInputTensor from a map
 func (oic *OpenInferenceClient) buildInferInputTensor(length int64, inputSpec TensorSpec) (*pb.ModelInferRequest_InferInputTensor, error) {
+	shape, ok := resolveShape(inputSpec.Shape, length)
+	if !ok {
+		// The data does not fit the configured shape: keep the historical
+		// flat shape so existing pipelines continue to work, and say so.
+		shape = []int64{1, length}
+		oic.shapeWarn.Do(func() {
+			oic.getLogger().Warn("Input data does not fit the configured tensor shape; sending a flat [1, N] shape",
+				slog.String("tensor_name", inputSpec.Name),
+				slog.Any("configured_shape", inputSpec.Shape),
+				slog.Int64("element_count", length))
+		})
+	}
 	tensor := &pb.ModelInferRequest_InferInputTensor{
 		Name:     inputSpec.Name,
 		Datatype: inputSpec.DataType,
-		Shape:    []int64{1, length},
+		Shape:    shape,
 	}
 	return tensor, nil
 }
@@ -519,10 +1028,10 @@ type RESTInferInput struct {
 }
 
 type RESTInferRequest struct {
-	ModelName    string            `json:"model_name"`
-	ModelVersion string            `json:"model_version,omitempty"`
-	Parameters   map[string]string `json:"parameters,omitempty"`
-	Inputs       []RESTInferInput  `json:"inputs,omitempty"`
+	ModelName    string           `json:"model_name"`
+	ModelVersion string           `json:"model_version,omitempty"`
+	Parameters   map[string]any   `json:"parameters,omitempty"`
+	Inputs       []RESTInferInput `json:"inputs,omitempty"`
 }
 
 type RESTInferOutput struct {
@@ -540,18 +1049,79 @@ type RESTInferResponse struct {
 	Outputs      []RESTInferOutput `json:"outputs,omitempty"`
 }
 
+// inferParameter converts a configured parameter value to an inference
+// parameter. The protocol version used here has three parameter types:
+// string, boolean and 64-bit integer. Whole numbers (however they were
+// decoded: YAML and JSON give floating-point values) are sent as integers;
+// other numbers, which the protocol cannot carry as such, are sent as their
+// text form ("0.75"), which is how servers that accept fractional values
+// expect them. Lists, maps and null are rejected.
+func inferParameter(value any) (*pb.InferParameter, error) {
+	str := func(s string) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_StringParam{StringParam: s}}
+	}
+	integer := func(i int64) *pb.InferParameter {
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_Int64Param{Int64Param: i}}
+	}
+	number := func(f float64) (*pb.InferParameter, error) {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("value %v is not a finite number", f)
+		}
+		if f == math.Trunc(f) && math.Abs(f) < 1<<63 {
+			return integer(int64(f)), nil
+		}
+		return str(strconv.FormatFloat(f, 'f', -1, 64)), nil
+	}
+	switch v := value.(type) {
+	case string:
+		return str(v), nil
+	case bool:
+		return &pb.InferParameter{ParameterChoice: &pb.InferParameter_BoolParam{BoolParam: v}}, nil
+	case int:
+		return integer(int64(v)), nil
+	case int32:
+		return integer(int64(v)), nil
+	case int64:
+		return integer(v), nil
+	case float32:
+		return number(float64(v))
+	case float64:
+		return number(v)
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return integer(i), nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return nil, err
+		}
+		return number(f)
+	}
+	return nil, fmt.Errorf("unsupported value %v (%T): parameters must be strings, booleans or numbers", value, value)
+}
+
 // buildRESTRequestFromProto builds a REST request using the proto request as a source.
 func buildRESTRequestFromProto(req *pb.ModelInferRequest) *RESTInferRequest {
 	r := &RESTInferRequest{
 		ModelName:    req.ModelName,
 		ModelVersion: req.ModelVersion,
-		Parameters:   make(map[string]string),
 	}
+	// The REST protocol carries parameters as JSON values of the same types
+	// as the gRPC ones: string, boolean or integer.
 	for k, v := range req.Parameters {
-		if v != nil {
-			if s := v.GetStringParam(); s != "" {
-				r.Parameters[k] = s
-			}
+		if v == nil {
+			continue
+		}
+		if r.Parameters == nil {
+			r.Parameters = make(map[string]any, len(req.Parameters))
+		}
+		switch choice := v.GetParameterChoice().(type) {
+		case *pb.InferParameter_StringParam:
+			r.Parameters[k] = choice.StringParam
+		case *pb.InferParameter_BoolParam:
+			r.Parameters[k] = choice.BoolParam
+		case *pb.InferParameter_Int64Param:
+			r.Parameters[k] = choice.Int64Param
 		}
 	}
 
@@ -751,6 +1321,13 @@ func convertToInterfaceSlice(v any) []interface{} {
 
 // processResponse processes the inference response
 func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *pb.ModelInferResponse, statusCode int) (streams.Event, error) {
+	return oic.processResponseFor(nil, ctx, response, statusCode)
+}
+
+// processResponseFor processes the inference response to the request made
+// for msg (nil when the response is processed on its own). msg gives the
+// output expression the origin of the event.
+func (oic *OpenInferenceClient) processResponseFor(msg streams.Event, ctx context.Context, response *pb.ModelInferResponse, statusCode int) (streams.Event, error) {
 	oic.getLogger().Debug("Processing inference response",
 		slog.String("model_name", response.ModelName),
 		slog.String("model_version", response.ModelVersion),
@@ -778,12 +1355,16 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 			outputMap["data"] = oic.extractTensorData(output.Datatype, output.Contents)
 		} else if i < len(response.RawOutputContents) {
 			// Use raw output contents
-			outputMap["data"] = response.RawOutputContents[i]
-			d, err := util.BytesToTensor(output.Datatype, response.RawOutputContents[i])
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert raw output contents: %w", err)
+			raw := response.RawOutputContents[i]
+			if elements, ok := decodeRawBytesTensor(output.Datatype, raw); ok {
+				outputMap["data"] = elements
+			} else {
+				d, err := util.BytesToTensor(output.Datatype, raw)
+				if err != nil {
+					return nil, fmt.Errorf("failed to convert raw output contents: %w", err)
+				}
+				outputMap["data"] = d
 			}
-			outputMap["data"] = d
 		}
 
 		responseData["outputs"] = append(responseData["outputs"].([]map[string]any), outputMap)
@@ -795,8 +1376,53 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 		return nil, fmt.Errorf("failed to marshal response: %w", err)
 	}
 
-	// Apply output template if specified
+	// The output tensors also travel with the result as named parts, in
+	// their raw form: a later node can use them without going through the
+	// JSON document.
+	tensors := outputTensors(response)
+	withTensors := func(builder *streams.GenericEventBuilder) *streams.GenericEventBuilder {
+		for name, tensor := range tensors {
+			builder.AddPart(name, tensor)
+		}
+		return builder
+	}
+
+	// Apply the output expression or template if specified
 	var finalData []byte
+	if oic.conf.outputExpr != nil {
+		// The expression sees the response document as the JSON body of an
+		// event of this flow, and the output tensors as its parts.
+		document, err := withTensors(streams.NewGenericEventBuilder(ctx)).
+			WithBody(responseJSON).
+			AddHeader("Content-Type", expr.ContentTypeJSON).
+			WithStatus(statusCode).
+			Build()
+		if err != nil {
+			return nil, err
+		}
+		var responseEvent streams.Event = document
+		if msg != nil {
+			responseEvent = streams.Inherit(document, msg)
+		}
+		result, err := oic.conf.outputExpr.EvalResult(responseEvent.GetContext(), expr.EventVars(responseEvent))
+		if err != nil {
+			return nil, fmt.Errorf("output_expr: %w", err)
+		}
+		// A typed part (an output tensor, say) is passed on as it is, not
+		// serialized.
+		builder := withTensors(streams.NewGenericEventBuilder(ctx)).WithStatus(statusCode)
+		contentType := result.ContentType
+		if result.Part != nil {
+			builder.WithMainPart(result.Part)
+			contentType = result.Part.ContentType()
+		} else {
+			builder.WithBody(result.Body)
+		}
+		if contentType != "" {
+			builder.AddHeader("Content-Type", contentType)
+		}
+		return builder.Build()
+	}
 	if oic.conf.outputTemplateObj != nil {
 		oic.getLogger().Debug("Applying output template", slog.Int("response_json_bytes", len(responseJSON)))
 		finalData, err = util.ConvertBody(responseJSON, oic.conf.outputTemplateObj)
@@ -808,7 +1434,7 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 		finalData = responseJSON
 	}
 	// Create result event
-	result, err := streams.NewGenericEventBuilder(ctx).
+	result, err := withTensors(streams.NewGenericEventBuilder(ctx)).
 		WithBody(finalData).
 		WithStatus(statusCode).
 		Build()
@@ -817,6 +1443,32 @@ func (oic *OpenInferenceClient) processResponse(ctx context.Context, response *p
 	}
 
 	return result, nil
+}
+
+// decodeRawBytesTensor decodes a BYTES tensor from its raw representation.
+// In raw_output_contents every element of a BYTES tensor is serialized as a
+// 4-byte little-endian length followed by that many bytes (this is what
+// Triton returns). ok is false when the datatype is not BYTES or the data is
+// not framed that way; the caller then treats it as one opaque string, as
+// before.
+func decodeRawBytesTensor(datatype string, raw []byte) (elements []string, ok bool) {
+	if !strings.EqualFold(datatype, "BYTES") || len(raw) < 4 {
+		return nil, false
+	}
+	elements = []string{}
+	for offset := 0; offset < len(raw); {
+		if len(raw)-offset < 4 {
+			return nil, false
+		}
+		length := int(binary.LittleEndian.Uint32(raw[offset : offset+4]))
+		offset += 4
+		if length > len(raw)-offset {
+			return nil, false
+		}
+		elements = append(elements, string(raw[offset:offset+length]))
+		offset += length
+	}
+	return elements, true
 }
 
 // extractTensorData extracts data from InferTensorContents based on datatype
@@ -894,99 +1546,50 @@ type OpenInferenceProcessor struct {
 
 // Convert creates an OpenInferenceClient from the node configuration
 func (p *OpenInferenceProcessor) Convert(spec *model.NodeConfig) (streams.Flow, error) {
-	// Check cache first
+	var conf *Configuration
 	if cached := spec.ConfigCache(); cached != nil {
-		conf := (*cached).(*Configuration)
-		client, err := NewOpenInferenceClient(*conf)
-		return client, err
+		conf = (*cached).(*Configuration)
+	} else {
+		parsed, err := parseConfiguration(spec.Spec)
+		if err != nil {
+			return nil, err
+		}
+		conf = parsed
+		spec.SetConfigCache(conf)
 	}
+	return NewOpenInferenceClient(*conf)
+}
 
-	// Parse configuration
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
+// NewFactory implements nodes.FactoryProvider: the node's configuration is
+// parsed and its connection opened once, at start-up.
+func (p *OpenInferenceProcessor) NewFactory(spec *model.NodeConfig) (nodes.Factory, error) {
+	conf, err := parseConfiguration(spec.Spec)
 	if err != nil {
 		return nil, err
 	}
-
-	// Set templates
-	if err := conf.setInputTemplates(conf.InputTemplates); err != nil {
+	shared, err := newConnection(conf)
+	if err != nil {
 		return nil, err
 	}
-	if err := conf.setOutputTemplate(conf.OutputTemplate); err != nil {
-		return nil, err
+	name := spec.NodeName
+	if name == "" {
+		name = conf.ModelName
 	}
-
-	// Cache configuration
-	spec.SetConfigCache(conf)
-
-	// Create client
-	client, err := NewOpenInferenceClient(*conf)
-	return client, err
+	m := metrics.ForNode(name, "openinference")
+	breaker := resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
+		m.BreakerState(int(state))
+		shared.logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
+	})
+	if breaker != nil {
+		// A new breaker is closed. The metric is process-wide, and would
+		// otherwise keep the state of an earlier run of the same node.
+		m.BreakerState(int(resilience.Closed))
+	}
+	return &factory{conf: conf, shared: shared, name: name, breaker: breaker, metrics: m}, nil
 }
 
 // Validate validates the node configuration
 func (p *OpenInferenceProcessor) Validate(spec *model.NodeConfig) error {
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
-	}
-
-	if conf.Address == "" {
-		return errors.New("openinference node requires an address")
-	}
-
-	if conf.ModelName == "" {
-		return errors.New("openinference node requires a model_name")
-	}
-
-	if conf.NumInstances < 0 {
-		return errors.New("openinference node requires a non-negative num_instances")
-	}
-
-	if conf.Timeout < 0 {
-		return errors.New("openinference node requires a non-negative timeout")
-	}
-
-	// Validate input tensors
-	if conf.InputTensorSpec != nil {
-		for _, tensorSpec := range conf.InputTensorSpec {
-			if tensorSpec.DataType == "" {
-				return errors.New("input tensor spec requires a datatype")
-			}
-			if len(tensorSpec.Shape) == 0 {
-				return errors.New("input tensor spec requires a shape")
-			}
-		}
-	} else {
-		return errors.New("input tensor cannot be empty")
-	}
-
-	// Validate output tensors
-	if conf.OutputTensorSpec != nil {
-		for _, tensorSpec := range conf.OutputTensorSpec {
-			if tensorSpec.DataType == "" {
-				return errors.New("output tensor spec requires a datatype")
-			}
-			if len(tensorSpec.Shape) == 0 {
-				return errors.New("output tensor spec requires a shape")
-			}
-		}
-	} else {
-		return errors.New("output tensor cannot be empty")
-	}
-
-	// Validate input templates
-	if conf.InputTemplates != nil {
-		for _, templateSpec := range conf.InputTemplates {
-			if templateSpec.Name == "" {
-				return errors.New("input template spec requires a name")
-			}
-			if templateSpec.Template == "" {
-				return errors.New("input template spec requires a template")
-			}
-		}
-	}
-
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

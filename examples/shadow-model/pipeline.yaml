@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A candidate model in the shadow of the production model.
+#
+# Every request goes to both detectors at once. The caller gets the answer of
+# production; the two answers are compared, and the comparison goes to a
+# monitoring service. The candidate cannot break the reply: when it fails,
+# times out or has been failing (its circuit is open), the reply is
+# production's answer as usual, and the monitor counts the failure. When
+# production fails and the candidate answers, the candidate's answer is
+# served: the header X-Served-By says which.
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg \
+#     -H 'Content-Type: image/jpeg' -i http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 15
+    response_headers: ["X-Served-By", "X-Shadow-Failed"]
+
+flow:
+  type: "sequence"
+  name: "shadow"
+  nodes:
+    - type: "ensemble"
+      name: "models"
+      config:
+        spec:
+          # A branch that fails leaves null in results, and the ensemble fails
+          # only when both do.
+          on_error: "partial"
+          join_timeout_ms: 5000
+          merge_mode: "expr"
+          # Two detections agree when they have the same label and their boxes
+          # overlap with an IoU of at least 0.5 (written as
+          # intersection >= 0.5 * union, which needs no division).
+          expr: |
+            cel.bind(p, results[0],
+            cel.bind(c, results[1],
+            {
+              "production": p,
+              "candidate": c,
+              "comparison": p == null || c == null ? dyn(null) :
+                cel.bind(pm, p.filter(a, c.exists(b, b.label == a.label &&
+                    cel.bind(iw, math.greatest(0.0, math.least(a.box.xmax, b.box.xmax) - math.greatest(a.box.xmin, b.box.xmin)),
+                    cel.bind(ih, math.greatest(0.0, math.least(a.box.ymax, b.box.ymax) - math.greatest(a.box.ymin, b.box.ymin)),
+                      iw * ih >= 0.5 * ((a.box.xmax - a.box.xmin) * (a.box.ymax - a.box.ymin)
+                                      + (b.box.xmax - b.box.xmin) * (b.box.ymax - b.box.ymin) - iw * ih))))),
+                cel.bind(cm, c.filter(b, p.exists(a, a.label == b.label &&
+                    cel.bind(iw, math.greatest(0.0, math.least(a.box.xmax, b.box.xmax) - math.greatest(a.box.xmin, b.box.xmin)),
+                    cel.bind(ih, math.greatest(0.0, math.least(a.box.ymax, b.box.ymax) - math.greatest(a.box.ymin, b.box.ymin)),
+                      iw * ih >= 0.5 * ((a.box.xmax - a.box.xmin) * (a.box.ymax - a.box.ymin)
+                                      + (b.box.xmax - b.box.xmin) * (b.box.ymax - b.box.ymin) - iw * ih))))),
+                {
+                  "production_count": size(p),
+                  "candidate_count": size(c),
+                  "matched": size(pm),
+                  "agreement": size(p) == 0 && size(c) == 0 ? 1.0
+                    : double(math.least(size(pm), size(cm))) / double(math.greatest(size(p), size(c))),
+                  "only_production": p.filter(a, !(a in pm)).map(a, a.label),
+                  "only_candidate": c.filter(b, !(b in cm)).map(b, b.label)
+                }))
+            }))
+      nodes:
+        - type: "service"
+          name: "production"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8081/detect"
+              params: {threshold: "0.4"}
+              forward_headers: []
+              timeout: 10
+              output_expr: 'body.detections'
+        # The candidate is given a second: past that its answer is not waited
+        # for. After three failures in a row its circuit opens, and it is not
+        # called (each request fails at once for it) until a trial call, 30
+        # seconds later, succeeds.
+        - type: "service"
+          name: "candidate"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8082/detect"
+              params: {threshold: "0.4"}
+              forward_headers: []
+              timeout: 1
+              circuit_breaker:
+                failure_threshold: 3
+                reset_timeout: 30
+              output_expr: 'body.detections'
+
+    # What the caller will get, and which model it comes from. The header of
+    # the ensemble that names the failed branches is kept as a part, a list
+    # (empty when both answered): the next node replaces the headers.
+    - type: "service"
+      name: "choose"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            answer: 'body.production != null ? body.production : body.candidate'
+            served_by: 'body.production != null ? "production" : "candidate"'
+            failed: |
+              headers[?"x-ensemble-failed-branches"].orValue("").split(",")
+                .map(s, s.trim()).filter(s, s != "")
+
+    # The comparison goes to the monitor. The call is one branch of an
+    # ensemble whose other branch passes the event on, with on_error: partial:
+    # a monitor that is down or slow costs the caller nothing but its timeout.
+    - type: "ensemble"
+      name: "report"
+      config:
+        spec:
+          on_error: "partial"
+          merge_mode: "expr"
+          expr: 'results[1]'
+      nodes:
+        - type: "service"
+          name: "monitor"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8096/compare"
+              forward_headers: []
+              timeout: 2
+              circuit_breaker:
+                failure_threshold: 3
+                reset_timeout: 30
+              input_expr: |
+                {
+                  "event": id,
+                  "served_by": parts.served_by,
+                  "failed": parts.failed,
+                  "comparison": body.comparison
+                }
+        - type: "service"
+          name: "pass"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    - type: "service"
+      name: "answer"
+      config:
+        kind: "transform"
+        spec:
+          expr: '{"detections": parts.answer}'
+          headers:
+            X-Served-By: 'parts.served_by'
+            X-Shadow-Failed: 'parts.failed.join(",")'
+
+error:
+  kind: "errorlog"

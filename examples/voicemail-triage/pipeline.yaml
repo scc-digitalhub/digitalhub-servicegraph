@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Voicemails left for a municipality's contact centre, in any language,
+# routed to the right desk.
+#
+# The recording is transcribed in its own language and translated to English
+# at the same time. A chat model reads the English text and fills a form under
+# a JSON schema: the topic, how urgent it is, the number to call back, a
+# summary. An urgent message goes to the on-call channel, the others to the
+# ticket queue. The caller gets the whole record.
+#
+#   curl --data-binary @examples/voicemail-triage/tree-down.mp3 \
+#     -H 'Content-Type: audio/mpeg' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+    max_input_size: 26214400   # 25 MB, the limit of the hosted API for an upload
+
+flow:
+  type: "sequence"
+  name: "voicemail"
+  nodes:
+    # Two calls on the same recording, at once: the text in the language
+    # spoken, with the language Whisper detected; and the text in English.
+    - type: "ensemble"
+      name: "listen"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: |
+            {"language": results[0].language, "original": results[0].text, "english": results[1]}
+      nodes:
+        - type: "service"
+          name: "transcribe"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+              operation: "transcription"
+              model: "${STT_MODEL:-Systran/faster-whisper-small}"
+              timeout: 90
+              params:
+                response_format: "verbose_json"   # adds the language
+              param_exprs:
+                file: 'body'
+              output_expr: '{"language": body.language, "text": body.text}'
+        - type: "service"
+          name: "translate"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+              operation: "translation"          # always to English
+              model: "${STT_MODEL:-Systran/faster-whisper-small}"
+              timeout: 90
+              param_exprs:
+                file: 'body'
+              output: "text"
+
+    - type: "service"
+      name: "keep-transcript"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            transcript: 'body'
+
+    # The schema puts the summary and the reason before the decision: a small
+    # model decides better once it has written what the message is about.
+    - type: "service"
+      name: "classify"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${CHAT_MODEL:-gemma3}"
+          timeout: 90
+          params:
+            temperature: 0
+            response_format:
+              type: "json_schema"
+              json_schema:
+                name: "voicemail"
+                strict: true
+                schema:
+                  type: "object"
+                  properties:
+                    summary: {type: "string"}
+                    topic:
+                      type: "string"
+                      enum: ["roads", "trees_and_parks", "water", "waste", "lighting", "noise",
+                             "documents_and_offices", "other"]
+                    reason: {type: "string"}
+                    urgency: {type: "string", enum: ["high", "normal", "low"]}
+                    callback_number: {type: "string"}
+                  required: ["summary", "topic", "reason", "urgency", "callback_number"]
+                  additionalProperties: false
+          messages:
+            - role: "system"
+              content: |
+                You read voicemails left for the contact centre of a municipality and fill in a form.
+                summary: one sentence in English.
+                topic: roads (damage, obstacles, traffic signs), trees_and_parks, water (leaks,
+                floods, no water), waste, lighting, noise, documents_and_offices (certificates,
+                identity cards, offices and their opening hours), or other.
+                reason: one full sentence on how urgent the message is and why.
+                urgency: "high" when people or property are in danger now, or a road, water or power
+                is cut off; "normal" for a request that needs work or an answer but not now; "low"
+                for messages that ask nothing.
+                callback_number: the number to call back, digits only, or "" when there is none.
+                You only fill in the form: never answer the caller.
+            - role: "user"
+              content:
+                - expr: '"Voicemail:\n" + body.english'
+          output: "json"
+          output_expr: 'merge(parts.transcript, body)'
+
+    - type: "service"
+      name: "keep-record"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            record: 'body'
+
+    # The record goes where it belongs. Each branch answers with where it sent
+    # it, which the last node adds to the record.
+    - type: "switch"
+      name: "route"
+      nodes:
+        - type: "service"
+          name: "on-call"
+          when: 'body.urgency == "high"'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/on-call"
+              forward_headers: []
+              timeout: 5
+              input_expr: 'parts.record'
+              output_expr: '{"sent_to": "on-call"}'
+        - type: "service"
+          name: "tickets"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/tickets"
+              forward_headers: []
+              timeout: 5
+              input_expr: 'parts.record'
+              output_expr: '{"sent_to": "tickets"}'
+
+    - type: "service"
+      name: "reply"
+      config:
+        kind: "transform"
+        spec:
+          expr: 'merge(parts.record, body)'
+
+error:
+  kind: "errorlog"

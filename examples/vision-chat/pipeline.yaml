@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ask a vision model about a picture.
+#
+# The caller posts a picture; the question is the query parameter q. The
+# graph is one node: the picture becomes an image part of the message, sent
+# as a data URL, and the reply is the text of the answer.
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg -H 'Content-Type: image/jpeg' \
+#     'http://localhost:8080/?q=How+many+dogs+are+there'
+#
+# Any OpenAI-compatible server with a vision model will do: set
+# OPENAI_BASE_URL, OPENAI_API_KEY and VISION_MODEL.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 180
+    max_input_size: 20971520            # 20 MB pictures
+
+flow:
+  type: "service"
+  name: "describe"
+  config:
+    kind: "openai"
+    spec:
+      base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+      api_key: "${OPENAI_API_KEY:-}"
+      model: "${VISION_MODEL:-gemma3}"
+      timeout: 170
+      params:
+        max_tokens: 200
+        temperature: 0
+      messages:
+        - role: "user"
+          content:
+            - expr: 'origin.fields.?q.orValue("Describe this picture in one sentence.")'
+            - expr: 'body'
+      output: "text"

@@ -15,7 +15,7 @@ The Video Anonymization pipeline consists of:
 1. **MJPEG Source**: Captures frames from a video stream (webcam, IP camera, or video file)
 2. **HTTP Client Node**: Sends frames to the anonymization service
 3. **Anonymization Service**: Detects and blurs/pixelates faces using OpenCV
-4. **Output Sinks**: Displays results (console) or saves anonymized frames (file)
+4. **MJPEG Sink**: Serves the anonymized frames as a live MJPEG stream at http://localhost:7777/stream
 
 ### Features
 
@@ -30,7 +30,7 @@ The Video Anonymization pipeline consists of:
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌────────────────────┐     ┌──────────┐
-│ MJPEG Source │────>│ HTTP Client  │────>│ Anonymization      │────>│  Stdout  │
+│ MJPEG Source │────>│ HTTP Client  │────>│ Anonymization      │────>│  MJPEG   │
 │ (Video       │     │ Node         │     │ Service            │     │  Sink    │
 │  Stream)     │     │              │     │ (Face Detection)   │     │          │
 └──────────────┘     └──────────────┘     └────────────────────┘     └──────────┘
@@ -64,68 +64,92 @@ The service automatically uses DNN detector if models are available, otherwise f
 
 ### Prerequisites
 
-- Python 3.8 or higher
-- Go 1.20 or higher (for running the service graph)
-- MJPEG video stream source (see Testing section)
+- Docker (or Podman) with Compose
+- Go 1.26 or later, to build Service Graph
+- Python 3.8 or later, only to run the anonymization service outside Docker (options 2 and 3)
 
-### Installation
+The pipeline reads the MJPEG stream `example` from a [go2rtc](https://github.com/AlexxIT/go2rtc) server at `localhost:1984`. The Compose file starts go2rtc, which serves the sample video [`config/video.mp4`](config/video.mp4) (a 15-second street scene); see [MJPEG Stream Sources](#mjpeg-stream-sources) to use a camera instead.
 
-1. **Setup the anonymization service**:
+Build Service Graph once, from the repository root:
+
 ```bash
-cd examples/video-anonymization
-make setup
-```
-
-This will:
-- Create a Python virtual environment
-- Install dependencies (OpenCV, Flask, etc.)
-- Download DNN face detection models (~10MB)
-
-2. **Build the service graph** (from repository root):
-```bash
-cd ../..
-go build -o servicegraph main.go
+go build -o servicegraph .
 ```
 
 ### Running the Pipeline
 
-#### Option 1: Using Make (Recommended)
+#### Option 1: Docker Compose (recommended)
 
-1. Start the anonymization service:
+1. Start the video source and the anonymization service:
+
 ```bash
+cd examples/video-anonymization
+docker compose up --build -d
+curl http://localhost:8000/health
+# {"detector":"haar","status":"healthy"}
+```
+
+2. Run the pipeline:
+
+```bash
+../../servicegraph anonymization-pipeline.yaml
+```
+
+3. Open http://localhost:7777/stream in a browser.
+
+#### Blurring in the graph
+
+`anonymization-pipeline-media.yaml` moves the blurring from the service into the graph. The service is only asked where the faces are (`POST /faces`); a [media node](../../README.md#media-node) blurs them in the frame the source produced, which travels through the graph as a [named part](../../README.md#images-audio-and-tensors):
+
+```bash
+../../servicegraph anonymization-pipeline-media.yaml
+```
+
+The stream at http://localhost:7777/stream looks the same. The frame is no longer sent back by the service, and the blurring can be changed in the pipeline file (`blur` to `pixelate`, another `kernel`) without touching the service. On a frame of the sample video the result differs from the service's own by less than half a level out of 255 per pixel value on average, at the same JPEG quality. The pipeline encodes its frames at quality 80, the service at 95: add `- encode: {quality: 95}` after the `blur` operation to match it.
+
+#### Option 2: Anonymization service with Make
+
+1. Set up and start the service locally (it uses the DNN face detector if `make setup` downloaded its models):
+
+```bash
+cd examples/video-anonymization
+make setup
 make start
 ```
 
-2. In a separate terminal, run the service graph:
+2. In a separate terminal, start only the video source, then the pipeline:
+
 ```bash
-../../servicegraph -config anonymization-pipeline.yaml
+cd examples/video-anonymization
+docker compose up -d go2rtc
+../../servicegraph anonymization-pipeline.yaml
 ```
 
-#### Option 2: Manual Execution
+#### Option 3: Manual Execution
 
 1. Start the anonymization service:
+
 ```bash
 source venv/bin/activate
 python3 anonymization_service.py
 ```
 
-2. In a separate terminal, run the service graph:
-```bash
-../../servicegraph -config anonymization-pipeline.yaml
+2. In a separate terminal, start the video source and run the pipeline as in option 2.
+
+### What to Expect
+
+Service Graph connects to the stream and starts the MJPEG server:
+
+```
+level=INFO msg="MJPEG sink started" connector.name=mjpeg connector.port=7777 connector.path=/stream
+level=INFO msg="Connected to MJPEG stream" source.name=mjpeg content-type="multipart/x-mixed-replace; boundary=frame"
 ```
 
-#### Option 3: Docker Compose
+http://localhost:7777/stream then shows the video, about six frames per second (every fifth frame, `frame_interval: 5`), with any detected face blurred. The anonymization service logs one line per frame, for example `Anonymized 0 face(s) using blur method`. The people in the sample video are small and far from the camera, so few or no faces are detected, particularly with the Haar cascade that the Docker image uses; point the pipeline at a camera or a video with people closer to the camera to see the blurring.
 
-```bash
-# Build and start all services
-make docker-up
+You can also view the stream with `ffplay http://localhost:7777/stream`, or check progress at http://localhost:8090/metrics (`servicegraph_node_events_total`).
 
-# View logs
-make docker-logs
-
-# Stop services
-make docker-down
-```
+Press Ctrl-C to stop Service Graph, and `docker compose down` to stop the containers.
 
 ### Testing the Service
 
@@ -181,9 +205,9 @@ Edit [anonymization-pipeline.yaml](anonymization-pipeline.yaml) to customize the
 input:
   kind: "mjpeg"
   spec:
-    url: "http://localhost:8080/?action=stream"  # MJPEG stream URL
+    url: "http://localhost:1984/api/stream.mjpeg?src=example"  # MJPEG stream URL
     frame_interval: 5  # Process every Nth frame (1 = all frames)
-    read_timeout: 30   # Connection timeout in seconds
+    read_timeout: 30   # Seconds to wait for the connection or the next frame
 ```
 
 **Frame Interval Tips**:
@@ -219,15 +243,25 @@ flow:
 
 #### Output Configuration
 
-The current configuration outputs to stdout:
+The anonymized frames are served as a live MJPEG stream:
 
 ```yaml
 output:
-  kind: "stdout"
-  spec: {}
+  kind: "mjpeg"
+  spec:
+    port: 7777
+    path: "/stream"
 ```
 
-**Note**: To save anonymized frames to files, you can redirect stdout or modify the anonymization service to save files directly by calling the service with additional parameters.
+Any number of viewers can connect; a slow viewer misses frames rather than slowing the pipeline down. To save the frames instead, use the `folder` sink, which writes one JPEG file per frame:
+
+```yaml
+output:
+  kind: "folder"
+  spec:
+    folder_path: "./output"
+    filename_pattern: "frame_{counter}.jpg"
+```
 
 ## MJPEG Stream Sources
 
@@ -258,20 +292,30 @@ url: "http://localhost:8081/"
 ```
 
 ### Option 3: Webcam with FFmpeg
-Stream your webcam using FFmpeg:
+FFmpeg can serve your webcam as an MJPEG stream over HTTP (`-listen 1` makes it act as the server; the content type tells clients the multipart boundary):
 ```bash
 # macOS
-ffmpeg -f avfoundation -i "0" -f mjpeg -q:v 2 http://localhost:8080/stream
+ffmpeg -f avfoundation -framerate 30 -i "0" -f mpjpeg -q:v 5 \
+  -content_type "multipart/x-mixed-replace;boundary=ffmpeg" -listen 1 http://localhost:8888/stream
 
 # Linux
-ffmpeg -f v4l2 -i /dev/video0 -f mjpeg -q:v 2 http://localhost:8080/stream
+ffmpeg -f v4l2 -i /dev/video0 -f mpjpeg -q:v 5 \
+  -content_type "multipart/x-mixed-replace;boundary=ffmpeg" -listen 1 http://localhost:8888/stream
 ```
 
+Then set the pipeline's `url` to `http://localhost:8888/stream`. FFmpeg serves one client and exits when it disconnects, so restart it for each run.
+
 ### Option 4: Test with Video File
-Convert a video file to MJPEG stream:
-```bash
-ffmpeg -re -i input_video.mp4 -f mjpeg -q:v 2 http://localhost:8080/stream
+
+The `go2rtc` service in `docker-compose.yml` turns a video file into an MJPEG stream. Copy the file into `config/`, add it to [`config/go2rtc.yaml`](config/go2rtc.yaml):
+
+```yaml
+streams:
+  example: ffmpeg:/config/video.mp4#video=mjpeg
+  mine: ffmpeg:/config/my_video.mp4#video=mjpeg
 ```
+
+and set the pipeline's `url` to `http://localhost:1984/api/stream.mjpeg?src=mine`. The go2rtc web interface at http://localhost:1984 lists the available streams.
 
 ## API Reference
 
@@ -285,6 +329,23 @@ Health check endpoint.
 {
   "status": "healthy",
   "detector": "dnn"  // or "haar"
+}
+```
+
+#### `POST /faces`
+Find the faces in the provided image, without changing it.
+
+**Request**:
+- Body: Image bytes (JPEG/PNG)
+
+**Response**:
+```json
+{
+  "faces": [[283, 280, 57, 57]],  // [x, y, width, height] of every face, in pixels
+  "faces_detected": 1,
+  "width": 960,
+  "height": 540,
+  "status": "success"
 }
 ```
 
@@ -400,7 +461,7 @@ video-anonymization/
 ### Slow processing
 
 **Issue**: Pipeline lagging behind stream
-- **Solution 1**: Increase `frameInterval` to process fewer frames
+- **Solution 1**: Increase `frame_interval` to process fewer frames, or put a queue with `overflow: drop_oldest` in front of the anonymization node so it always works on the latest frame (see [Node queue](../../README.md#node-queue))
 - **Solution 2**: Reduce blur factor: `blur_factor: "25"`
 - **Solution 3**: Use Haar Cascade instead of DNN
 - **Solution 4**: Reduce stream resolution
@@ -408,10 +469,7 @@ video-anonymization/
 ### No MJPEG stream available
 
 **Issue**: Don't have an MJPEG source for testing
-- **Solution**: Use provided test script to create a simple stream server:
-  ```bash
-  # Install motion or use ffmpeg (see MJPEG Stream Sources section)
-  ```
+- **Solution**: Start the `go2rtc` service of the Compose file (`docker compose up -d go2rtc`); it serves the sample video as the stream `example`. See [MJPEG Stream Sources](#mjpeg-stream-sources) for cameras and other files.
 
 ## Extending the Pipeline
 

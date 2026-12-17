@@ -10,7 +10,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"net"
+	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // ---- Configuration ---------------------------------------------------------
@@ -131,8 +137,8 @@ func TestNewRTSPAudioEvent(t *testing.T) {
 	if !bytes.Equal(e.GetBody(), audioData) {
 		t.Fatalf("body mismatch")
 	}
-	if e.GetContentType() != "audio/L16" {
-		t.Fatalf("expected content-type audio/L16, got %q", e.GetContentType())
+	if e.GetContentType() != AudioContentType {
+		t.Fatalf("expected content-type %s, got %q", AudioContentType, e.GetContentType())
 	}
 	if e.GetURL() != url {
 		t.Fatalf("expected URL %q, got %q", url, e.GetURL())
@@ -157,8 +163,8 @@ func TestNewRTSPAudioEvent_DefensiveCopy(t *testing.T) {
 func TestRTSPAudioEvent_Headers(t *testing.T) {
 	e := NewRTSPAudioEvent(context.Background(), []byte{}, "rtsp://cam/live", "g711-ulaw", 48000, 16, 2)
 	headers := e.GetHeaders()
-	if headers["Content-Type"] != "audio/L16" {
-		t.Fatalf("expected Content-Type=audio/L16, got %q", headers["Content-Type"])
+	if headers["Content-Type"] != AudioContentType || headers["X-Audio-Byte-Order"] != "little-endian" {
+		t.Fatalf("expected Content-Type=%s and little-endian samples, got %v", AudioContentType, headers)
 	}
 	if headers["X-Source-URL"] != "rtsp://cam/live" {
 		t.Fatalf("expected X-Source-URL header, got %q", headers["X-Source-URL"])
@@ -175,7 +181,7 @@ func TestRTSPAudioEvent_Headers(t *testing.T) {
 	if headers["X-Audio-Channels"] != "2" {
 		t.Fatalf("expected X-Audio-Channels=2, got %q", headers["X-Audio-Channels"])
 	}
-	if e.GetHeader("Content-Type") != "audio/L16" {
+	if e.GetHeader("Content-Type") != AudioContentType {
 		t.Fatalf("GetHeader(Content-Type) mismatch")
 	}
 }
@@ -411,6 +417,16 @@ func TestRTSPSourceProcessor_Validate(t *testing.T) {
 			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": -1},
 			wantErr: true,
 		},
+		{
+			name:    "audio chunk larger than the buffer",
+			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": 2048, "audio_max_size": 1024},
+			wantErr: true,
+		},
+		{
+			name:    "audio chunk as large as the buffer",
+			spec:    map[string]interface{}{"url": "rtsp://cam/live", "media_type": "audio", "audio_chunk_size": 1024, "audio_max_size": 1024},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -492,5 +508,156 @@ func TestRTSPSourceProcessor_Convert_InvalidSpec(t *testing.T) {
 	}})
 	if err == nil {
 		t.Fatalf("expected error for invalid spec, got nil")
+	}
+}
+
+// Validate and Convert share one configuration entry point: defaults are
+// applied and invalid values are rejected in both.
+func TestParseConfiguration_DefaultsAndValidation(t *testing.T) {
+	conf, err := parseConfiguration(map[string]any{"url": "rtsp://camera/live", "media_type": "video"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.FrameInterval != 1 || conf.JPEGQuality != 80 || conf.RetryBackoff != 1000 {
+		t.Errorf("defaults not applied: %+v", conf)
+	}
+	for name, spec := range map[string]map[string]any{
+		"missing url":      {"media_type": "video"},
+		"bad media type":   {"url": "rtsp://camera/live", "media_type": "text"},
+		"negative retries": {"url": "rtsp://camera/live", "media_type": "audio", "max_retries": -1},
+		"unknown key":      {"url": "rtsp://camera/live", "media_type": "audio", "retry_backoff_ms": 10},
+	} {
+		if _, err := parseConfiguration(spec); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// MJPEG announced with a dynamic payload type (as go2rtc does) is accepted;
+// it used to be reported as "no supported video format".
+func TestIsDynamicMJPEG(t *testing.T) {
+	cases := []struct {
+		forma format.Format
+		want  bool
+	}{
+		{&format.Generic{PayloadTyp: 96, RTPMa: "JPEG/90000"}, true},
+		{&format.Generic{PayloadTyp: 97, RTPMa: "jpeg/90000"}, true},
+		{&format.Generic{PayloadTyp: 96, RTPMa: "H265/90000"}, false},
+		{&format.Generic{PayloadTyp: 96}, false},
+		{&format.H264{PayloadTyp: 96}, false},
+	}
+	for _, tc := range cases {
+		if got := isDynamicMJPEG(tc.forma); got != tc.want {
+			t.Errorf("isDynamicMJPEG(%#v) = %v, want %v", tc.forma, got, tc.want)
+		}
+	}
+}
+
+// max_retries must take effect against a server that accepts connections
+// and then delivers nothing. The retry counter used to be reset after any
+// attempt that lasted longer than the backoff, so with a short backoff the
+// source never gave up.
+func TestStartAsync_GivesUpOnServerThatDeliversNothing(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var attempts atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			attempts.Add(1)
+			go func() {
+				time.Sleep(30 * time.Millisecond) // longer than the backoff
+				conn.Close()
+			}()
+		}
+	}()
+
+	conf := NewConfiguration("rtsp://"+ln.Addr().String()+"/stream", MediaTypeVideo,
+		WithMaxRetries(2), WithRetryBackoff(1))
+	src := NewRTSPSource(conf)
+	done := make(chan error, 1)
+	go func() {
+		done <- src.StartAsync(context.Background(), &givingUpFactory{}, &nullSink{done: make(chan struct{})})
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "giving up after 2") {
+			t.Fatalf("expected the source to give up, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the source is still retrying after %d attempts", attempts.Load())
+	}
+}
+
+// givingUpFactory's flow discards its input and completes when it closes.
+type givingUpFactory struct{}
+
+func (givingUpFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range source.Out() {
+		}
+	}()
+	return done, nil
+}
+
+type nullSink struct{ done chan struct{} }
+
+func (s *nullSink) In() chan<- any   { return make(chan any) }
+func (s *nullSink) AwaitCompletion() {}
+
+// Stopping the source while it is still connecting to a server that does not
+// answer must not wait for the client's read timeout (about 10 s, nearly the
+// whole default stop budget).
+func TestStartAsync_StopsWhileConnecting(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, conn) // accepted, never answered
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+
+	src := NewRTSPSource(NewConfiguration("rtsp://"+ln.Addr().String()+"/stream", MediaTypeVideo))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- src.StartAsync(ctx, &givingUpFactory{}, &nullSink{done: make(chan struct{})})
+	}()
+	time.Sleep(300 * time.Millisecond) // inside DESCRIBE
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("the source took %v to stop", elapsed)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the source did not stop")
 	}
 }

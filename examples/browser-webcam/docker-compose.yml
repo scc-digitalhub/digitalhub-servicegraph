@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  # The detector service of the detections_consensus example, with the COCO
+  # model of the other examples.
+  detector:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # Serves the page. A browser lets a page use the camera only from a secure
+  # origin, and http://localhost is one; a file opened from disk may not be.
+  page:
+    image: python:3.11-slim
+    working_dir: /page
+    volumes:
+      - ./page:/page:ro
+    command: ["python", "-m", "http.server", "8000"]
+    ports:
+      - "8000:8000"

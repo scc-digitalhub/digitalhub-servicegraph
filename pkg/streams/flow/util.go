@@ -9,11 +9,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html/template"
+	"mime"
 	"strings"
 	"sync"
+	"text/template"
 
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
 // DoStream streams data from the outlet to inlet.
@@ -67,6 +70,32 @@ func SplitMulti(outlet streams.Outlet, count int, predicate func(in any) int) []
 	}()
 
 	return cond
+}
+
+// Route splits the stream into count flows. For every element, route returns
+// the index of the flow that receives it and the element to send there, which
+// may differ from the input (for example an error event replacing an element
+// that cannot be routed). An index outside [0, count) discards the element.
+func Route(outlet streams.Outlet, count int, route func(in any) (int, any)) []streams.Flow {
+	flows := make([]streams.Flow, count)
+	for i := range flows {
+		flows[i] = NewPassThrough()
+	}
+	// The goroutine reads its own copy: callers may overwrite the returned slice.
+	targets := append([]streams.Flow(nil), flows...)
+
+	go func() {
+		for element := range outlet.Out() {
+			if i, out := route(element); i >= 0 && i < count {
+				targets[i].In() <- out
+			}
+		}
+		for _, target := range targets {
+			close(target.In())
+		}
+	}()
+
+	return flows
 }
 
 // FanOut creates a number of identical flows from the single outlet.
@@ -207,32 +236,140 @@ func Flatten[T any](parallelism int) streams.Flow {
 	}, parallelism)
 }
 
+// MergeFunctionFromSpec builds the ensemble merge function described by spec
+// ("merge_mode" and, for "concat_template", "template"; for "expr", "expr";
+// optionally "name", the label of the node, which the errors name).
+// It returns nil when the merge mode is missing or unknown.
+//
+// The returned function fails fast: if any branch produced an error event
+// (status >= 400) that event is returned as the merge result, so a failed
+// branch is reported as an error instead of being concatenated into a
+// successful output.
 func MergeFunctionFromSpec(spec map[string]any) func([]any) streams.Event {
-	mode, ok := spec["merge_mode"]
-	if !ok {
-		return nil
-	}
-	switch strings.ToLower(mode.(string)) {
+	mode, _ := spec["merge_mode"].(string)
+	name, _ := spec["name"].(string)
+	var merge func([]any) streams.Event
+	switch strings.ToLower(mode) {
 	case "concat":
-		return Concat
+		merge = Concat
 	case "concat_template":
-		templateStr, ok := spec["template"].(string)
-		if !ok {
-			templateStr = ""
-		}
-		return func(values []any) streams.Event {
-			result, err := ConcatTemplate(values, templateStr)
+		templateStr, _ := spec["template"].(string)
+		// Parse once; a parse error is reported on every merge (validation
+		// rejects invalid templates at startup, so this is a safety net).
+		tmpl, parseErr := BuildConcatTemplate(templateStr)
+		merge = func(values []any) streams.Event {
+			ctx := contextOf(values)
+			if parseErr != nil {
+				return streams.NewErrorEvent(ctx, mergeFailure(name, parseErr), 500)
+			}
+			result, err := concatWithTemplate(values, tmpl)
 			if err != nil {
-				return streams.NewEventFrom(context.TODO(), "")
+				return streams.NewErrorEvent(ctx, mergeFailure(name, err), 500)
 			}
 			return result
 		}
+	case "expr":
+		source, _ := spec["expr"].(string)
+		// Compile once; a compile error is reported on every merge
+		// (validation rejects invalid expressions at startup, so this is a
+		// safety net).
+		program, compileErr := expr.CompileMerge(source)
+		if compileErr != nil {
+			merge = func(values []any) streams.Event {
+				return streams.NewErrorEvent(contextOf(values), mergeFailure(name, compileErr), 500)
+			}
+		} else {
+			merge = exprMerge(program, name)
+		}
+	default:
+		return nil
 	}
-
-	return nil
+	return failFastMerge(merge)
 }
 
+// failFastMerge wraps a merge function so that an error event among the
+// branch results is returned as the result of the merge.
+func failFastMerge(merge func([]any) streams.Event) func([]any) streams.Event {
+	return func(values []any) streams.Event {
+		for _, v := range values {
+			if streams.IsError(v) {
+				return v.(streams.Event)
+			}
+		}
+		return merge(values)
+	}
+}
+
+// exprMerge returns the merge function of the "expr" merge mode: the merged
+// body is the result of program over the branch results (see
+// expr.MergeVars). An expression that fails makes the merge an error event
+// (see expr.Status). name is the label of the ensemble.
+func exprMerge(program *expr.Program, name string) func([]any) streams.Event {
+	return func(values []any) streams.Event {
+		ctx := contextOf(values)
+		result, err := program.EvalResult(ctx, expr.MergeVars(values))
+		if err != nil {
+			return streams.NewErrorEvent(ctx, mergeFailure(name, err), expr.Status(err))
+		}
+		if result.Part != nil {
+			// A typed part (the image of a branch, say) is passed on as it
+			// is, not serialized.
+			merged, err := streams.NewGenericEventBuilder(ctx).WithMainPart(result.Part).
+				AddHeader("Content-Type", result.Part.ContentType()).WithStatus(200).Build()
+			if err != nil {
+				return streams.NewErrorEvent(ctx, mergeFailure(name, err), 500)
+			}
+			return merged
+		}
+		return newMergedEvent(ctx, result.Body, result.ContentType)
+	}
+}
+
+// mergeFailure returns err as the failure of the merge of the ensemble name.
+func mergeFailure(name string, err error) error {
+	if name == "" {
+		return fmt.Errorf("ensemble merge failed: %w", err)
+	}
+	return fmt.Errorf("ensemble %q: merge failed: %w", name, err)
+}
+
+// contextOf returns the context of the first event found in values.
+func contextOf(values []any) context.Context {
+	for _, v := range values {
+		if ev, ok := v.(streams.Event); ok && ev != nil && ev.GetContext() != nil {
+			return ev.GetContext()
+		}
+	}
+	return context.Background()
+}
+
+// baseContentType strips parameters (e.g. "; charset=utf-8") from a content type.
+func baseContentType(contentType string) string {
+	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
+		return mediaType
+	}
+	return strings.ToLower(strings.TrimSpace(contentType))
+}
+
+func newMergedEvent(ctx context.Context, body []byte, contentType string) streams.Event {
+	var headers map[string]string
+	if contentType != "" {
+		headers = map[string]string{"Content-Type": contentType}
+	}
+	event, _ := streams.NewGenericEvent(ctx, body, "", "", headers, nil, 200)
+	return event
+}
+
+// Concat merges branch results into one event. Entries that are nil (a branch
+// that did not contribute) are skipped.
 func Concat(values []any) streams.Event {
+	present := make([]any, 0, len(values))
+	for _, v := range values {
+		if v != nil {
+			present = append(present, v)
+		}
+	}
+	values = present
 	if len(values) == 0 {
 		return streams.NewEventFrom(context.TODO(), "")
 	}
@@ -245,71 +382,73 @@ func Concat(values []any) streams.Event {
 		return streams.NewEventFrom(context.TODO(), strings.Join(strValues, ""))
 	case []byte:
 		// return merged byte slice
-		var totalLen int
+		var merged []byte
 		for _, val := range values {
-			totalLen += len(val.([]byte))
-		}
-		merged := make([]byte, 0, totalLen)
-		for _, val := range values {
-			merged = append(merged, val.([]byte)...)
+			if b, ok := val.([]byte); ok {
+				merged = append(merged, b...)
+			}
 		}
 		return streams.NewEventFrom(context.TODO(), merged)
 	case streams.Event:
-		contentType := values[0].(streams.Event).GetContentType()
-		switch contentType {
-		case "text/plain":
-			strValues := make([]string, len(values))
-			for i, val := range values {
-				strValues[i] = fmt.Sprintf("%v", val.(streams.Event).GetBody())
+		ctx := contextOf(values)
+		bodies := make([][]byte, 0, len(values))
+		for _, val := range values {
+			if ev, ok := val.(streams.Event); ok && ev != nil {
+				bodies = append(bodies, ev.GetBody())
 			}
-			return streams.NewEventFrom(values[0].(streams.Event).GetContext(), strings.Join(strValues, ""))
+		}
+		switch baseContentType(values[0].(streams.Event).GetContentType()) {
 		case "application/json":
 			// merge as JSON array
-			jsonValues := make([]string, len(values))
-			for i, val := range values {
-				jsonValues[i] = string(val.(streams.Event).GetBody())
-			}
-			merged := fmt.Sprintf("[%s]", strings.Join(jsonValues, ","))
-			return streams.NewEventFrom(values[0].(streams.Event).GetContext(), []byte(merged))
+			merged := append([]byte{'['}, bytes.Join(bodies, []byte{','})...)
+			merged = append(merged, ']')
+			return newMergedEvent(ctx, merged, "application/json")
+		case "text/plain":
+			return newMergedEvent(ctx, bytes.Join(bodies, nil), "text/plain")
 		default:
 			// merge as byte slices
-			var totalLen int
-			for _, val := range values {
-				totalLen += len(val.(streams.Event).GetBody())
-			}
-			merged := make([]byte, 0, totalLen)
-			for _, val := range values {
-				merged = append(merged, val.(streams.Event).GetBody()...)
-			}
-			return streams.NewEventFrom(values[0].(streams.Event).GetContext(), merged)
+			return newMergedEvent(ctx, bytes.Join(bodies, nil), "")
 		}
 	default:
 		return streams.NewEventFrom(context.TODO(), "")
 	}
 }
 
+// BuildConcatTemplate parses an ensemble "concat_template" template. It is a
+// Go text/template (output is not HTML-escaped) with the same custom functions
+// available to node templates (jp, json, tensor, ...).
+func BuildConcatTemplate(templateStr string) (*template.Template, error) {
+	return util.BuildTemplate(templateStr, "concat")
+}
+
 // ConcatTemplate takes a list of values (byte slice, string, or streams.Event),
 // unmarshals their contents as JSON to maps, concatenates them, and applies
 // a specified text template. Returns the result as a streams.Event object.
 func ConcatTemplate(values []any, templateStr string) (streams.Event, error) {
-	// Parse the template
-	tmpl, err := template.New("concat").Parse(templateStr)
+	tmpl, err := BuildConcatTemplate(templateStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse template: %w", err)
 	}
+	return concatWithTemplate(values, tmpl)
+}
 
-	// Concatenate all values into a single map
-	concatenatedData := make([]map[string]any, 0)
-	ctx := context.TODO()
+func concatWithTemplate(values []any, tmpl *template.Template) (streams.Event, error) {
+	// Concatenate all values into a single slice of maps
+	concatenatedData := make([]map[string]any, 0, len(values))
+	ctx := contextOf(values)
 
 	for _, value := range values {
 		var data []byte
 
 		// Extract content based on type
 		switch v := value.(type) {
+		case nil:
+			// A branch that did not contribute keeps its position, as an
+			// empty object, so the template can still index branches.
+			concatenatedData = append(concatenatedData, map[string]any{})
+			continue
 		case streams.Event:
 			data = v.GetBody()
-			ctx = v.GetContext()
 		case []byte:
 			data = v
 		case string:

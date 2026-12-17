@@ -16,20 +16,21 @@ import (
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
-	ext "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/extension"
 )
 
 type testFactory struct{}
 
-func (f *testFactory) GenerateFlow(source streams.Source, sink streams.Sink) {
+func (f *testFactory) GenerateFlow(_ context.Context, source streams.Source, sink streams.Sink) (<-chan struct{}, error) {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for v := range source.Out() {
 			sink.In() <- v
 		}
-		if ch, ok := sink.(*ext.ChanSink); ok {
-			close(ch.Out)
-		}
+		close(sink.In())
+		sink.AwaitCompletion()
 	}()
+	return done, nil
 }
 
 func TestNewConfigurationDefaults(t *testing.T) {
@@ -99,7 +100,7 @@ func TestMJPEGSource_ProcessMultipartStream(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		src.processMultipartStream(ctx, &buf, mw.Boundary(), output)
+		src.processMultipartStream(ctx, &buf, mw.Boundary(), output, nil)
 		close(output)
 	}()
 
@@ -145,7 +146,7 @@ func TestMJPEGSource_FrameInterval(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		src.processMultipartStream(ctx, &buf, mw.Boundary(), output)
+		src.processMultipartStream(ctx, &buf, mw.Boundary(), output, nil)
 		close(output)
 	}()
 
@@ -198,9 +199,17 @@ func TestMJPEGSourceProcessor_Validate(t *testing.T) {
 		{
 			name: "negative timeout",
 			spec: map[string]interface{}{
-				"url": "http://example.com/stream",
+				"url":          "http://example.com/stream",
+				"read_timeout": -1,
 			},
 			wantErr: true,
+		},
+		{
+			name: "defaults applied when optional fields are omitted",
+			spec: map[string]interface{}{
+				"url": "http://example.com/stream",
+			},
+			wantErr: false,
 		},
 	}
 

@@ -751,3 +751,141 @@ func TestTemplateFunc_Raw_OutOfRange(t *testing.T) {
 		t.Fatalf("expected error for out-of-range values, got nil")
 	}
 }
+
+// Without a template the body is returned as is, whatever form the input
+// takes. An event used to cause a panic here, which silently stopped the
+// WebSocket node for graphs that set no input_template.
+func TestConvertBody_NoTemplateAcceptsEventsAndStrings(t *testing.T) {
+	ev, _ := streams.NewGenericEvent(context.Background(), []byte("from event"), "", "", nil, nil, 200)
+	for name, in := range map[string]any{"from event": ev, "from string": "from string", "from bytes": []byte("from bytes")} {
+		got, err := util.ConvertBody(in, nil)
+		if err != nil || string(got) != name {
+			t.Errorf("ConvertBody(%T, nil) = %q, %v; want %q", in, got, err, name)
+		}
+	}
+}
+
+// A value of the wrong type is an error; it used to be skipped silently,
+// producing a tensor with missing elements.
+func TestConvertTensorData_ChecksElementTypes(t *testing.T) {
+	data, count, err := util.ConvertTensorData([]byte(`[1, 2, 255]`), "UINT8")
+	if err != nil || count != 3 || string(data) != "\x01\x02\xff" {
+		t.Fatalf("valid data: got %v, %d, %v", data, count, err)
+	}
+	if data, count, err = util.ConvertTensorData([]byte(`1.5`), "FP32"); err != nil || count != 1 || len(data) != 4 {
+		t.Fatalf("single value: got %v, %d, %v", data, count, err)
+	}
+	for name, tc := range map[string][2]string{
+		"string among numbers": {`[1, "two", 3]`, "INT32"},
+		"nested array":         {`[[1, 2], [3, 4]]`, "FP32"},
+		"number for BOOL":      {`[1, 0]`, "BOOL"},
+		"number for BYTES":     {`[1]`, "BYTES"},
+		"unknown data type":    {`[1]`, "COMPLEX64"},
+	} {
+		if _, _, err := util.ConvertTensorData([]byte(tc[0]), tc[1]); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// Numbers and booleans given for string fields are accepted as text: values
+// written without quotes in YAML, or typed by a key=value override, used to
+// make decoding fail.
+func TestConvert_NumbersAndBooleansForStringFields(t *testing.T) {
+	type nested struct {
+		Name string `json:"name"`
+	}
+	type embedded struct {
+		Label string `json:"label"`
+	}
+	type config struct {
+		embedded
+		URL      string            `json:"url"`
+		Params   map[string]string `json:"params"`
+		Names    []string          `json:"names"`
+		Inner    *nested           `json:"inner"`
+		Count    int               `json:"count"`
+		Ratio    float64           `json:"ratio"`
+		Enabled  bool              `json:"enabled"`
+		Any      map[string]any    `json:"any"`
+		Untagged string
+	}
+	in := map[string]any{
+		"url":      "http://x",
+		"params":   map[string]any{"threshold": 0.8, "top_k": int64(3), "debug": true, "mode": "fast"},
+		"names":    []any{"a", 7.0},
+		"inner":    map[string]any{"name": 12.0},
+		"label":    false,
+		"count":    5.0,
+		"ratio":    0.5,
+		"enabled":  true,
+		"any":      map[string]any{"n": 1.5},
+		"untagged": 42.0,
+	}
+	var out config
+	if err := util.Convert(in, &out); err != nil {
+		t.Fatal(err)
+	}
+	wantParams := map[string]string{"threshold": "0.8", "top_k": "3", "debug": "true", "mode": "fast"}
+	for k, v := range wantParams {
+		if out.Params[k] != v {
+			t.Errorf("params[%s] = %q, want %q", k, out.Params[k], v)
+		}
+	}
+	if len(out.Names) != 2 || out.Names[1] != "7" || out.Inner.Name != "12" || out.Label != "false" || out.Untagged != "42" {
+		t.Errorf("strings not converted: %+v", out)
+	}
+	// Non-string fields keep their types; map[string]any is left alone.
+	if out.Count != 5 || out.Ratio != 0.5 || !out.Enabled || out.Any["n"] != 1.5 {
+		t.Errorf("other fields changed: %+v", out)
+	}
+	// The input is not modified.
+	if in["params"].(map[string]any)["threshold"] != 0.8 {
+		t.Error("the input map was modified")
+	}
+
+	// Text for a number is still an error, and so is an unknown field.
+	if err := util.Convert(map[string]any{"count": "five"}, &out); err == nil {
+		t.Error("text for a number field must be rejected")
+	}
+	if err := util.Convert(map[string]any{"unknown": 1.0}, &out); err == nil {
+		t.Error("unknown fields must still be rejected")
+	}
+}
+
+// Integer values out of the data type's range, or with a fraction, are
+// errors; they used to wrap silently (UINT8 300 became 44).
+func TestConvertTensorData_IntegerRanges(t *testing.T) {
+	for _, tc := range []struct {
+		data, dataType string
+		ok             bool
+	}{
+		{`[0, 255]`, "UINT8", true},
+		{`[300]`, "UINT8", false},
+		{`[-1]`, "UINT8", false},
+		{`[1.5]`, "UINT8", false},
+		{`[-128, 127]`, "INT8", true},
+		{`[128]`, "INT8", false},
+		{`[65535]`, "UINT16", true},
+		{`[65536]`, "UINT16", false},
+		{`[-32769]`, "INT16", false},
+		{`[4294967295]`, "UINT32", true},
+		{`[4294967296]`, "UINT32", false},
+		{`[2147483648]`, "INT32", false},
+		{`[-1]`, "UINT64", false},
+		// The largest 64-bit values are not exact in float64: they round to
+		// 2^64 and 2^63, which are out of range (and used to convert to a
+		// different value on each platform).
+		{`[18446744073709551615]`, "UINT64", false},
+		{`[18446744073709549568]`, "UINT64", true}, // the largest float64 below 2^64
+		{`[9223372036854775807]`, "INT64", false},
+		{`[9223372036854774784]`, "INT64", true}, // the largest float64 below 2^63
+		{`[-9223372036854775808]`, "INT64", true},
+		{`[1.5]`, "FP32", true},
+	} {
+		_, _, err := util.ConvertTensorData([]byte(tc.data), tc.dataType)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s: error = %v, want ok=%v", tc.dataType, tc.data, err, tc.ok)
+		}
+	}
+}

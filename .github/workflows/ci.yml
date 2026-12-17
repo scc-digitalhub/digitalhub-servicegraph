@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: © 2025 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Static checks and tests (with the race detector) on every push and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Vet & test
+    runs-on: ubuntu-latest
+    env:
+      # The health server binds a fixed port; tests start several App instances.
+      HEALTH_PORT: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go' | grep -v '\.pb\.go$'))
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...
+
+  # The graph designer (web/): the tests of its validation, which must agree
+  # with the start-up checks of the application.
+  test-web:
+    name: Test (web designer)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # package-lock.json is not committed (web/.gitignore), so npm ci and
+      # the lockfile-keyed npm cache of setup-node are not available.
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Test
+        run: npm test
+
+  # The media variant: the same checks with the build tags that link
+  # libjpeg-turbo and OpenH264 (see Dockerfile.media).
+  test-media:
+    name: Vet & test (media build tags)
+    runs-on: ubuntu-latest
+    env:
+      HEALTH_PORT: "0"
+      MEDIA_TAGS: "openh264 libjpegturbo"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install libjpeg-turbo and OpenH264
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libturbojpeg0-dev libopenh264-dev
+
+      - name: Vet
+        run: go vet -tags "$MEDIA_TAGS" ./...
+
+      - name: Test (race detector)
+        run: go test -race -count=1 -tags "$MEDIA_TAGS" ./...

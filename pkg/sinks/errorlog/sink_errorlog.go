@@ -49,6 +49,7 @@ func (s *LogSink) process() {
 	for element := range s.in {
 		if ev, ok := element.(streams.Event); ok {
 			slog.Warn("Error event discarded",
+				slog.String("id", string(ev.GetID())),
 				slog.Int("status", ev.GetStatus()),
 				slog.String("body", string(ev.GetBody())))
 		} else {

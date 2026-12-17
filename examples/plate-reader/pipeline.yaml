@@ -1,0 +1,194 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Licence plates read from a picture, checked against a watch list.
+#
+# A detector finds the plates; each plate is cut out of the picture and read
+# twice at once, by an OCR model and by a vision model. A reading is kept
+# when it has the shape of a current Italian or French plate: two letters,
+# three digits, two letters (AB123CD, AB-123-CD). A plate on the watch list
+# raises an alert. The reply lists every plate, with both readings.
+#
+#   curl --data-binary @examples/plate-reader/pictures/t2-paimpol.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/
+#
+# The watch list is the WATCHLIST environment variable, plates separated by
+# commas (default: BQ800YJ).
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "plate-reader"
+  nodes:
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    - type: "service"
+      name: "detect"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8082/detect"
+          params: {threshold: "0.4"}
+          forward_headers: []
+          output_expr: 'body.detections'
+
+    - type: "service"
+      name: "keep-detections"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            detections: 'body'
+
+    # Each plate with a margin of 6 pixels (a box is cut to the picture).
+    - type: "service"
+      name: "crop"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - crop:
+                boxes: |
+                  body.map(d, [d.box.xmin - 6.0, d.box.ymin - 6.0, d.box.xmax + 6.0, d.box.ymax + 6.0])
+            - encode: {quality: 95}
+          output_part: "crops"
+
+    # Each plate is read twice at once. The readings are made comparable:
+    # upper case, without spaces, dashes and dots. A failed reading counts as
+    # none (on_error: partial).
+    - type: "foreach"
+      name: "read"
+      config:
+        spec:
+          items: 'parts.crops'
+          on_error: "partial"
+      nodes:
+        - type: "ensemble"
+          name: "read-plate"
+          config:
+            spec:
+              on_error: "partial"
+              merge_mode: "expr"
+              expr: |
+                cel.bind(pattern, "^[A-Z]{2}[0-9]{3}[A-Z]{2}$",
+                cel.bind(ocr, results[0] == null ? [] : results[0],
+                cel.bind(vision, results[1] == null ? "" : results[1],
+                cel.bind(found, ocr.filter(t, t.matches(pattern)),
+                {
+                  "plate": size(found) > 0 ? found[0] : (vision.matches(pattern) ? vision : ""),
+                  "read_by":
+                    size(found) > 0 && found[0] == vision ? "both"
+                    : size(found) > 0 ? "ocr"
+                    : vision.matches(pattern) ? "vision"
+                    : "none",
+                  "ocr": ocr,
+                  "vision": vision
+                }))))
+          nodes:
+            - type: "service"
+              name: "ocr"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8088/ocr"
+                  params: {min_score: "0.5"}
+                  forward_headers: []
+                  timeout: 20
+                  output_expr: |
+                    body.lines.map(l, l.text.upperAscii()
+                      .replace(" ", "").replace("-", "").replace(".", "").replace("·", "").replace(":", ""))
+            - type: "service"
+              name: "vision"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${VISION_MODEL:-gemma3}"
+                  timeout: 60
+                  params:
+                    temperature: 0
+                    response_format:
+                      type: "json_schema"
+                      json_schema:
+                        name: "plate"
+                        strict: true
+                        schema:
+                          type: "object"
+                          properties:
+                            plate: {type: "string"}
+                          required: ["plate"]
+                          additionalProperties: false
+                  messages:
+                    - role: "user"
+                      content:
+                        - text: |
+                            Read the licence plate in this picture. Give its letters and digits
+                            only, without spaces or dashes, or "" if you cannot read it.
+                        - expr: 'body'
+                  output: "json"
+                  output_expr: |
+                    body.plate.upperAscii().replace(" ", "").replace("-", "").replace(".", "")
+
+    # Each reading with the box of its plate.
+    - type: "service"
+      name: "plates"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            zip(parts.detections, body).map(p, merge(p[1] == null ? {"plate": "", "read_by": "failed"} : p[1],
+              {"box": p[0].box, "score": p[0].score}))
+
+    - type: "service"
+      name: "keep-plates"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            plates: '{"plates": body}'
+
+    - type: "switch"
+      name: "watch"
+      nodes:
+        - type: "service"
+          name: "alert"
+          when: |
+            body.exists(p, p.plate != "" && p.plate in "${WATCHLIST:-BQ800YJ}".split(","))
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/alerts"
+              forward_headers: []
+              timeout: 5
+              input_expr: |
+                {"plates": parts.plates.plates.filter(p, p.plate != "" && p.plate in "${WATCHLIST:-BQ800YJ}".split(",")).map(p, p.plate)}
+        - type: "service"
+          name: "not-watched"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    - type: "service"
+      name: "reply"
+      config:
+        kind: "transform"
+        spec:
+          expr: 'parts.plates'
+
+error:
+  kind: "errorlog"

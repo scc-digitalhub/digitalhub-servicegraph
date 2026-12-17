@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# How many people are in each zone of a camera's view, twice a second.
+#
+# A detector finds the people in the frame. An expression tells which zone
+# each person stands in: the point under the person's feet (the middle of the
+# bottom of the box) inside the zone's polygon. The counts go to InfluxDB as
+# a time series, and the frame, with the zones and the people drawn, is
+# served at http://localhost:7777/stream.
+#
+# The zones are polygons in the pixels of the frame, set in the first node.
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://${GO2RTC_HOST:-localhost}:1985/api/stream.mjpeg?src=street"
+    frame_interval: 15         # 30 frames a second: 2 a second
+
+output:
+  kind: "mjpeg"
+  spec:
+    port: 7777
+    path: "/stream"
+
+flow:
+  type: "sequence"
+  name: "occupancy"
+  nodes:
+    # The frame, and the zones. Coordinates are written with a decimal point:
+    # they are compared with the detector's numbers, which are doubles.
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+            zones: |
+              [
+                {"name": "terrace", "polygon": [[60.0, 255.0], [300.0, 270.0], [310.0, 360.0], [60.0, 385.0]]},
+                {"name": "walkway", "polygon": [[310.0, 275.0], [700.0, 275.0], [720.0, 380.0], [310.0, 380.0]]},
+                {"name": "shops",   "polygon": [[700.0, 265.0], [960.0, 265.0], [960.0, 360.0], [720.0, 370.0]]}
+              ]
+
+    - type: "service"
+      name: "detect"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8081/detect"
+          params: {threshold: "0.35", class_filter: "person"}
+          forward_headers: []
+          output_expr: 'body.detections'
+
+    # Point in polygon by ray casting: count the edges of the polygon that a
+    # horizontal ray from the point to the right crosses; an odd count means
+    # inside.
+    - type: "service"
+      name: "count"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            cel.bind(feet, body.map(d, {"x": (d.box.xmin + d.box.xmax) / 2.0, "y": d.box.ymax, "box": d.box}),
+            cel.bind(zones, parts.zones.map(z,
+              cel.bind(n, size(z.polygon),
+              cel.bind(inside, feet.filter(p,
+                  size(lists.range(n).filter(i,
+                    cel.bind(a, z.polygon[i], cel.bind(b, z.polygon[(i + 1) % n],
+                      (a[1] > p.y) != (b[1] > p.y) &&
+                      p.x < (b[0] - a[0]) * (p.y - a[1]) / (b[1] - a[1]) + a[0])))) % 2 == 1),
+              {
+                "name": z.name,
+                "count": size(inside),
+                "box": [math.least(z.polygon.map(q, q[0])), math.least(z.polygon.map(q, q[1])),
+                        math.greatest(z.polygon.map(q, q[0])), math.greatest(z.polygon.map(q, q[1]))]
+              }))),
+            {
+              "frame": origin.headers["x-frame-number"],
+              "people": size(body),
+              "zones": zones,
+              "boxes": body.map(d, d.box)
+            }))
+
+    - type: "service"
+      name: "keep-report"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            report: 'body'
+
+    # The counts to InfluxDB, one line of its line protocol per zone. The
+    # call is one branch of an ensemble whose other branch passes the event
+    # on, with on_error: partial: if InfluxDB is down, the stream goes on.
+    - type: "ensemble"
+      name: "record"
+      config:
+        spec:
+          on_error: "partial"
+          merge_mode: "expr"
+          expr: 'results[1]'
+      nodes:
+        - type: "service"
+          name: "influxdb"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8086/api/v2/write"
+              params: {org: "examples", bucket: "occupancy", precision: "ms"}
+              headers:
+                Authorization: "Token ${INFLUX_TOKEN:-examples-token}"
+                Content-Type: "text/plain; charset=utf-8"
+              forward_headers: []
+              timeout: 5
+              circuit_breaker: {failure_threshold: 3, reset_timeout: 30}
+              input_expr: |
+                body.zones.map(z, "occupancy,zone=" + z.name + " people=" + string(z.count) + "i").join("\n")
+        - type: "service"
+          name: "pass"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    # The zones (their bounding boxes, as draw_boxes draws rectangles) with
+    # their counts, and the people.
+    - type: "service"
+      name: "draw"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - draw_boxes:
+                boxes: 'parts.report.zones.map(z, z.box)'
+                labels: 'parts.report.zones.map(z, z.name + ": " + string(z.count))'
+                color: [255, 200, 0]
+                thickness: 2
+            - draw_boxes:
+                boxes: 'parts.report.boxes'
+                color: [0, 220, 0]
+                thickness: 1
+            - encode: {quality: 85}
+
+error:
+  kind: "errorlog"

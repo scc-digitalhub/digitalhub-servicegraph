@@ -43,7 +43,7 @@ flow:
               "status": {{ . | jp "$.status" | json }},
               "count": {{ . | jp "$.count" | json }},
               "saved_images": {{ . | jp "$.saved_images" | json }},
-              "crops_b64": {{ . | jp "$.saved_images[*].image_b64" | json }}
+              "crops_b64": [{{ range $i, $crop := jp "$.saved_images" . }}{{ if $i }}, {{ end }}{{ $crop.image_b64 | json }}{{ end }}]
             }
 
     - type: "service"

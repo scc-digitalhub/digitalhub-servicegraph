@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -54,7 +55,7 @@ func NewMJPEGSink(conf Configuration) (*MJPEGSink, error) {
 		logger:  logger,
 	}
 
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(conf.Port))
+	ln, err := net.Listen("tcp", net.JoinHostPort(conf.Host, strconv.Itoa(conf.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("mjpeg sink: failed to listen on port %d: %w", conf.Port, err)
 	}
@@ -231,25 +232,40 @@ type MJPEGProcessor struct {
 }
 
 func (p *MJPEGProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	conf := &Configuration{}
-	if err := util.Convert(output.Spec, conf); err != nil {
+	conf, err := parseConfiguration(output.Spec)
+	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.Port, conf.Path)
 	return NewMJPEGSink(*conf)
 }
 
 func (p *MJPEGProcessor) Validate(output model.OutputSpec) error {
+	_, err := parseConfiguration(output.Spec)
+	return err
+}
+
+// parseConfiguration is the single entry point turning a sink spec into a
+// Configuration: decode (strict), validate, apply defaults. Both Validate and
+// Convert use it so they always agree.
+//
+// An omitted port means the documented default; an explicit "port: 0" asks
+// the OS for a free port.
+func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	conf := &Configuration{}
-	if err := util.Convert(output.Spec, conf); err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.Port < 0 || conf.Port > 65535 {
-		return fmt.Errorf("mjpeg sink: invalid port %d", conf.Port)
+		return nil, fmt.Errorf("mjpeg sink: invalid port %d", conf.Port)
 	}
-	// validate that path begins with /
 	if conf.Path != "" && conf.Path[0] != '/' {
-		return fmt.Errorf("mjpeg sink: path must begin with '/': %q", conf.Path)
+		return nil, fmt.Errorf("mjpeg sink: path must begin with '/': %q", conf.Path)
 	}
-	return nil
+	port := conf.Port
+	if _, set := spec["port"]; !set {
+		port = defaultPort
+	}
+	withDefaults := NewConfiguration(port, conf.Path)
+	withDefaults.Host = strings.TrimSpace(conf.Host)
+	return withDefaults, nil
 }

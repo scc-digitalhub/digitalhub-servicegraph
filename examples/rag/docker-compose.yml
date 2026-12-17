@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Qdrant stores the documents; Ollama serves the embedding and chat models.
+# With Ollama already running on this machine, start Qdrant only:
+# docker compose up -d qdrant
+
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant:/qdrant/storage
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  # Downloads the two models into the Ollama service once, then exits.
+  pull-models:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull ${EMBEDDING_MODEL:-all-minilm} && ollama pull ${CHAT_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  qdrant:
+  ollama:

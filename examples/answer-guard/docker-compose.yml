@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The example needs only Ollama with two models. With Ollama installed on this
+# machine, pull them there instead:  ollama pull gemma3 && ollama pull llama-guard3:1b
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  pull-models:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull ${CHAT_MODEL:-gemma3} && ollama pull ${GUARD_MODEL:-llama-guard3:1b}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  ollama:

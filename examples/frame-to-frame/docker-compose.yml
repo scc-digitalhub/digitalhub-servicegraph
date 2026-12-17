@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads the model into models/.
+
+services:
+  # Plays the street scene of the "pipeline" example in a loop, as MJPEG.
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "./go2rtc:/config"
+      - "../pipeline/config/video.mp4:/media/video.mp4:ro"
+    ports:
+      - "1985:1984"
+
+  # The ONNX models of models/, served over the Open Inference Protocol by
+  # Triton's server (see ../onnx-server).
+  onnx-server:
+    build: ../onnx-server
+    image: servicegraph-examples/onnx-server:latest
+    volumes:
+      - "./models:/models:ro"
+    ports:
+      - "8000:8000"   # HTTP
+      - "8001:8001"   # gRPC

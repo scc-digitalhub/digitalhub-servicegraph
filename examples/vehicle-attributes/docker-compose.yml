@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads CLIP (into ../visual-search/models) and
+# the pictures. The vision model comes from Ollama on this machine; to run it
+# in a container as well:  docker compose --profile ollama up -d
+
+services:
+  # The detector service of the detections_consensus example, with the COCO
+  # model of the other examples (asked for vehicles only).
+  detector:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # CLIP's two halves (see ../visual-search and ../onnx-server).
+  onnx-server:
+    build: ../onnx-server
+    image: servicegraph-examples/onnx-server:latest
+    volumes:
+      - "../visual-search/models:/models:ro"
+    ports:
+      - "8000:8000"
+      - "8001:8001"
+
+  tokenizer:
+    build:
+      context: ../visual-search
+      dockerfile: Dockerfile-tokenizer
+    image: servicegraph-examples/clip-tokenizer:latest
+    volumes:
+      - "../visual-search/models/tokenizer.json:/models/tokenizer.json:ro"
+    ports:
+      - "8089:8089"
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  pull-model:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${VISION_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  ollama:

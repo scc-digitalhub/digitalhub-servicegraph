@@ -1,0 +1,12 @@
+{
+  "documents": [
+    {"id": 1, "text": "Service Graph runs a graph of nodes over events: a source receives data, nodes call services or transform the data, and sinks deliver the results."},
+    {"id": 2, "text": "A transform node with parts keeps a value, such as the picture a caller sent, as a named part. Named parts travel with the event, so a later node can still use the picture after a detector replaced the body with JSON."},
+    {"id": 3, "text": "The media node crops, resizes, blurs and converts images to tensors, and resamples audio, without calling a service. Its operations are native code; boxes and regions are given as expressions."},
+    {"id": 4, "text": "A foreach node processes every element of a list on its own, for example every crop of a picture, and gathers the results into one event in the order of the elements."},
+    {"id": 5, "text": "A queue in front of a node with overflow drop_oldest keeps a live stream in real time: when the node is slow, the oldest waiting event is dropped and counted in a metric."},
+    {"id": 6, "text": "Expressions are written in CEL. JSON numbers are doubles, so body.count + 1 is an error; write body.count + 1.0. Reading a missing field is an error; test it with has() or give a default with .?field.orValue()."},
+    {"id": 7, "text": "The openai node calls services that speak the OpenAI API, such as vLLM, Ollama or KubeAI. Pictures and audio given by expressions are sent as image and audio parts of a chat message."},
+    {"id": 8, "text": "A circuit breaker stops calling a service after a number of consecutive failures; events then fail at once with status 503 until a trial call succeeds."}
+  ]
+}

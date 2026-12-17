@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -406,7 +408,18 @@ func float16ToFloat32(bits uint16) float32 {
 // Convert serialises in to JSON and decodes it into out. Decoding rejects
 // unknown fields so that misspelled or unsupported configuration keys are
 // surfaced to the caller instead of being silently ignored.
+//
+// Numbers and booleans given for a field of string type are converted to
+// their text form (0.8 becomes "0.8", true becomes "true"), including inside
+// maps and lists of strings. Configuration values can come from YAML written
+// without quotes or from key=value command-line overrides, which are typed by
+// their appearance; a query parameter such as threshold: 0.8 must still reach
+// a map[string]string. Other mismatches (text for a number, for instance)
+// remain errors.
 func Convert(in, out any) error {
+	if t := reflect.TypeOf(out); t != nil {
+		in = coerceToStrings(in, t)
+	}
 	data, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -417,6 +430,136 @@ func Convert(in, out any) error {
 		return err
 	}
 	return nil
+}
+
+var jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+
+// coerceToStrings returns value with every number or boolean that the target
+// type t expects as a string replaced by its text form. value is the generic
+// form of a configuration (maps, slices and scalars, as decoded from YAML or
+// JSON); it is not modified. Parts of value that t does not describe are
+// returned unchanged, so decoding still reports them.
+func coerceToStrings(value any, t reflect.Type) any {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	// A type that decodes itself decides what it accepts.
+	if t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+		return value
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return scalarText(value)
+	case reflect.Map:
+		m, ok := value.(map[string]any)
+		if !ok || t.Key().Kind() != reflect.String {
+			return value
+		}
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			out[k] = coerceToStrings(v, t.Elem())
+		}
+		return out
+	case reflect.Slice, reflect.Array:
+		list, ok := value.([]any)
+		if !ok {
+			return value
+		}
+		out := make([]any, len(list))
+		for i, v := range list {
+			out[i] = coerceToStrings(v, t.Elem())
+		}
+		return out
+	case reflect.Struct:
+		m, ok := value.(map[string]any)
+		if !ok {
+			return value
+		}
+		fields := jsonFields(t)
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if field, ok := lookupJSONField(fields, k); ok {
+				v = coerceToStrings(v, field)
+			}
+			out[k] = v
+		}
+		return out
+	}
+	return value
+}
+
+// scalarText returns the text form of a number or boolean, and any other
+// value unchanged.
+func scalarText(value any) any {
+	switch v := value.(type) {
+	case bool:
+		return strconv.FormatBool(v)
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case json.Number:
+		return v.String()
+	}
+	return value
+}
+
+// jsonFields maps the JSON names of the exported fields of struct type t,
+// including those promoted from embedded structs, to their types.
+func jsonFields(t reflect.Type) map[string]reflect.Type {
+	fields := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" {
+			embedded := f.Type
+			for embedded.Kind() == reflect.Pointer {
+				embedded = embedded.Elem()
+			}
+			if embedded.Kind() == reflect.Struct {
+				for k, v := range jsonFields(embedded) {
+					if _, taken := fields[k]; !taken {
+						fields[k] = v
+					}
+				}
+				continue
+			}
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+// lookupJSONField finds a field by JSON name the way encoding/json does: an
+// exact match first, then a case-insensitive one.
+func lookupJSONField(fields map[string]reflect.Type, name string) (reflect.Type, bool) {
+	if t, ok := fields[name]; ok {
+		return t, true
+	}
+	for k, t := range fields {
+		if strings.EqualFold(k, name) {
+			return t, true
+		}
+	}
+	return nil, false
 }
 
 func ValidateJSONPath(jsonPath string) error {
@@ -485,12 +628,10 @@ func BuildTemplate(templateStr, templateName string) (*template.Template, error)
 	return tmpl, nil
 }
 
-// ConvertBody applies a template to the body of an event treating the body as a string. If t is nil, it returns the original body as []byte.
+// ConvertBody applies a template to the body of an event treating the body as
+// a string. in may be an event, a string or a byte slice. If t is nil, it
+// returns the body unchanged.
 func ConvertBody(in any, t *template.Template) ([]byte, error) {
-	if t == nil {
-		return in.([]byte), nil
-	}
-
 	var body []byte
 	switch bodyType := in.(type) {
 	case streams.Event:
@@ -501,6 +642,9 @@ func ConvertBody(in any, t *template.Template) ([]byte, error) {
 		body = bodyType
 	default:
 		body = []byte(fmt.Sprintf("%v", bodyType))
+	}
+	if t == nil {
+		return body, nil
 	}
 
 	var sb strings.Builder
@@ -545,110 +689,201 @@ func decodeRawBytesMarkers(s string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// convert string representation of
+// ConvertTensorData converts the JSON representation of a tensor - a flat
+// array of values, or a single value - into the raw little-endian bytes of
+// the given Inference Protocol v2 data type. It returns the bytes and the
+// number of elements.
+//
+// Every element must have the JSON type the data type calls for (a number, a
+// boolean for BOOL, a string for BYTES); anything else is an error, so a
+// malformed template result is reported instead of producing a tensor with
+// missing elements.
 func ConvertTensorData(data []byte, dataType string) ([]byte, int64, error) {
-	// string representation
 	var value any
-	err := json.Unmarshal(data, &value)
-	if err != nil {
+	if err := json.Unmarshal(data, &value); err != nil {
 		return data, 0, err
 	}
-	switch vType := value.(type) {
-	case []any:
-		res := make([]byte, 0)
-		for _, elem := range vType {
-			value := ConvertElement(elem, dataType)
-			res = append(res, value...)
+	elements, isArray := value.([]any)
+	if !isArray {
+		converted, err := ConvertElement(value, dataType)
+		if err != nil {
+			return nil, 0, err
 		}
-		return res, int64(len(vType)), nil
-	case any:
-		value := ConvertElement(vType, dataType)
-		return value, 1, nil
+		return converted, 1, nil
 	}
-	return data, 0, nil
+	res := make([]byte, 0, len(elements))
+	for i, elem := range elements {
+		converted, err := ConvertElement(elem, dataType)
+		if err != nil {
+			return nil, 0, fmt.Errorf("element %d: %w", i, err)
+		}
+		res = append(res, converted...)
+	}
+	return res, int64(len(elements)), nil
 }
 
-func ConvertElement(elem any, dataType string) []byte {
-	switch dataType {
+// ConvertElement converts one JSON value to the raw little-endian bytes of
+// the given Inference Protocol v2 data type.
+func ConvertElement(elem any, dataType string) ([]byte, error) {
+	mismatch := func(expected string) error {
+		if _, nested := elem.([]any); nested {
+			return fmt.Errorf("tensor: nested arrays are not supported, the data must be a flat array of %s values", dataType)
+		}
+		return fmt.Errorf("tensor: expected %s for data type %s, got %T", expected, dataType, elem)
+	}
+	switch strings.ToUpper(dataType) {
 	case "BOOL":
-		if b, ok := elem.(bool); ok {
-			if b {
-				return []byte{1}
-			}
-			return []byte{0}
+		b, ok := elem.(bool)
+		if !ok {
+			return nil, mismatch("a boolean")
 		}
+		if b {
+			return []byte{1}, nil
+		}
+		return []byte{0}, nil
 	case "BYTES":
-		if b, ok := elem.([]byte); ok {
-			return b
+		switch v := elem.(type) {
+		case string:
+			return []byte(v), nil
+		case []byte:
+			return v, nil
 		}
-		return []byte(elem.(string))
-	case "UINT8":
-		if f, ok := elem.(float64); ok {
-			return []byte{byte(f)}
-		}
-	case "INT8":
-		if f, ok := elem.(float64); ok {
-			return []byte{byte(int8(f))}
-		}
-	case "UINT16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, uint16(f))
-			return res
-		}
-	case "INT16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, uint16(int16(f)))
-			return res
-		}
-	case "UINT32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, uint32(f))
-			return res
-		}
-	case "INT32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, uint32(int32(f)))
-			return res
-		}
-	case "UINT64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, uint64(f))
-			return res
-		}
-	case "INT64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, uint64(int64(f)))
-			return res
-		}
-	case "FP16":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 2)
-			binary.LittleEndian.PutUint16(res, float32ToFloat16(float32(f)))
-			return res
-		}
-	case "FP32":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 4)
-			binary.LittleEndian.PutUint32(res, math.Float32bits(float32(f)))
-			return res
-		}
-	case "FP64":
-		if f, ok := elem.(float64); ok {
-			res := make([]byte, 8)
-			binary.LittleEndian.PutUint64(res, math.Float64bits(f))
-			return res
-		}
+		return nil, mismatch("a string")
 	}
-	return nil
+
+	f, ok := elem.(float64)
+	if !ok {
+		return nil, mismatch("a number")
+	}
+	// integer checks that f is a whole number in [lo, end); a value out of
+	// range used to wrap silently (UINT8 300 became 44). The upper bound is
+	// exclusive because it must be exact in float64: math.MaxInt64 is not,
+	// it rounds to 2^63, which is out of range.
+	integer := func(lo, end float64) error {
+		if f != math.Trunc(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("tensor: %v is not an integer, as data type %s requires", f, dataType)
+		}
+		if f < lo || f >= end {
+			return fmt.Errorf("tensor: %v is out of range for data type %s", f, dataType)
+		}
+		return nil
+	}
+	switch strings.ToUpper(dataType) {
+	case "UINT8":
+		if err := integer(0, 1<<8); err != nil {
+			return nil, err
+		}
+		return []byte{byte(f)}, nil
+	case "INT8":
+		if err := integer(math.MinInt8, 1<<7); err != nil {
+			return nil, err
+		}
+		return []byte{byte(int8(f))}, nil
+	case "UINT16":
+		if err := integer(0, 1<<16); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint16(nil, uint16(f)), nil
+	case "INT16":
+		if err := integer(math.MinInt16, 1<<15); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint16(nil, uint16(int16(f))), nil
+	case "UINT32":
+		if err := integer(0, 1<<32); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint32(nil, uint32(f)), nil
+	case "INT32":
+		if err := integer(math.MinInt32, 1<<31); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint32(nil, uint32(int32(f))), nil
+	case "UINT64":
+		// float64 holds integers exactly up to 2^53; larger JSON numbers
+		// have already lost precision when they were decoded.
+		if err := integer(0, 0x1p64); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint64(nil, uint64(f)), nil
+	case "INT64":
+		if err := integer(-0x1p63, 0x1p63); err != nil {
+			return nil, err
+		}
+		return binary.LittleEndian.AppendUint64(nil, uint64(int64(f))), nil
+	case "FP16":
+		return binary.LittleEndian.AppendUint16(nil, float64ToFloat16(f)), nil
+	case "FP32":
+		return binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(f))), nil
+	case "FP64":
+		return binary.LittleEndian.AppendUint64(nil, math.Float64bits(f)), nil
+	}
+	return nil, fmt.Errorf("tensor: unsupported data type %q", dataType)
 }
 
+// float32ToFloat16 converts a float32 to IEEE 754 half precision (binary16);
+// see float64ToFloat16 (a float32 is exactly representable as a float64).
 func float32ToFloat16(f float32) uint16 {
-	bits := math.Float32bits(f)
-	return uint16(bits >> 16)
+	return float64ToFloat16(float64(f))
+}
+
+// float64ToFloat16 converts a float64 to IEEE 754 half precision (binary16),
+// rounding to nearest even once. (Going through float32 first rounds twice,
+// which is off by one unit in the last place when the first rounding lands
+// exactly half-way between two half-precision values.) Values beyond the
+// half-precision range become infinity; values below the smallest subnormal
+// become (signed) zero.
+func float64ToFloat16(f float64) uint16 {
+	const mantBits = 52
+	bits := math.Float64bits(f)
+	sign := uint16((bits >> 48) & 0x8000)
+	exp := int((bits>>mantBits)&0x7FF) - 1023 // unbiased exponent
+	mant := bits & (1<<mantBits - 1)
+
+	// roundShift drops the low shift bits of m, rounding to nearest even.
+	roundShift := func(m uint64, shift uint) uint64 {
+		if shift >= 64 {
+			return 0
+		}
+		kept := m >> shift
+		rem := m & (1<<shift - 1)
+		halfway := uint64(1) << (shift - 1)
+		if rem > halfway || (rem == halfway && kept&1 == 1) {
+			kept++
+		}
+		return kept
+	}
+
+	switch {
+	case exp == 1024: // Inf or NaN
+		if mant != 0 {
+			return sign | 0x7E00 // quiet NaN
+		}
+		return sign | 0x7C00
+	case exp > 15: // overflow -> Inf
+		return sign | 0x7C00
+	case exp >= -14: // normalized half
+		// A carry out of the mantissa correctly rolls into the exponent (and
+		// into Inf at the top of the range).
+		half := uint64(exp+15)<<10 + roundShift(mant, mantBits-10)
+		return sign | uint16(half)
+	case exp >= -25: // subnormal half (exp == -25 can still round up to the smallest subnormal)
+		// The value is mant * 2^(exp-52) with the implicit leading 1
+		// restored; in units of the smallest subnormal (2^-24) that is
+		// mant >> (28 - exp).
+		return sign | uint16(roundShift(mant|1<<mantBits, uint(mantBits-24-exp)))
+	default: // underflow -> signed zero
+		return sign
+	}
+}
+
+// Float16Bits returns the IEEE 754 half-precision (binary16) encoding of f,
+// rounded to nearest even.
+func Float16Bits(f float32) uint16 {
+	return float32ToFloat16(f)
+}
+
+// Float16FromBits returns the value of an IEEE 754 half-precision number.
+func Float16FromBits(bits uint16) float32 {
+	return float16ToFloat32(bits)
 }

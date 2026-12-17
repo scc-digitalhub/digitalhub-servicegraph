@@ -6,41 +6,249 @@ package app
 
 import (
 	"context"
-	"expvar"
 	"fmt"
-	"log"
 	"log/slog"
-	"net/http"
-	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/ohler55/ojg/jp"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
-	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/errorlog"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/flow"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
+// sharedResources is what the flows of a run share: the factory of every
+// service node, the parsed spec of every ensemble, the compiled conditions of
+// the switch branches and the label of every node.
+type sharedResources struct {
+	factories map[*model.Node]nodes.Factory
+	ensembles map[*model.Node]*flow.EnsembleSpec
+	// foreachs holds the parsed spec of every foreach node.
+	foreachs map[*model.Node]*flow.ForEachSpec
+	// whens holds the compiled "when" condition of every switch branch that
+	// has one.
+	whens map[*model.Node]*expr.Program
+	// labels names every node in logs and metrics: its own name, or a
+	// generated one ("http-2") for an unnamed node.
+	labels map[*model.Node]string
+}
+
 type App struct {
 	sources.FlowFactory
-	graph   *model.Graph
-	errorCh chan any // fan-in channel that receives error events from all ErrorFilters
-	source  sources.Source
+	graph  *model.Graph
+	source sources.Source
+
+	// errPath is the current (or last) run's path from the flows to the
+	// error sink. errMu guards it, and its channel against being closed
+	// while a flow is still reporting an error event.
+	errMu   sync.RWMutex
+	errPath *errorPath
+
+	// srcMu guards source, which is set by RunWithContext and read by
+	// SourcePort from other goroutines.
+	srcMu sync.RWMutex
+
+	// What the flows of the graph share (see prepare), built for a run and
+	// released when it ends, so an App can be run again. prepMu guards shared
+	// and released; the resources themselves are not modified once built.
+	// released is set when a run has released them: a flow requested after
+	// that (a late connection, say) is refused rather than given resources
+	// that nothing would release.
+	prepMu   sync.Mutex
+	shared   *sharedResources
+	released bool
+	// drops rate-limits the log lines about events dropped by node queues.
+	dropMu sync.Mutex
+	drops  map[string]*dropLog
+
+	// state is the lifecycle state reported by the readiness endpoint.
+	state atomic.Int32
+	// stopRequested is set as soon as the run's context ends, whatever the
+	// state at that moment (it may still be starting). runDone is that
+	// context's Done channel, so that the end is known even before the
+	// goroutine that sets stopRequested has run.
+	stopRequested atomic.Bool
+	runDone       atomic.Pointer[<-chan struct{}]
+}
+
+// stopping reports whether the current run has been asked to stop.
+func (a *App) stopping() bool {
+	if a.stopRequested.Load() {
+		return true
+	}
+	if done := a.runDone.Load(); done != nil {
+		select {
+		case <-*done:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// errorPath carries the error events of one run from the flows to the error
+// sink. Each run has its own, so that a forwarder left behind by a run
+// (its error sink never finished) cannot touch the next run's counts.
+type errorPath struct {
+	ch chan any
+	// closed is set, under App.errMu, when ch is closed.
+	closed bool
+	// stop is closed (release) when reports that find ch full must stop
+	// waiting for room: see watchErrorSink.
+	stop    chan struct{}
+	stopped atomic.Bool
+	// dropped counts the reports given up (stop closed, or ch already
+	// closed), queued those put on ch, handed those the forwarder handed to
+	// the error sink: what was queued but not handed is lost too when the
+	// error sink does not finish.
+	dropped, queued, handed atomic.Int64
+	// progress is the time (Unix nanoseconds) of the last sign that the
+	// error sink keeps up: an event handed to it, or ch found with room.
+	progress atomic.Int64
+}
+
+// errorChannelSize is how many error events can wait for the error sink.
+const errorChannelSize = 64
+
+func newErrorPath() *errorPath {
+	p := &errorPath{ch: make(chan any, errorChannelSize), stop: make(chan struct{})}
+	p.progress.Store(time.Now().UnixNano())
+	return p
+}
+
+// release makes reports that find the channel full give up instead of
+// waiting for room.
+func (p *errorPath) release() {
+	if p.stopped.CompareAndSwap(false, true) {
+		close(p.stop)
+	}
+}
+
+// lost returns how many error events were reported but not handed to the
+// error sink.
+func (p *errorPath) lost() int64 {
+	return p.dropped.Load() + p.queued.Load() - p.handed.Load()
+}
+
+// reportError counts an error event and hands a copy to the error sink. It is
+// safe to call from any flow goroutine, including after shutdown has closed
+// the error channel (the event is then counted as lost).
+func (a *App) reportError(e any) {
+	metricEventsErr.Add(1)
+	metrics.EventsError.Inc()
+	a.errMu.RLock()
+	defer a.errMu.RUnlock()
+	p := a.errPath
+	if p == nil {
+		return
+	}
+	if p.closed {
+		p.dropped.Add(1)
+		return
+	}
+	// A slow error sink slows the flows down (back-pressure), until the
+	// path is released during the stop (see watchErrorSink).
+	select {
+	case p.ch <- e:
+		p.queued.Add(1)
+		return
+	default:
+	}
+	select {
+	case p.ch <- e:
+		p.queued.Add(1)
+	case <-p.stop:
+		p.dropped.Add(1)
+	}
+}
+
+// errorsLost returns how many error events of the current (or last) run were
+// reported but not handed to the error sink: dropped during the stop, still
+// queued when the error sink stopped taking them, or reported after the run.
+func (a *App) errorsLost() int64 {
+	a.errMu.RLock()
+	defer a.errMu.RUnlock()
+	if a.errPath == nil {
+		return 0
+	}
+	return a.errPath.lost()
+}
+
+// openErrors creates the error path of a run.
+func (a *App) openErrors() *errorPath {
+	p := newErrorPath()
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	a.errPath = p
+	return p
+}
+
+// closeErrors closes the run's error channel. Reports still waiting for room
+// on it are released first (see reportError).
+func (a *App) closeErrors(p *errorPath) {
+	p.release()
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	if !p.closed {
+		p.closed = true
+		close(p.ch)
+	}
+}
+
+// errorSinkStall is how long, during the stop, the error sink may make no
+// progress with reports waiting before they are given up.
+const errorSinkStall = time.Second
+
+// watchErrorSink runs during the stop. Error reports keep waiting for the
+// error sink while it makes progress, so a merely slow sink loses nothing;
+// they are given up (release) when it has made no progress for
+// errorSinkStall with reports waiting, or when only a quarter of the stop
+// budget is left, so that the flows can still drain.
+func watchErrorSink(runCtx context.Context, p *errorPath, done <-chan struct{}) {
+	reserve := sources.DrainTimeout(runCtx) / 4
+	deadline := sources.DrainDeadline(runCtx)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-p.stop:
+			return
+		case <-ticker.C:
+		}
+		if len(p.ch) < cap(p.ch) {
+			p.progress.Store(time.Now().UnixNano()) // nobody is waiting for room
+		}
+		stalled := time.Since(time.Unix(0, p.progress.Load())) >= errorSinkStall
+		if stalled || time.Until(deadline) <= reserve {
+			if stalled {
+				slog.Warn("The error sink makes no progress; error events that find no room for it are dropped from now on")
+			}
+			p.release()
+			return
+		}
+	}
 }
 
 // SourcePort returns the TCP port the configured source is listening on, if
 // it exposes a Port() method. Returns 0 if the source is not yet started or
 // does not implement port reporting. Useful for tests using port 0.
 func (a *App) SourcePort() int {
-	if a.source == nil {
+	a.srcMu.RLock()
+	source := a.source
+	a.srcMu.RUnlock()
+	if source == nil {
 		return 0
 	}
-	if p, ok := a.source.(interface{ Port() int }); ok {
+	if p, ok := source.(interface{ Port() int }); ok {
 		return p.Port()
 	}
 	return 0
@@ -51,6 +259,7 @@ var validNodeTypes = map[model.NodeType]bool{
 	model.Ensemble: true,
 	model.Switch:   true,
 	model.Service:  true,
+	model.ForEach:  true,
 }
 
 func NewApp(graph model.Graph) (*App, error) {
@@ -62,240 +271,6 @@ func NewApp(graph model.Graph) (*App, error) {
 	}, nil
 }
 
-func (a *App) GenerateFlow(source streams.Source, sink streams.Sink) {
-	f, err := generateFlow(source, a.graph.Flow)
-	if err != nil {
-		// generateFlow is called from inside a running source goroutine via the
-		// FlowFactory interface (which cannot return an error). Log and panic so
-		// the error is visible rather than producing a silent nil-pointer crash.
-		panic(fmt.Sprintf("failed to build processing flow: %v", err))
-	}
-	// Insert a graph-level ErrorFilter so that error events (status >= 400) are
-	// diverted to the dedicated error sink instead of reaching the output sink.
-	ef := flow.NewErrorFilter(1)
-	go func() {
-		for e := range ef.ErrOut() {
-			metricEventsErr.Add(1)
-			a.errorCh <- e
-		}
-	}()
-	f.Via(ef).To(sink)
-}
-
-func generateFlow(outlet streams.Source, node *model.Node) (streams.Flow, error) {
-	switch node.Type {
-	case model.Sequence:
-		var f streams.Flow
-		for i := range node.Nodes {
-			var err error
-			if f == nil {
-				f, err = generateFlow(outlet, &node.Nodes[i])
-			} else {
-				f, err = generateFlow(f, &node.Nodes[i])
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		return f, nil
-	case model.Ensemble:
-		fanOut := flow.FanOut(outlet, len(node.Nodes))
-		for i := range node.Nodes {
-			f, err := generateFlow(fanOut[i], &node.Nodes[i])
-			if err != nil {
-				return nil, err
-			}
-			fanOut[i] = f
-		}
-		spec := node.Config.Spec
-		return flow.ZipWith(flow.MergeFunctionFromSpec(spec), fanOut...), nil
-	case model.Switch:
-		var conditions []jp.Expr
-		for i := range node.Nodes {
-			x := node.Nodes[i].ConditionExpression()
-			conditions = append(conditions, x)
-		}
-		splitFlows := flow.SplitMulti(outlet, len(node.Nodes), func(in any) int {
-			// Error events bypass condition evaluation so they propagate to the
-			// default branch and on to the graph-level ErrorFilter unchanged.
-			if ev, ok := in.(streams.Event); ok && ev.GetStatus() >= 400 {
-				return len(conditions) - 1
-			}
-			for i, condition := range conditions {
-				res, err := util.EvaluateJSONPathOnExpr(in, condition)
-				if err != nil {
-					continue
-				}
-				if len(res) > 0 {
-					return i
-				}
-			}
-			// default to last flow if no condition matches
-			return len(conditions) - 1
-		})
-		for i := range node.Nodes {
-			f, err := generateFlow(splitFlows[i], &node.Nodes[i])
-			if err != nil {
-				return nil, err
-			}
-			splitFlows[i] = f
-		}
-		return flow.Merge(splitFlows...), nil
-	case model.Service:
-		converter, err := nodes.RegistrySingleton.GetConverter(node.Config.Kind)
-		if err != nil {
-			return nil, fmt.Errorf("unknown node kind %q: %w", node.Config.Kind, err)
-		}
-		nodeFlow, err := converter.Convert(&node.Config)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create node %q: %w", node.Config.Kind, err)
-		}
-		return outlet.Via(nodeFlow), nil
-	}
-	return nil, fmt.Errorf("unsupported node type: %s", node.Type)
-}
-
-// startHealthServer starts a lightweight HTTP server that exposes GET /health.
-// The listening port is read from the HEALTH_PORT environment variable
-// (default: 8090). Set HEALTH_PORT=0 (or to the literal value "disabled") to
-// skip starting the health server, which is required when running multiple
-// App instances in parallel (e.g. tests).
-func startHealthServer() {
-	port := os.Getenv("HEALTH_PORT")
-	if port == "" {
-		port = "8090"
-	}
-	if port == "0" || port == "disabled" {
-		return
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, `{"status":"ok"}`)
-	})
-	// Expose process and servicegraph counters at /debug/vars.
-	mux.Handle("/debug/vars", expvar.Handler())
-	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
-	}
-	log.Printf("health server listening on :%s", port)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Printf("health server error: %v", err)
-	}
-}
-
-func (a *App) Run() error {
-	return a.RunWithContext(context.Background())
-}
-
-// RunWithContext runs the App and returns when the source completes.
-// If ctx is canceled (e.g. via signal handling at the call site), the source
-// is asked to stop gracefully via the optional sources.Stoppable interface.
-func (a *App) RunWithContext(ctx context.Context) error {
-	go startHealthServer()
-
-	// Initialise the error fan-in channel and resolve (or create) the error sink.
-	a.errorCh = make(chan any, 64)
-	var errSink streams.Sink
-	if a.graph.Error != nil {
-		c, err := sinks.RegistrySingleton.GetConverter(a.graph.Error.Kind)
-		if err != nil {
-			return fmt.Errorf("failed to get error sink converter for kind %s: %w", a.graph.Error.Kind, err)
-		}
-		errSink, err = c.Convert(*a.graph.Error)
-		if err != nil {
-			return fmt.Errorf("failed to create error sink %s: %w", a.graph.Error.Kind, err)
-		}
-	} else {
-		errSink = errorlog.NewLogSink()
-	}
-	// Forward error events from the fan-in channel to the error sink.
-	// errDone is closed once the error sink has flushed all events.
-	errDone := make(chan struct{})
-	go func() {
-		defer close(errDone)
-		for e := range a.errorCh {
-			errSink.In() <- e
-		}
-		close(errSink.In())
-		errSink.AwaitCompletion()
-	}()
-
-	converter, err := sources.RegistrySingleton.GetConverter(a.graph.Input.Kind)
-	if err != nil {
-		return fmt.Errorf("failed to get source converter for kind %s: %w", a.graph.Input.Kind, err)
-	}
-	source, err := converter.Convert(*a.graph.Input)
-	if err != nil {
-		return err
-	}
-	a.source = source
-
-	// If the source supports graceful shutdown, hook it up to ctx cancellation.
-	stopDone := make(chan struct{})
-	if stoppable, ok := source.(sources.Stoppable); ok {
-		go func() {
-			defer close(stopDone)
-			<-ctx.Done()
-			shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := stoppable.Stop(shutCtx); err != nil {
-				// Best-effort log; do not fail the run.
-				log.Printf("source stop error: %v", err)
-			}
-		}()
-	} else {
-		close(stopDone)
-	}
-
-	if a.graph.Output != nil {
-		outConverter, err := sinks.RegistrySingleton.GetConverter(a.graph.Output.Kind)
-		if err != nil {
-			return fmt.Errorf("failed to get output sink converter for kind %s: %w", a.graph.Output.Kind, err)
-		}
-		sink, err := outConverter.Convert(*a.graph.Output)
-		if err != nil {
-			return err
-		}
-		source.StartAsync(a, sink)
-	} else if len(a.graph.Outputs) > 0 {
-		// Collect only enabled outputs.
-		var activeSinks []streams.Sink
-		for i := range a.graph.Outputs {
-			entry := &a.graph.Outputs[i]
-			if !entry.Enabled {
-				continue
-			}
-			outConverter, err := sinks.RegistrySingleton.GetConverter(entry.Kind)
-			if err != nil {
-				return fmt.Errorf("failed to get outputs sink converter for kind %s: %w", entry.Kind, err)
-			}
-			s, err := outConverter.Convert(entry.OutputSpec)
-			if err != nil {
-				return fmt.Errorf("failed to create outputs sink %s: %w", entry.Kind, err)
-			}
-			activeSinks = append(activeSinks, s)
-		}
-		sink := newMultiSink(activeSinks)
-		source.StartAsync(a, sink)
-	} else {
-		// Synchronous source: Start blocks until the source finishes.
-		source.Start(a)
-	}
-
-	// All start paths block until the source completes (either naturally or
-	// because Stop was called via ctx cancellation). Close the error fan-in
-	// channel so the forwarding goroutine exits and the error sink flushes.
-	close(a.errorCh)
-	<-errDone
-	// Wait for the optional ctx-driven Stop goroutine to finish.
-	<-stopDone
-
-	return nil
-}
-
 // Enhanced validateGraph to validate nodes recursively
 func validateGraph(graph *model.Graph) error {
 	// Guard against missing required fields to avoid nil-pointer panics.
@@ -305,6 +280,9 @@ func validateGraph(graph *model.Graph) error {
 	if graph.Flow == nil {
 		return fmt.Errorf("graph is missing required 'flow' field")
 	}
+	// Errors name a node without a name by its label, as the running graph
+	// does.
+	model.AssignLabels(graph.Flow)
 	// validate input
 	inputValidator, err := sources.RegistrySingleton.GetValidator(graph.Input.Kind)
 	if err != nil {
@@ -312,6 +290,12 @@ func validateGraph(graph *model.Graph) error {
 	}
 	if err := inputValidator.Validate(*graph.Input); err != nil {
 		return err
+	}
+	// Sources that only produce a stream (no request/reply mode) need somewhere
+	// to send the results.
+	if req, ok := inputValidator.(sources.OutputRequirer); ok && req.RequiresOutput() &&
+		graph.Output == nil && len(graph.Outputs) == 0 {
+		return fmt.Errorf("source kind %q has no request/reply mode and requires an 'output' or 'outputs' section", graph.Input.Kind)
 	}
 	// validate output
 	if graph.Output != nil {
@@ -367,7 +351,93 @@ func validateGraph(graph *model.Graph) error {
 	if err := validateNodeNamesUnique(graph.Flow); err != nil {
 		return err
 	}
-	return validateNode(graph.Flow)
+	// The cost limit must be in place before the expressions of the graph
+	// are compiled, which validating the nodes does.
+	if err := applyExpressionSettings(graph); err != nil {
+		return err
+	}
+	if err := validateNode(graph.Flow); err != nil {
+		return err
+	}
+	replies := graph.Output == nil && len(graph.Outputs) == 0
+	return validateDroppingNodes(graph.Flow, dropRules{
+		replies: replies,
+		// Only the WebSocket source runs a graph that replies in a flow
+		// that carries many events (one per connection), where a queue can
+		// fill and drop. In HTTP request/reply mode every request has a
+		// flow of its own, and a queue never drops.
+		longLivedReplies: replies && graph.Input.Kind == "websocket",
+	}, false)
+}
+
+// validateDroppingNodes refuses the nodes that may drop events (see
+// nodes.EventDropper) where every event must be answered: in a graph that
+// replies to its caller, which would be left waiting, and in the branch of
+// an ensemble, which would wait for a result that never comes. The nodes
+// themselves were validated before.
+// dropRules says where events must not be dropped.
+type dropRules struct {
+	// replies: the graph replies to its caller (it has no output).
+	replies bool
+	// longLivedReplies: the graph replies to its caller in flows that carry
+	// many events, where a queue can fill.
+	longLivedReplies bool
+}
+
+func validateDroppingNodes(node *model.Node, rules dropRules, insideEnsemble bool) error {
+	// A queue that drops is refused in a branch by validateQueue. In a graph
+	// that replies in long-lived flows (the WebSocket source), a dropped
+	// event leaves its caller waiting for a reply until it gives up.
+	if rules.longLivedReplies && node.Queue != nil {
+		if policy, err := flow.ParseOverflowPolicy(node.Queue.Overflow); err == nil && policy != flow.OverflowBlock {
+			return fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a WebSocket graph that replies to its caller: "+
+				"add an 'output' or 'outputs' section, or use overflow %q", node.Label(), policy, flow.OverflowBlock)
+		}
+	}
+	if node.Type == model.Service {
+		plugin, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
+		if err != nil {
+			return err
+		}
+		if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
+			switch {
+			case insideEnsemble:
+				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Label())
+			case rules.replies:
+				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Label())
+			}
+		}
+	}
+	for i := range node.Nodes {
+		if err := validateDroppingNodes(&node.Nodes[i], rules, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyExpressionSettings validates the graph's expression and media settings
+// and makes them those of the expressions compiled, and of the images
+// decoded, from now on. The settings are process-wide (see expr.SetCostLimit
+// and payload.SetMaxImagePixels): a process runs one graph.
+func applyExpressionSettings(graph *model.Graph) error {
+	var limit int64
+	if graph.Expressions != nil {
+		limit = graph.Expressions.CostLimit
+	}
+	if limit < 0 {
+		return fmt.Errorf("expressions.cost_limit must not be negative")
+	}
+	var maxPixels int64
+	if graph.Media != nil {
+		maxPixels = graph.Media.MaxImagePixels
+	}
+	if maxPixels < 0 {
+		return fmt.Errorf("media.max_image_pixels must not be negative")
+	}
+	expr.SetCostLimit(uint64(limit))
+	payload.SetMaxImagePixels(maxPixels)
+	return nil
 }
 
 // validateNodeNamesUnique checks that every named node in the flow tree has a
@@ -393,8 +463,17 @@ func validateNodeNamesUnique(flow *model.Node) error {
 }
 
 func validateNode(node *model.Node) error {
+	return validateNodeIn(node, false)
+}
+
+// validateNodeIn validates node and its children. insideEnsemble says whether
+// node is (part of) a branch of an ensemble.
+func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 	if !validNodeTypes[node.Type] {
 		return fmt.Errorf("invalid node type: %s", node.Type)
+	}
+	if err := validateQueue(node, insideEnsemble); err != nil {
+		return err
 	}
 
 	switch node.Type {
@@ -403,7 +482,7 @@ func validateNode(node *model.Node) error {
 			return fmt.Errorf("%s node must have child nodes", node.Type)
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
@@ -411,31 +490,55 @@ func validateNode(node *model.Node) error {
 		if len(node.Nodes) < 2 {
 			return fmt.Errorf("ensemble node must have at least two child nodes")
 		}
-		spec := node.Config.Spec
-		if spec == nil {
-			return fmt.Errorf("ensemble node must have merge_mode in config spec")
-		}
-		mergeMode, ok := spec["merge_mode"].(string)
-		if !ok {
-			return fmt.Errorf("ensemble node must have merge_mode in config spec")
-		}
-
-		if model.MergeMode(mergeMode) != model.MergeModeConcat && model.MergeMode(mergeMode) != model.MergeModeConcatTemplate {
-			return fmt.Errorf("ensemble node must have a valid merge mode")
-		}
-		if model.MergeMode(mergeMode) == model.MergeModeConcatTemplate {
-			if _, ok := spec["template"].(string); !ok {
-				return fmt.Errorf("ensemble node with concat_template merge mode must have template in config spec")
-			}
+		if _, err := flow.ParseEnsembleSpec(node.Config.Spec); err != nil {
+			return err
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
+				return err
+			}
+		}
+	case model.ForEach:
+		if len(node.Nodes) == 0 {
+			return fmt.Errorf("foreach node must have child nodes")
+		}
+		if _, err := flow.ParseForEachSpec(node.Config.Spec); err != nil {
+			return err
+		}
+		// The results of the elements are matched to them by event ID: a
+		// node that starts new events cannot be part of the body.
+		for i := range node.Nodes {
+			if containsWebSocketNode(&node.Nodes[i]) {
+				return fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Label())
+			}
+		}
+		// Like an ensemble, a foreach needs a result for everything it sends:
+		// nothing inside it may drop events.
+		for i := range node.Nodes {
+			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
 				return err
 			}
 		}
 	case model.Switch:
 		if len(node.Nodes) < 2 {
 			return fmt.Errorf("switch node must have at least two child nodes")
+		}
+		defaults := 0
+		for i := range node.Nodes {
+			branch := &node.Nodes[i]
+			switch {
+			case branch.Condition != "" && branch.When != "":
+				return fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Label(), branchName(branch, i))
+			case branch.Condition == "" && branch.When == "":
+				defaults++
+			case branch.When != "":
+				if _, err := expr.CompileCondition(branch.When); err != nil {
+					return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Label(), branchName(branch, i), err)
+				}
+			}
+		}
+		if defaults > 1 {
+			return fmt.Errorf("switch node can have at most one branch without a condition (the default branch), found %d", defaults)
 		}
 		for i := range node.Nodes {
 			if node.Nodes[i].Condition != "" {
@@ -446,27 +549,52 @@ func validateNode(node *model.Node) error {
 			}
 		}
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
 	default:
-		// validate node config
+		// validate node config. The error says which node it is about.
+		named := func(err error) error {
+			return fmt.Errorf("node %q: %w", node.Label(), err)
+		}
 		nodeValidator, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {
-			return err
+			return named(err)
 		}
 		if err := nodeValidator.Validate(&node.Config); err != nil {
-			return err
+			return named(err)
 		}
 
 		for i := range node.Nodes {
-			if err := validateNode(&node.Nodes[i]); err != nil {
+			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
 				return err
 			}
 		}
 	}
 
+	return nil
+}
+
+// validateQueue checks the queue configured in front of a node.
+func validateQueue(node *model.Node, insideEnsemble bool) error {
+	queue := node.Queue
+	if queue == nil {
+		return nil
+	}
+	if queue.Size < 1 {
+		return fmt.Errorf("node %q: queue size must be at least 1", node.Label())
+	}
+	policy, err := flow.ParseOverflowPolicy(queue.Overflow)
+	if err != nil {
+		return fmt.Errorf("node %q: queue: %w", node.Label(), err)
+	}
+	// An ensemble needs one result per branch for every event: a branch that
+	// drops events would leave the ensemble waiting for results that never
+	// come. Dropping belongs in front of the ensemble.
+	if insideEnsemble && policy != flow.OverflowBlock {
+		return fmt.Errorf("node %q: a queue inside an ensemble branch or a foreach cannot drop events (overflow %q); put the queue on the ensemble or foreach node", node.Label(), policy)
+	}
 	return nil
 }
 
@@ -478,8 +606,23 @@ func validateNode(node *model.Node) error {
 // producer: when its buffer is full, new events for that sink are dropped and
 // counted; the count is logged once when the sink is closed.
 type multiSink struct {
-	in   chan any
-	done chan struct{}
+	in    chan any
+	done  chan struct{}
+	sinks []streams.Sink
+}
+
+// Abort passes the abort on to the sinks that support it.
+func (ms *multiSink) Abort() {
+	for _, s := range ms.sinks {
+		abortSink(s)
+	}
+}
+
+// abortSink aborts s if it supports it (see streams.Aborter).
+func abortSink(s streams.Sink) {
+	if a, ok := s.(streams.Aborter); ok {
+		a.Abort()
+	}
 }
 
 // multiSinkBuffer is the per-sink buffer depth used by newMultiSink. Events
@@ -495,8 +638,9 @@ func newMultiSink(ss []streams.Sink) streams.Sink {
 		return ss[0]
 	}
 	ms := &multiSink{
-		in:   make(chan any),
-		done: make(chan struct{}),
+		in:    make(chan any),
+		done:  make(chan struct{}),
+		sinks: ss,
 	}
 	go ms.process(ss)
 	return ms
@@ -535,6 +679,7 @@ func (ms *multiSink) process(ss []streams.Sink) {
 				// Buffer full → drop and count.
 				p.dropped++
 				metricMultiSinkDrops.Add(1)
+				metrics.SinkDrops.Inc()
 			}
 		}
 	}

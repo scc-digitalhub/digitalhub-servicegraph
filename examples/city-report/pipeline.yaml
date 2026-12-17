@@ -1,0 +1,265 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Citizens' reports routed to the right service of the city.
+#
+# A report is a text, a photograph and a position, as the city's app sends
+# them. A vision model classifies the photograph and a text model the text,
+# at once, under the same schema. When they agree, the report becomes a
+# service request (in the form of Open311, the standard of many cities' 311
+# systems); when they disagree, it goes to a person for review. Before the
+# photograph is stored, faces and number plates are blurred. The caller gets
+# the request's number and where the photograph is.
+#
+#   examples/city-report/report.sh examples/city-report/pictures/pothole.jpg \
+#     "There is a deep pothole in via Roma, my scooter nearly fell in it."
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 180
+    max_input_size: 20971520   # 20 MB: a phone's photograph in base64
+
+flow:
+  type: "sequence"
+  name: "city-report"
+  nodes:
+    - type: "service"
+      name: "keep-report"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'image(base64.decode(body.image_b64))'
+            report: 'without(body, ["image_b64"])'
+
+    # The same schema for both models: a description first, then the
+    # category and the severity, from closed lists.
+    - type: "ensemble"
+      name: "classify"
+      config:
+        spec:
+          on_error: "partial"
+          merge_mode: "expr"
+          expr: |
+            cel.bind(photo, results[0], cel.bind(text, results[1],
+            {
+              "category": text != null ? text.category : photo.category,
+              "severity": text != null ? text.severity : photo.severity,
+              "photo": photo,
+              "text": text,
+              "needs_review": photo == null || text == null || photo.category != text.category
+            }))
+      nodes:
+        - type: "sequence"
+          name: "photo"
+          nodes:
+            - type: "service"
+              name: "reduce"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - resize: {width: 768, height: 768, mode: "fit"}
+            - type: "service"
+              name: "look"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${CHAT_MODEL:-gemma3}"
+                  timeout: 90
+                  params: &schema
+                    temperature: 0
+                    response_format:
+                      type: "json_schema"
+                      json_schema:
+                        name: "report"
+                        strict: true
+                        schema:
+                          type: "object"
+                          properties:
+                            description: {type: "string"}
+                            category:
+                              type: "string"
+                              enum: ["roads", "street_lighting", "waste", "graffiti", "parks_and_trees",
+                                     "water_and_sewers", "other"]
+                            severity: {type: "string", enum: ["low", "medium", "high"]}
+                          required: ["description", "category", "severity"]
+                          additionalProperties: false
+                  messages:
+                    - role: "system"
+                      content: &policy |
+                        You sort citizens' reports for a city's public works. description: one sentence on
+                        the problem. category: roads (potholes, damaged pavement, signs), street_lighting,
+                        waste (bins, litter, dumping), graffiti, parks_and_trees, water_and_sewers, or other.
+                        severity: high when someone could be hurt or a road is blocked, medium when it needs
+                        work soon, low otherwise.
+                    - role: "user"
+                      content:
+                        - text: "Sort this report, from its photograph."
+                        - expr: 'body'
+                  output: "json"
+        - type: "service"
+          name: "read"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+              api_key: "${OPENAI_API_KEY:-}"
+              model: "${CHAT_MODEL:-gemma3}"
+              timeout: 90
+              params: *schema
+              messages:
+                - role: "system"
+                  content: *policy
+                - expr: '{"role": "user", "content": "Sort this report, from its text: " + parts.report.text}'
+              output: "json"
+
+    - type: "service"
+      name: "keep-classification"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            classification: 'body'
+
+    # Faces and number plates in the photograph, both at once.
+    - type: "ensemble"
+      name: "find-private"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: |
+            {
+              "faces": results[0].map(f, [f[0], f[1], f[0] + f[2], f[1] + f[3]]),
+              "plates": results[1].map(p, [p.box.xmin, p.box.ymin, p.box.xmax, p.box.ymax])
+            }
+      nodes:
+        - type: "service"
+          name: "faces"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8092/faces"
+              headers: {Content-Type: "image/jpeg"}
+              forward_headers: []
+              timeout: 30
+              input_expr: 'parts.image'
+              output_expr: 'body.faces'
+        - type: "service"
+          name: "plates"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8082/detect"
+              params: {threshold: "0.4"}
+              forward_headers: []
+              timeout: 30
+              input_expr: 'parts.image'
+              output_expr: 'body.detections'
+
+    - type: "service"
+      name: "keep-private"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            private: 'body'
+
+    - type: "service"
+      name: "blur"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - blur:
+                regions: 'parts.private.faces + parts.private.plates'
+                sigma: 12
+            - encode: {quality: 88}
+
+    - type: "service"
+      name: "store-photo"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8098/"
+          forward_headers: []
+          timeout: 10
+          output_expr: 'body.url'
+
+    # The service request, in Open311's form.
+    - type: "service"
+      name: "request"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            {
+              "service_code": parts.classification.category,
+              "description": parts.report.text,
+              "lat": parts.report.lat,
+              "long": parts.report.lon,
+              "media_url": body,
+              "attributes": {
+                "severity": parts.classification.severity,
+                "photo_description": parts.classification.photo == null ? "" : parts.classification.photo.description,
+                "photo_category": parts.classification.photo == null ? "" : parts.classification.photo.category,
+                "needs_review": parts.classification.needs_review
+              }
+            }
+
+    - type: "service"
+      name: "keep-request"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            request: 'body'
+
+    - type: "switch"
+      name: "route"
+      nodes:
+        - type: "service"
+          name: "review"
+          when: 'body.attributes.needs_review'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/review"
+              forward_headers: []
+              input_expr: 'parts.request'
+              output_expr: '{"sent_to": "review"}'
+        - type: "service"
+          name: "open311"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/requests.json"
+              forward_headers: []
+              input_expr: 'parts.request'
+              output_expr: '{"sent_to": "requests"}'
+
+    - type: "service"
+      name: "reply"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            {
+              "service_request_id": id,
+              "service_code": parts.request.service_code,
+              "severity": parts.request.attributes.severity,
+              "needs_review": parts.request.attributes.needs_review,
+              "sent_to": body.sent_to,
+              "media_url": parts.request.media_url,
+              "blurred": {"faces": size(parts.private.faces), "plates": size(parts.private.plates)}
+            }
+
+error:
+  kind: "errorlog"

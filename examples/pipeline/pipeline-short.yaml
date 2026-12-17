@@ -5,7 +5,7 @@
 input:
   kind: "mjpeg"
   spec:
-    url: "http://localhost:1984/api/stream.mjpeg?src=example"
+    url: "http://localhost:1985/api/stream.mjpeg?src=example"
     frame_interval: 10    
     read_timeout: 10
 
@@ -16,8 +16,7 @@ outputs:
       folder_path: "./output/anonymized_frames"
       filename_pattern: "frame_{timestamp_ms}_{counter}.jpg"
 
-  - output:
-    kind: "mjpeg"
+  - kind: "mjpeg"
     enabled: true
     spec:
       port: 7777
@@ -33,7 +32,7 @@ flow:
       config:
         kind: "openinference"
         spec:
-          address: "localhost:9000"
+          address: "localhost:9002"
           model_name: "haar_face_cascade"
           num_instances: 4  
           timeout: 10   

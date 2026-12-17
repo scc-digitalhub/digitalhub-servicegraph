@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Package g711 converts G.711 encoded audio to 16-bit big-endian linear PCM (audio/L16).
+// Package g711 converts G.711 encoded audio to 16-bit little-endian linear PCM,
+// the form in which the RTSP source emits all audio.
 // Both codecs use pre-computed 256-entry lookup tables built at package init,
 // so the hot path per sample is a single table lookup and two byte stores
 // with no branching.
@@ -46,22 +47,22 @@ func init() {
 	}
 }
 
-// MulawToLPCM converts G.711 µ-law bytes to 16-bit big-endian linear PCM.
+// MulawToLPCM converts G.711 µ-law bytes to 16-bit little-endian linear PCM.
 // The returned slice is always 2*len(src).
 func MulawToLPCM(src []byte) []byte {
 	dst := make([]byte, len(src)*2)
 	for i, b := range src {
-		binary.BigEndian.PutUint16(dst[i*2:], uint16(mulawTable[b]))
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(mulawTable[b]))
 	}
 	return dst
 }
 
-// AlawToLPCM converts G.711 A-law bytes to 16-bit big-endian linear PCM.
+// AlawToLPCM converts G.711 A-law bytes to 16-bit little-endian linear PCM.
 // The returned slice is always 2*len(src).
 func AlawToLPCM(src []byte) []byte {
 	dst := make([]byte, len(src)*2)
 	for i, b := range src {
-		binary.BigEndian.PutUint16(dst[i*2:], uint16(alawTable[b]))
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(alawTable[b]))
 	}
 	return dst
 }

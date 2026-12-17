@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The check of pipeline.yaml on one picture, for a caller that waits for the
+# answer: post a picture, get the report as JSON, or with ?annotate=true the
+# picture with the boxes drawn.
+#
+#   curl --data-binary @examples/ppe-compliance/go2rtc/frames/01.jpg \
+#     -H 'Content-Type: image/jpeg' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "ppe-picture"
+  nodes:
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    # The same detectors and the same matching as in pipeline.yaml.
+    - type: "ensemble"
+      name: "detect"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: |
+            cel.bind(people, results[0],
+            cel.bind(heads, results[1],
+            cel.bind(workers, people.map(p,
+                cel.bind(mine, heads.filter(h,
+                    (h.box.xmin + h.box.xmax) / 2.0 >= p.box.xmin &&
+                    (h.box.xmin + h.box.xmax) / 2.0 <= p.box.xmax &&
+                    (h.box.ymin + h.box.ymax) / 2.0 >= p.box.ymin &&
+                    (h.box.ymin + h.box.ymax) / 2.0 <= (p.box.ymin + p.box.ymax) / 2.0),
+                  {
+                    "box": p.box,
+                    "status": mine.exists(h, h.label == "NO-Hardhat") ? "no_helmet"
+                            : mine.exists(h, h.label == "Hardhat") ? "helmet"
+                            : "unknown"
+                  })),
+              {
+                "workers": workers,
+                "heads": heads,
+                "summary": {
+                  "people": size(workers),
+                  "with_helmet": size(workers.filter(w, w.status == "helmet")),
+                  "without_helmet": size(workers.filter(w, w.status == "no_helmet")),
+                  "head_not_seen": size(workers.filter(w, w.status == "unknown")),
+                  "bare_heads": size(heads.filter(h, h.label == "NO-Hardhat"))
+                }
+              })))
+      nodes:
+        - type: "service"
+          name: "people"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8081/detect"
+              params: {threshold: "0.4", class_filter: "person"}
+              forward_headers: []
+              output_expr: 'body.detections'
+        - type: "service"
+          name: "heads"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8082/detect"
+              params: {threshold: "0.4"}
+              forward_headers: []
+              output_expr: 'body.detections'
+
+    # The caller chooses the answer with a query parameter.
+    - type: "switch"
+      name: "answer"
+      nodes:
+        - type: "service"
+          name: "annotated-picture"
+          when: 'origin.fields.?annotate.orValue("") == "true"'
+          config:
+            kind: "media"
+            spec:
+              input: 'parts.image'
+              ops:
+                - draw_boxes:
+                    boxes: 'body.workers.map(w, w.box)'
+                    color: [200, 200, 200]
+                    thickness: 1
+                - draw_boxes:
+                    boxes: 'body.heads.filter(h, h.label == "Hardhat").map(h, h.box)'
+                    labels: 'body.heads.filter(h, h.label == "Hardhat").map(h, "helmet")'
+                    color: [0, 200, 0]
+                - draw_boxes:
+                    boxes: 'body.heads.filter(h, h.label == "NO-Hardhat").map(h, h.box)'
+                    labels: 'body.heads.filter(h, h.label == "NO-Hardhat").map(h, "NO HELMET")'
+                    color: [255, 0, 0]
+                    thickness: 3
+                - encode: {quality: 90}
+        - type: "service"
+          name: "report"             # the default branch: the JSON report
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+error:
+  kind: "errorlog"

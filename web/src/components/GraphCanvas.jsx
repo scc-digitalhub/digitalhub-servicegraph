@@ -18,7 +18,7 @@ import {
 } from '@mui/material'
 
 import 'reactflow/dist/style.css'
-import { useGraphStore, DEFAULT_NEW_NODE } from '../store/graphStore'
+import { useGraphStore, DEFAULT_NEW_NODE, CONTAINER_TYPES } from '../store/graphStore'
 import { Plus } from 'lucide-react'
 import PlayArrowIcon from '@mui/icons-material/PlayArrow'
 import CallMergeIcon from '@mui/icons-material/CallMerge'
@@ -26,6 +26,8 @@ import AltRouteIcon  from '@mui/icons-material/AltRoute'
 import SettingsIcon  from '@mui/icons-material/Settings'
 import InputIcon     from '@mui/icons-material/Input'
 import OutputIcon    from '@mui/icons-material/Output'
+import RepeatIcon    from '@mui/icons-material/Repeat'
+import ErrorIcon     from '@mui/icons-material/ErrorOutline'
 import './GraphCanvas.css'
 
 // ── Palette ────────────────────────────────────────────────────────────────
@@ -33,24 +35,29 @@ const NODE_COLORS = {
   sequence: '#667eea',
   ensemble: '#10b981',
   switch:   '#f59e0b',
+  foreach:  '#0891b2',
   service:  '#3b82f6',
   input:    '#8b5cf6',
   output:   '#ec4899',
+  error:    '#ef4444',
 }
 
 const CONTAINER_BG = {
   sequence: 'rgba(102, 126, 234, 0.12)',
   ensemble: 'rgba(16, 185, 129, 0.12)',
   switch:   'rgba(245, 158, 11, 0.12)',
+  foreach:  'rgba(8, 145, 178, 0.12)',
 }
 
 const TYPE_ICONS = {
   sequence: PlayArrowIcon,
   ensemble: CallMergeIcon,
   switch:   AltRouteIcon,
+  foreach:  RepeatIcon,
   service:  SettingsIcon,
   input:    InputIcon,
   output:   OutputIcon,
+  error:    ErrorIcon,
 }
 
 // ── Layout constants ────────────────────────────────────────────────────────
@@ -63,6 +70,10 @@ const CHILD_GAP   = 20   // vertical gap between siblings
 const MIN_CONT_W  = 260  // minimum container width
 const ROOT_X      = 280  // x of input/output nodes
 const ROOT_Y_FLOW = 180  // y where root flow node starts
+const IO_W        = 160  // approximate width of an input/output node
+const OUTPUT_GAP  = 30   // horizontal gap between output nodes
+
+const truncate = (text, n) => (text.length > n ? `${text.slice(0, n)}…` : text)
 
 // ── Custom node components ──────────────────────────────────────────────────
 function ContainerNode({ data }) {
@@ -89,10 +100,11 @@ function ContainerNode({ data }) {
 
 function IoNode({ data }) {
   const isInput = data.ioType === 'input'
-  const color   = isInput ? NODE_COLORS.input : NODE_COLORS.output
-  const Icon    = isInput ? InputIcon : OutputIcon
+  const color   = NODE_COLORS[data.ioType] ?? NODE_COLORS.output
+  const Icon    = TYPE_ICONS[data.ioType] ?? OutputIcon
   return (
-    <div className="sn-wrap" style={{ background: color }}>
+    <div className="sn-wrap" title={data.title}
+         style={{ background: color, opacity: data.disabled ? 0.45 : 1 }}>
       {!isInput && <Handle type="target" position={Position.Top} />}
       <Icon sx={{ fontSize: 14, mr: 0.5 }} />
       <span>{data.label}</span>
@@ -106,10 +118,10 @@ function ServiceNode({ data }) {
   const Icon  = TYPE_ICONS[data.nodeData?.type]
   return (
     <div className={`sn-wrap ${data.selected ? 'sn-selected' : ''}`}
-         style={{ background: color }}>
+         style={{ background: color }} title={data.label}>
       <Handle type="target" position={Position.Top} />
-      {Icon && <Icon sx={{ fontSize: 14, mr: 0.5 }} />}
-      <span>{data.label}</span>
+      {Icon && <Icon sx={{ fontSize: 14, mr: 0.5, flexShrink: 0 }} />}
+      <span className="sn-label">{data.label}</span>
       <Handle type="source" position={Position.Bottom} />
     </div>
   )
@@ -122,6 +134,14 @@ const nodeTypes = {
   ioOutput:      IoNode,
 }
 
+// Edge leaving a container node toward a sink
+const sinkEdge = (id, source, target, color, { dashed = false, label } = {}) => ({
+  id, source, target, label,
+  animated: !dashed,
+  labelStyle: { fill: color, fontSize: 10 },
+  style: { stroke: color, strokeWidth: 2, ...(dashed ? { strokeDasharray: '6 4' } : {}) },
+})
+
 // ── Recursive layout builder ────────────────────────────────────────────────
 /**
  * Returns { id, rfNodes, rfEdges, w, h }
@@ -130,16 +150,21 @@ const nodeTypes = {
  */
 function computeLayout(node, nodePath, idGen, parentRfId) {
   const id = `node-${idGen.next()}`
-  const isContainer = ['sequence', 'ensemble', 'switch'].includes(node.type)
+  const isContainer = CONTAINER_TYPES.includes(node.type)
   const baseName = node.name?.trim() || node.type
-  const kindTag  = node.type === 'service' && node.config?.kind ? ` (${node.config.kind})` : ''
-  const cond     = node.condition ? ` [${node.condition.slice(0, 18)}…]` : ''
-  const label    = `${baseName}${kindTag}${cond}`
+  const kindTag  = node.type === 'service' && node.config?.kind ? ` (${node.config.kind})`
+    : node.type === 'foreach' && node.config?.spec?.items ? ` (${truncate(node.config.spec.items, 18)})` : ''
+  const cond     = node.when ? ` [when ${truncate(node.when, 18)}]`
+    : node.condition ? ` [${truncate(node.condition, 18)}]` : ''
+  const queue    = node.queue?.size ? ` [queue ${node.queue.size}]` : ''
+  const label    = `${baseName}${kindTag}${cond}${queue}`
 
+  // The dialog edits the node itself; its children are edited on the canvas.
+  const { nodes: _children, ...ownFields } = node  // eslint-disable-line no-unused-vars
   const nodeData = {
     label,
     nodePath,
-    nodeData: { type: node.type, name: node.name, condition: node.condition, config: node.config },
+    nodeData: ownFields,
     isContainer,
     selected: false,
   }
@@ -158,7 +183,7 @@ function computeLayout(node, nodePath, idGen, parentRfId) {
             width:  MIN_CONT_W,
             height: V_PAD_TOP + V_PAD_BOT,
           }
-        : {},
+        : { width: LEAF_W },  // long labels are cut, in full in the tooltip
     }
     if (parentRfId) { rfNode.parentId = parentRfId; rfNode.extent = 'parent' }
     const w = isContainer ? MIN_CONT_W : LEAF_W
@@ -183,14 +208,15 @@ function computeLayout(node, nodePath, idGen, parentRfId) {
     const rootOfChild = layout.rfNodes.find(n => n.id === layout.id)
     rootOfChild.position = { x: Math.round((containerW - layout.w) / 2), y }
 
-    // Connecting edges between siblings only make sense for sequence nodes
-    if (node.type === 'sequence' && idx < childLayouts.length - 1) {
+    // Connecting edges between siblings only make sense where children run
+    // one after another: a sequence, and the body of a foreach
+    if ((node.type === 'sequence' || node.type === 'foreach') && idx < childLayouts.length - 1) {
       intraEdges.push({
         id: `e-sib-${layout.id}-${childLayouts[idx + 1].id}`,
         source: layout.id,
         target: childLayouts[idx + 1].id,
         animated: true,
-        style: { stroke: NODE_COLORS.sequence, strokeWidth: 1.5 },
+        style: { stroke: NODE_COLORS[node.type], strokeWidth: 1.5 },
       })
     }
     y += layout.h + CHILD_GAP
@@ -237,6 +263,7 @@ function buildGraph(graph) {
 
   let lastFlowId = 'input'
   let flowH = 0
+  let flowW = IO_W
 
   if (graph.flow) {
     const layout = computeLayout(graph.flow, null, idGen, null)
@@ -254,22 +281,40 @@ function buildGraph(graph) {
     })
     lastFlowId = layout.id
     flowH = layout.h
+    flowW = layout.w
   }
 
-  if (graph.output) {
+  // Outputs: the legacy single output, then the entries of the outputs list
+  // (which take precedence: the single output is then ignored).
+  const outputs = [
+    ...(graph.output ? [{ id: 'output', sink: graph.output, ignored: (graph.outputs?.length ?? 0) > 0 }] : []),
+    ...(graph.outputs || []).map((entry, i) => ({ id: `outputs-${i}`, sink: entry, disabled: entry.enabled !== true })),
+  ]
+  const outY = ROOT_Y_FLOW + flowH + 80
+  const flowCenter = ROOT_X + IO_W / 2
+  outputs.forEach((o, i) => {
+    const x = flowCenter - IO_W / 2 + (i - (outputs.length - 1) / 2) * (IO_W + OUTPUT_GAP)
+    const off = o.disabled || o.ignored
     rfNodes.push({
-      id: 'output',
+      id: o.id,
       type: 'ioOutput',
-      data: { label: graph.output.kind, ioType: 'output', nodePath: undefined, nodeData: graph.output },
-      position: { x: ROOT_X, y: ROOT_Y_FLOW + flowH + 80 },
+      data: {
+        label: o.sink.kind, ioType: 'output', disabled: off, nodePath: undefined, nodeData: o.sink,
+        title: o.ignored ? 'Ignored: the outputs list takes precedence' : o.disabled ? 'Disabled' : undefined,
+      },
+      position: { x, y: outY },
     })
-    rfEdges.push({
-      id: 'e-flow-output',
-      source: lastFlowId,
-      target: 'output',
-      animated: true,
-      style: { stroke: NODE_COLORS.output, strokeWidth: 2 },
+    rfEdges.push(sinkEdge(`e-flow-${o.id}`, lastFlowId, o.id, NODE_COLORS.output, { dashed: off }))
+  })
+
+  if (graph.error) {
+    rfNodes.push({
+      id: 'error',
+      type: 'ioOutput',
+      data: { label: graph.error.kind, ioType: 'error', nodePath: undefined, nodeData: graph.error, title: 'Error sink' },
+      position: { x: flowCenter + flowW / 2 + 60, y: outY },
     })
+    rfEdges.push(sinkEdge('e-flow-error', lastFlowId, 'error', NODE_COLORS.error, { dashed: true, label: 'errors' }))
   }
 
   return { rfNodes, rfEdges }
@@ -278,7 +323,7 @@ function buildGraph(graph) {
 // ── Apply selection highlight to a node list ────────────────────────────────
 function applySelection(nodes, selectedPath) {
   return nodes.map(n => {
-    if (!n.data?.nodePath === undefined) return n
+    if (n.data?.nodePath === undefined) return n   // input / output nodes
     const isSelected = selectedPath === null
       ? n.data.nodePath === null && n.data.isContainer
       : Array.isArray(n.data.nodePath) &&
@@ -305,7 +350,7 @@ function applySavedSizes(rfNodes, savedSizes) {
 
 // ── Component ──────────────────────────────────────────────────────────────
 function GraphCanvas() {
-  const { graph, openConfigDialog } = useGraphStore()
+  const { graph, graphVersion, openConfigDialog } = useGraphStore()
   const [selectedContainerPath, setSelectedContainerPath] = useState(null)
 
   const { rfNodes: rawNodes, rfEdges } = buildGraph(graph)
@@ -320,6 +365,26 @@ function GraphCanvas() {
   const nodesRef = useRef(nodes)
   useEffect(() => { nodesRef.current = nodes }, [nodes])
 
+  // A new graph (import, reset): sizes are kept by node path and do not
+  // carry over to it, and it is fitted to the view once its nodes are shown.
+  const flowRef = useRef(null)
+  const fitPendingRef = useRef(false)
+  useEffect(() => { userSizesRef.current = {}; fitPendingRef.current = true }, [graphVersion])
+  useEffect(() => {
+    if (!fitPendingRef.current || !flowRef.current) return
+    fitPendingRef.current = false
+    // Fit once React Flow has measured the new nodes (a few frames at most).
+    let frames = 0
+    const fit = () => {
+      const instance = flowRef.current
+      if (!instance) return
+      const measured = instance.getNodes().every(n => n.width && n.height)
+      if (measured || ++frames > 30) instance.fitView({ padding: 0.25 })
+      else requestAnimationFrame(fit)
+    }
+    requestAnimationFrame(fit)
+  }, [nodes])
+
   useEffect(() => {
     const { rfNodes: n, rfEdges: e } = buildGraph(graph)
     setNodes(applySavedSizes(applySelection(n, selectedContainerPath), userSizesRef.current))
@@ -329,7 +394,9 @@ function GraphCanvas() {
   // Intercept resize events and persist them so rebuilds don't reset user-chosen sizes
   const handleNodesChange = useCallback((changes) => {
     changes.forEach(change => {
-      if (change.type === 'dimensions' && change.dimensions) {
+      // Only sizes the user sets with the resizer: React Flow also reports
+      // the sizes it measures, which must not override the layout.
+      if (change.type === 'dimensions' && change.dimensions && change.resizing === true) {
         const node = nodesRef.current.find(n => n.id === change.id)
         if (node?.data?.isContainer) {
           userSizesRef.current[JSON.stringify(node.data.nodePath)] = change.dimensions
@@ -345,6 +412,13 @@ function GraphCanvas() {
       setSelectedContainerPath(null)
     } else if (rfNode.id === 'output') {
       openConfigDialog('output', graph.output)
+      setSelectedContainerPath(null)
+    } else if (rfNode.id.startsWith('outputs-')) {
+      const index = Number(rfNode.id.slice('outputs-'.length))
+      openConfigDialog('outputs', graph.outputs[index], index)
+      setSelectedContainerPath(null)
+    } else if (rfNode.id === 'error') {
+      openConfigDialog('error', graph.error)
       setSelectedContainerPath(null)
     } else {
       const { nodePath, nodeData, isContainer } = rfNode.data
@@ -375,6 +449,7 @@ function GraphCanvas() {
       </div>
 
       <ReactFlow
+        onInit={(instance) => { flowRef.current = instance }}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -389,7 +464,8 @@ function GraphCanvas() {
         <MiniMap
           nodeColor={(n) => {
             if (n.id === 'input')  return NODE_COLORS.input
-            if (n.id === 'output') return NODE_COLORS.output
+            if (n.id === 'error')  return NODE_COLORS.error
+            if (n.id === 'output' || n.id.startsWith('outputs-')) return NODE_COLORS.output
             return n.style?.background?.startsWith('rgba')
               ? (NODE_COLORS[n.data?.nodeData?.type] ?? NODE_COLORS.service)
               : (n.style?.background ?? NODE_COLORS.service)

@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Route a message with embeddings instead of a chat model.
+#
+# One call embeds the message and a description of each category; the
+# message goes to the category it is most similar to (cosine), or to the
+# front desk when no category is similar enough. Cheaper and faster than
+# pipeline.yaml, and enough when the categories are few and fixed; it cannot
+# tell urgency or write a summary.
+#
+#   curl -d '{"message": "I was charged twice this month."}' \
+#     -H 'Content-Type: application/json' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 60
+
+flow:
+  type: "sequence"
+  name: "triage-by-similarity"
+  nodes:
+    - type: "service"
+      name: "keep-message"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            message: 'body.message'
+
+    - type: "service"
+      name: "nearest-category"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          operation: "embeddings"
+          model: "${EMBEDDING_MODEL:-all-minilm}"
+          param_exprs:
+            input: |
+              [
+                body.message,
+                "I was charged, I need a refund, my invoice or payment is wrong.",
+                "Something is broken, it crashes, shows an error, or does not work.",
+                "A question about opening hours, prices, or how to do something."
+              ]
+          # The scores of the three categories, and the best one. Below 0.25
+          # the message is like none of them.
+          output_expr: |
+            cel.bind(v, body.data.map(d, d.embedding),
+              cel.bind(scores, lists.range(3).map(i, cosine(v[0], v[i + 1])),
+                cel.bind(best, lists.range(3).filter(i, scores[i] == math.greatest(scores))[0],
+                  {
+                    "category": scores[best] < 0.25 ? "unknown" : ["billing", "technical", "information"][best],
+                    "scores": {"billing": scores[0], "technical": scores[1], "information": scores[2]}
+                  })))
+
+    - type: "service"
+      name: "route"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            merge(body, {
+              "queue": {"billing": "accounts", "technical": "support"}[?body.category].orValue("front-desk"),
+              "message": parts.message
+            })

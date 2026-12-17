@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Video anonymization with the blurring done by the graph.
+#
+# The service only finds the faces (its /faces endpoint returns their boxes);
+# a media node blurs them in the frame the source produced. Compare with
+# anonymization-pipeline.yaml, where the service receives the frame, blurs it
+# and sends it back.
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://localhost:1984/api/stream.mjpeg?src=example"
+    frame_interval: 5
+    read_timeout: 30
+
+output:
+  kind: "mjpeg"
+  spec:
+    port: 7777
+    path: "/stream"
+
+flow:
+  type: "sequence"
+  name: "anonymization-pipeline"
+  nodes:
+    # Remember the frame: the face detector answers with JSON.
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            frame: 'body'
+
+    - type: "service"
+      name: "face-detector"
+      config:
+        kind: "http"
+        spec:
+          url: "http://localhost:8000/faces"
+          method: "POST"
+          headers:
+            Content-Type: "image/jpeg"
+
+    # Blur every face in the frame. The result, the frame with its faces
+    # blurred, is the content of the event and goes to the output as a JPEG.
+    - type: "service"
+      name: "blur-faces"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.frame'
+          ops:
+            - blur:
+                kernel: 51            # what blur_factor=50 is in the service
+                regions: 'body.faces' # [x, y, width, height] of every face
+                format: "xywh"

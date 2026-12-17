@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Speech recognition with a standard server instead of whisper_server.py.
+#
+# pipeline_media.yaml with its last node replaced: the transcription is asked
+# of any server of the OpenAI API (/v1/audio/transcriptions), here Speaches
+# with faster-whisper. The OpenAI node wraps every chunk of audio in a WAV
+# file and uploads it. As in pipeline_media.yaml, the telephone audio is
+# resampled to 16 kHz and the chunks without speech are not sent.
+#
+# On DigitalHub, a vllmserve-speech or kubeai-speech service serves the same
+# API: set ASR_BASE_URL and ASR_MODEL.
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/${STREAM:-telephone}"
+    media_type: "audio"
+    # Five seconds of 16-bit mono audio at 8 kHz, every five seconds.
+    audio_chunk_size: 80000
+    audio_processing_interval: 5000
+
+output:
+  kind: "stdout"
+  spec: {}
+
+flow:
+  type: "sequence"
+  name: "asr-pipeline"
+  nodes:
+    - type: "service"
+      name: "speech"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resample: {rate: 16000}
+            - vad: {threshold_db: -40, min_speech_ms: 300}
+
+    - type: "service"
+      name: "transcribe"
+      queue:
+        size: 2
+        overflow: "drop_oldest"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${ASR_BASE_URL:-http://localhost:8000/v1}"
+          api_key: "${ASR_API_KEY:-}"
+          operation: "transcription"
+          model: "${ASR_MODEL:-Systran/faster-whisper-small}"
+          timeout: 120
+          params:
+            language: "de"
+          param_exprs:
+            file: 'body'
+          output: "text"
+          output_expr: '{"transcription": body.trim()}'

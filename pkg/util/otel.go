@@ -7,7 +7,9 @@ package util
 import (
 	"context"
 	"errors"
+	"mime"
 	"os"
+	"strconv"
 
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
@@ -16,7 +18,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -65,12 +67,13 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 	if name == "" {
 		name = defaultServiceName
 	}
+	// The service name is added without a schema URL of its own: the merged
+	// resource then takes the schema of resource.Default(), i.e. the one the
+	// SDK was built with. Naming a schema here would make the merge fail
+	// ("conflicting Schema URL") whenever the SDK is upgraded to a newer one.
 	r, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
-			semconv.ServiceName(name),
-		),
+		resource.NewSchemaless(semconv.ServiceName(name)),
 	)
 	if err != nil {
 		return shutdown, err
@@ -82,6 +85,9 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 		return shutdown, err
 	}
 	tracerProvider := newTracerProvider(r, exp)
+	// Shutting the provider down exports the spans still waiting in its
+	// batch; without it the spans of the last few seconds are lost on exit.
+	shutdownFuncs = append(shutdownFuncs, tracerProvider.Shutdown)
 	otel.SetTracerProvider(tracerProvider)
 
 	metricReader, err := newMetricExporter(ctx)
@@ -93,6 +99,7 @@ func SetupOTelSDK(ctx context.Context) (func(context.Context) error, error) {
 	if err != nil {
 		return shutdown, err
 	}
+	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
 	otel.SetMeterProvider(meterProvider)
 
 	return shutdown, err
@@ -109,14 +116,39 @@ func FinalizeOTelSpans(ctx context.Context) {
 	}
 }
 
+// EndSpan ends the span carried by ctx. It is safe to call when ctx carries
+// no span (or tracing is off) and when the span has already ended.
+func EndSpan(ctx context.Context) {
+	if ctx != nil {
+		oteltrace.SpanFromContext(ctx).End()
+	}
+}
+
 func AddResponseToSpan(ctx context.Context, body []byte, contentType string) {
 	addAttrToSpan(ctx, body, contentType, ResponceBodyValueAttributeKey)
 }
 func AddRequestToSpan(ctx context.Context, body []byte, contentType string) {
 	addAttrToSpan(ctx, body, contentType, RequestBodyValueAttributeKey)
 }
+
+// TraceBodiesKey is the environment variable that enables recording request
+// and response bodies as span attributes.
+const TraceBodiesKey = "TRACE_BODIES"
+
+// maxTracedBody caps the body recorded in a span attribute.
+const maxTracedBody = 8 * 1024
+
+// TraceBodiesEnabled reports whether request and response bodies are recorded
+// in spans. They are not by default: bodies can be large and often contain
+// personal or confidential data that should not end up in a tracing backend.
+// Set TRACE_BODIES=true to record them (text bodies only, truncated).
+func TraceBodiesEnabled() bool {
+	enabled, _ := strconv.ParseBool(os.Getenv(TraceBodiesKey))
+	return enabled
+}
+
 func addAttrToSpan(ctx context.Context, body []byte, contentType string, attributeKey string) {
-	if !IsOTelTracingEnabled() {
+	if !IsOTelTracingEnabled() || !TraceBodiesEnabled() {
 		return
 	}
 	if len(body) == 0 {
@@ -124,12 +156,25 @@ func addAttrToSpan(ctx context.Context, body []byte, contentType string, attribu
 	}
 	span := oteltrace.SpanFromContext(ctx)
 	if span != nil && isTextContentType(contentType) {
+		if len(body) > maxTracedBody {
+			body = body[:maxTracedBody]
+		}
 		span.SetAttributes(attribute.String(attributeKey, string(body)))
 	}
 }
 
+// isTextContentType reports whether a body of this content type is text that
+// can be recorded in a span. Parameters (charset and so on) are ignored.
 func isTextContentType(contentType string) bool {
-	return contentType == "text/plain" || contentType == "application/json" || contentType == "application/xml" || contentType == "application/x-www-form-urlencoded"
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch mediaType {
+	case "text/plain", "application/json", "application/xml", "application/x-www-form-urlencoded":
+		return true
+	}
+	return false
 }
 
 func newPropagator() propagation.TextMapPropagator {

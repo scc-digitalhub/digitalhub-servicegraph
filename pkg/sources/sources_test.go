@@ -5,6 +5,7 @@
 package sources_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -17,8 +18,10 @@ import (
 // fakeSource is a minimal Source implementation used by registry tests.
 type fakeSource struct{}
 
-func (fakeSource) Start(_ src.FlowFactory) error                      { return nil }
-func (fakeSource) StartAsync(_ src.FlowFactory, _ streams.Sink) error { return nil }
+func (fakeSource) Start(_ context.Context, _ src.FlowFactory) error { return nil }
+func (fakeSource) StartAsync(_ context.Context, _ src.FlowFactory, _ streams.Sink) error {
+	return nil
+}
 
 // fakeProcessor implements both Converter and Validator.
 type fakeProcessor struct {

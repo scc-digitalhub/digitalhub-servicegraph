@@ -51,33 +51,36 @@ The development server runs on port 3000 by default. To change this:
 
 ### Configure Input Source
 1. Use the left panel "Input Source"
-2. Select source type (HTTP, WebSocket, MJPEG)
-3. Fill in configuration details
+2. Select source type (HTTP, WebSocket, MJPEG, RTSP)
+3. Click "Configure", fill in the settings
 4. Click "Save"
 
-### Configure Output Sink
-1. Use the right panel "Output Sink"
-2. Select sink type
-3. Fill in configuration details
-4. Click "Save"
+### Add Outputs
+1. Use the left panel "Outputs"
+2. Select a sink type and click "Add"
+3. Click the gear to configure it, the switch to enable or disable it
+4. Without an output, the source replies to its caller (request/reply mode)
 
-### Add Service Nodes
-1. Click on the graph canvas or existing nodes
-2. Configure node type and settings
-3. Nodes are automatically connected in sequence
+### Add Nodes
+1. Click a container on the canvas to select it (the root flow by default)
+2. Click "Add Node", choose the node type and settings
+3. Click a node to edit, delete or reorder it; containers have "Add Child Node"
+
+### Check the Graph
+The chip in the toolbar shows whether the application would accept the graph.
+Click it to list the errors.
 
 ## Testing Your Configuration
 
 1. Export your graph as YAML
 2. Run it with the service graph tool:
 ```bash
+go run main.go --validate path/to/your/config.yaml   # check only
 go run main.go path/to/your/config.yaml
 ```
 
 ## Keyboard Shortcuts
 
-- `Ctrl/Cmd + Z`: Undo (if implemented)
-- `Delete`: Remove selected node (if implemented)
 - Mouse wheel: Zoom in/out on canvas
 - Click + Drag: Pan the canvas
 

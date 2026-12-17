@@ -42,7 +42,7 @@ func TestNode(t *testing.T) {
 		Condition: "true",
 	}
 
-	data, err := json.Marshal(node)
+	data, err := json.Marshal(&node)
 	assert.NoError(t, err)
 	assert.Contains(t, string(data), "test-node")
 }
@@ -53,7 +53,7 @@ func TestNodeConfig(t *testing.T) {
 		Spec: map[string]interface{}{"url": "http://example.com"},
 	}
 
-	data, err := json.Marshal(config)
+	data, err := json.Marshal(&config)
 	assert.NoError(t, err)
 	assert.Contains(t, string(data), "http://example.com")
 }

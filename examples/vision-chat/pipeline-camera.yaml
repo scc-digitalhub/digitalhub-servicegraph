@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Watch a video stream with a vision model.
+#
+# One frame out of 25 is reduced to what the model uses and sent with a
+# question whose answer must follow a JSON schema. The model works on the
+# latest frame: a queue of one, which drops the oldest, sits in front of it,
+# so a slow model does not make the graph fall behind the stream. The
+# answers, with the number of the frame, go to the terminal.
+#
+# The stream is the sample video of the "pipeline" example, served by go2rtc
+# (docker compose up -d go2rtc).
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://${GO2RTC_HOST:-localhost}:1985/api/stream.mjpeg?src=example"
+    frame_interval: 25
+
+output:
+  kind: "stdout"
+  spec: {}
+
+flow:
+  type: "sequence"
+  name: "watch"
+  nodes:
+    # Vision models scale pictures down to a few hundred pixels: sending them
+    # smaller costs less time and fewer tokens, and changes nothing.
+    - type: "service"
+      name: "reduce"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resize: {width: 768, height: 768, mode: "fit"}
+
+    - type: "service"
+      name: "look"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${VISION_MODEL:-gemma3}"
+          timeout: 120
+          params:
+            temperature: 0
+            response_format:
+              type: "json_schema"
+              json_schema:
+                name: "scene"
+                strict: true
+                schema:
+                  type: "object"
+                  properties:
+                    people: {type: "integer"}
+                    description: {type: "string"}
+                  required: ["people", "description"]
+                  additionalProperties: false
+          messages:
+            - role: "user"
+              content:
+                - text: "Count the people in the picture and describe the scene in one sentence."
+                - expr: 'body'
+          output: "json"
+          output_expr: 'merge(body, {"frame": origin.headers["x-frame-number"]})'
+
+error:
+  kind: "errorlog"

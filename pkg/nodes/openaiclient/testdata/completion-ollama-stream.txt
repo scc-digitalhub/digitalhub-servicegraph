@@ -1,0 +1,30 @@
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":"The","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" three","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" primary","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" colours","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" are","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" **","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":"red","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":",","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" yellow","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":",","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" and","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":" blue","index":0,"finish_reason":null}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[{"text":"","index":0,"finish_reason":"length"}],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+
+data: {"id":"cmpl-115","object":"text_completion","created":1797497423,"choices":[],"model":"gemma3","system_fingerprint":"fp_ollama","usage":{"prompt_tokens":14,"completion_tokens":12,"total_tokens":26}}
+
+data: [DONE]
+

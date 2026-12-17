@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Searches the indexed pictures with a picture or with words.
+#
+# CLIP puts pictures and texts in the same space: a picture and a sentence
+# that describes it have embeddings close to each other. A picture is
+# embedded by CLIP's picture half, a text by its text half; either way the
+# nearest pictures in Qdrant are the answer.
+#
+#   curl -d '{"text": "a person running outdoors"}' -H 'Content-Type: application/json' http://localhost:8080/
+#   curl --data-binary @some.jpg -H 'Content-Type: image/jpeg' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "search"
+  nodes:
+    - type: "switch"
+      name: "query"
+      nodes:
+        - type: "sequence"
+          name: "by-picture"
+          when: 'content_type.startsWith("image/")'
+          nodes:
+            - type: "service"
+              name: "to-tensor"
+              config:
+                kind: "media"
+                spec:
+                  ops:
+                    - resize: {width: 224, height: 224, mode: "fill", interpolation: "bicubic"}
+                    - to_tensor:
+                        name: "pixel_values"
+                        scale: 0.00392156862745098
+                        mean: [0.48145466, 0.4578275, 0.40821073]
+                        std: [0.26862954, 0.26130258, 0.27577711]
+            - type: "service"
+              name: "clip-image"
+              config:
+                kind: "openinference"
+                spec:
+                  address: "localhost:8001"
+                  model_name: "clip-image"
+                  timeout: 30
+                  input_tensor_spec:
+                    - {name: "pixel_values", datatype: "FP32", shape: [1, 3, 224, 224]}
+                  output_tensor_spec:
+                    - {name: "image_embeds", datatype: "FP32", shape: [1, 512]}
+                  output_expr: 'body.outputs[0].data'
+
+        # Words: the tokenizer gives CLIP's token numbers, which go to the
+        # text half as an INT64 tensor of shape [1, n].
+        - type: "sequence"
+          name: "by-text"
+          nodes:
+            - type: "service"
+              name: "tokenize"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://localhost:8089/tokenize"
+                  forward_headers: []
+                  input_expr: '{"text": body.text}'
+                  output_expr: 'body.input_ids'
+            - type: "service"
+              name: "clip-text"
+              config:
+                kind: "openinference"
+                spec:
+                  address: "localhost:8001"
+                  model_name: "clip-text"
+                  timeout: 30
+                  input_tensor_spec:
+                    - {name: "input_ids", datatype: "INT64", shape: [1, -1]}
+                  input_exprs:
+                    - {name: "input_ids", expr: 'body'}
+                  output_tensor_spec:
+                    - {name: "text_embeds", datatype: "FP32", shape: [1, 512]}
+                  output_expr: 'body.outputs[0].data'
+
+    - type: "service"
+      name: "nearest"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${QDRANT_HOST:-localhost}:6333/collections/pictures/points/query"
+          forward_headers: []
+          input_expr: '{"query": body, "limit": int(origin.fields.?limit.orValue("3")), "with_payload": true}'
+          output_expr: '{"pictures": body.result.points.map(p, {"name": p.payload.name, "score": p.score})}'
+
+error:
+  kind: "errorlog"

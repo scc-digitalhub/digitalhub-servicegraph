@@ -54,7 +54,7 @@ flow:
         spec:
           # Triton server gRPC endpoint
           # address: "localhost:8000"
-          address: "localhost:9000"
+          address: "localhost:8001"  # gRPC port of the PyTriton service in docker-compose.yml
           
           # Model configuration
           model_name: "vqa_blip"
@@ -85,5 +85,5 @@ flow:
           
           output_template: |
             {
-              "caption": {{. | jp "$.outputs[0].data" }},
+              "caption": {{. | jp "$.outputs[0].data" | json }}
             }

@@ -6,15 +6,17 @@ package webhook
 
 import (
 	"bytes"
+	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/resilience"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
@@ -26,6 +28,7 @@ type WebHook struct {
 	in         chan any
 	done       chan struct{}
 	httpClient http.Client
+	logger     *slog.Logger
 }
 
 // Verify WebHook satisfies the Output
@@ -35,11 +38,18 @@ var _ streams.Sink = (*WebHook)(nil)
 
 // NewWebHook returns a new WebHook operator.
 func NewWebHook(conf Configuration) *WebHook {
+	if conf.Parallelism <= 0 {
+		conf.Parallelism = defaultParallelism
+	}
 	wh := &WebHook{
 		conf:       conf,
 		in:         make(chan any),
 		done:       make(chan struct{}),
-		httpClient: *createClient(),
+		httpClient: *createClient(conf.Timeout),
+		logger: slog.Default().With(slog.Group("connector",
+			slog.String("name", "webhook"),
+			slog.String("type", "sink"),
+			slog.String("url", conf.URL))),
 	}
 
 	go wh.stream()
@@ -57,7 +67,10 @@ func (wh *WebHook) AwaitCompletion() {
 	<-wh.done
 }
 
-func createClient() *http.Client {
+func createClient(timeoutSeconds int) *http.Client {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = defaultTimeout
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        100,              // Maximum idle connections
 		MaxIdleConnsPerHost: 10,               // Maximum idle connections per host
@@ -68,7 +81,7 @@ func createClient() *http.Client {
 
 	return &http.Client{
 		Transport: otelhttp.NewTransport(transport),
-		Timeout:   30 * time.Second,
+		Timeout:   time.Duration(timeoutSeconds) * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			// Custom redirect handling
 			if len(via) >= 10 {
@@ -92,7 +105,15 @@ func (whc *WebHook) stream() {
 			defer wg.Done()
 			for element := range whc.in {
 				ctx := streams.ExtractContext(element)
-				whc.call(streams.NewEventFrom(ctx, element))
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				// A sink has no downstream to report to: log failed deliveries.
+				if result := whc.call(streams.NewEventFrom(ctx, element)); streams.IsError(result) {
+					whc.logger.Warn("Webhook delivery failed",
+						slog.Int("status", result.GetStatus()),
+						slog.String("body", string(result.GetBody())))
+				}
 			}
 		}()
 	}
@@ -104,37 +125,56 @@ func (whc *WebHook) stream() {
 func (whc *WebHook) call(msg streams.Event) streams.Event {
 	defer util.FinalizeOTelSpans(msg.GetContext())
 
+	ctx := msg.GetContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := whc.conf.Ground(msg)
 	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+		return streams.NewErrorEvent(ctx, err, 500)
 	}
 
-	var bodyReader *bytes.Reader = nil
-	if req.GetBody() != nil {
-		bodyReader = bytes.NewReader(req.GetBody())
+	retryOn := whc.conf.RetryOn
+	if retryOn == nil {
+		retryOn = resilience.DefaultRetryOn
 	}
-
-	httpReq, err := http.NewRequestWithContext(msg.GetContext(), strings.ToUpper(req.GetMethod()), req.GetURL(), bodyReader)
-	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+	policy := resilience.RetryPolicy{
+		MaxRetries: whc.conf.MaxRetries,
+		Backoff:    time.Duration(whc.conf.RetryBackoffMs) * time.Millisecond,
+		MaxBackoff: 10 * time.Second,
+		RetryOn:    retryOn,
 	}
-	if req.GetHeaders() != nil {
+	// A fresh request for each attempt (bodies cannot be replayed).
+	newRequest := func() (*http.Request, error) {
+		var body io.Reader
+		if req.GetBody() != nil {
+			body = bytes.NewReader(req.GetBody())
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, strings.ToUpper(req.GetMethod()), req.GetURL(), body)
+		if err != nil {
+			return nil, err
+		}
 		for header, value := range req.GetHeaders() {
 			httpReq.Header.Set(header, value)
 		}
+		return httpReq, nil
 	}
-
-	resp, err := whc.httpClient.Do(httpReq)
+	resp, err := resilience.Do(ctx, &whc.httpClient, newRequest, policy,
+		func(attempt int, backoff time.Duration, cause error) {
+			whc.logger.Warn("Webhook delivery failed, retrying",
+				slog.Int("attempt", attempt),
+				slog.Duration("backoff", backoff),
+				slog.Any("error", cause))
+		})
 	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, resp.StatusCode)
+		// No response was received.
+		return streams.NewErrorEvent(ctx, err, http.StatusBadGateway)
 	}
-	defer resp.Body.Close()
-
-	resBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return streams.NewErrorEvent(msg.GetContext(), err, 500)
+	if resp.StatusCode >= 400 {
+		result, _ := streams.NewGenericEvent(ctx, resp.Body, "", "", nil, nil, resp.StatusCode)
+		return result
 	}
-	return streams.NewEventFrom(msg.GetContext(), resBody)
+	return streams.NewEventFrom(ctx, resp.Body)
 }
 
 func init() {
@@ -147,25 +187,14 @@ type WebHookProcessor struct {
 }
 
 func (c *WebHookProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	// marshal to json, unmarshal to config
-	conf := &Configuration{}
-	err := util.Convert(output.Spec, conf)
+	conf, err := parseConfiguration(output.Spec)
 	if err != nil {
 		return nil, err
 	}
-	conf = NewConfiguration(conf.URL, conf.Params, conf.Headers, conf.Parallelism)
-	src := NewWebHook(*conf)
-	return src, nil
+	return NewWebHook(*conf), nil
 }
 
 func (c *WebHookProcessor) Validate(spec model.OutputSpec) error {
-	conf := &Configuration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
-	}
-	if conf.URL == "" {
-		return fmt.Errorf("url is required for webhook sink")
-	}
-	return nil
+	_, err := parseConfiguration(spec.Spec)
+	return err
 }

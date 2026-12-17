@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<!--
+SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+
+SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Graph: camera</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 1.5rem; color: #222; }
+  h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+  form { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; margin-bottom: 1rem; }
+  label { display: flex; gap: .4rem; align-items: center; }
+  input[type=text] { width: 18rem; }
+  button { padding: .35rem 1rem; }
+  #stats { font-variant-numeric: tabular-nums; color: #555; margin: .5rem 0; }
+  #error { color: #b00020; white-space: pre-wrap; }
+  .views { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-start; }
+  .views figure { margin: 0; }
+  .views figcaption { font-size: .85rem; color: #666; }
+  video, img, canvas { max-width: 100%; background: #eee; }
+  video { width: 320px; }
+</style>
+</head>
+<body>
+<h1>Object detection on this camera, through Service Graph</h1>
+
+<form id="controls">
+  <label>Graph <input type="text" id="url"></label>
+  <label>Source
+    <select id="source">
+      <option value="camera">Camera</option>
+      <option value="file">Video file…</option>
+    </select>
+  </label>
+  <input type="file" id="file" accept="video/*" hidden>
+  <label>Width
+    <select id="width">
+      <option>320</option><option selected>640</option><option>960</option>
+    </select>
+  </label>
+  <button type="submit" id="start">Start</button>
+</form>
+
+<div id="stats">Not connected.</div>
+<div id="error"></div>
+
+<div class="views">
+  <figure>
+    <video id="video" playsinline muted></video>
+    <figcaption>What is sent</figcaption>
+  </figure>
+  <figure>
+    <img id="result" alt="">
+    <canvas id="overlay" hidden></canvas>
+    <figcaption id="caption">The reply of the graph</figcaption>
+  </figure>
+</div>
+
+<script>
+"use strict";
+
+// The page sends a frame, waits for the reply, shows it, and sends the next
+// one. The graph is therefore never sent more than it can process, and the
+// picture shown is never more than one round trip old.
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), result = $("result"), overlay = $("overlay");
+const capture = document.createElement("canvas");
+$("url").value = `ws://${location.hostname || "localhost"}:8080/ws`;
+
+let socket = null, stream = null, running = false;
+let sentAt = 0, frames = 0, startedAt = 0, lastFrame = null;
+
+$("source").addEventListener("change", () => {
+  if ($("source").value === "file") $("file").click();
+});
+
+$("controls").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (running) { stop(); return; }
+  $("error").textContent = "";
+  try {
+    await openSource();
+    await connect();
+  } catch (err) {
+    showError(err.message || String(err));
+    stop();
+  }
+});
+
+async function openSource() {
+  if ($("source").value === "file") {
+    const file = $("file").files[0];
+    if (!file) throw new Error("Choose a video file first.");
+    video.srcObject = null;
+    video.src = URL.createObjectURL(file);
+    video.loop = true;
+  } else {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    video.srcObject = stream;
+  }
+  await video.play();
+}
+
+function connect() {
+  return new Promise((resolve, reject) => {
+    socket = new WebSocket($("url").value);
+    socket.binaryType = "blob";
+    socket.onopen = () => {
+      running = true;
+      $("start").textContent = "Stop";
+      frames = 0; startedAt = performance.now();
+      resolve();
+      sendFrame();
+    };
+    socket.onerror = () => reject(new Error(`Cannot connect to ${$("url").value}. Is the graph running?`));
+    socket.onclose = (e) => {
+      if (running) showError(`The connection was closed (${e.code}${e.reason ? ": " + e.reason : ""}).`);
+      stop();
+    };
+    socket.onmessage = onReply;
+  });
+}
+
+function sendFrame() {
+  if (!running || socket.readyState !== WebSocket.OPEN) return;
+  if (!video.videoWidth) { requestAnimationFrame(sendFrame); return; }
+  const width = Number($("width").value);
+  capture.width = width;
+  capture.height = Math.round(video.videoHeight * width / video.videoWidth);
+  capture.getContext("2d").drawImage(video, 0, 0, capture.width, capture.height);
+  lastFrame = capture.getContext("2d").getImageData(0, 0, capture.width, capture.height);
+  capture.toBlob((blob) => {
+    sentAt = performance.now();
+    socket.send(blob);            // a binary message: the JPEG
+  }, "image/jpeg", 0.8);
+}
+
+function onReply(e) {
+  const roundTrip = performance.now() - sentAt;
+  frames++;
+  if (e.data instanceof Blob) {
+    // pipeline.yaml: the annotated frame
+    const old = result.src;
+    result.src = URL.createObjectURL(e.data);
+    if (old) URL.revokeObjectURL(old);
+    result.hidden = false; overlay.hidden = true;
+    $("caption").textContent = "The reply of the graph: the annotated frame";
+  } else {
+    let reply;
+    try { reply = JSON.parse(e.data); } catch { reply = { error: e.data }; }
+    if (reply.error !== undefined) {
+      // An event that failed: {"status": <code>, "error": <details>}
+      showError(`The graph answered with an error (${reply.status ?? "?"}): ${JSON.stringify(reply.error)}`);
+    } else {
+      drawDetections(reply.detections || []);   // pipeline-json.yaml
+    }
+  }
+  const seconds = (performance.now() - startedAt) / 1000;
+  $("stats").textContent =
+    `${frames} frames, ${(frames / seconds).toFixed(1)} a second, last round trip ${roundTrip.toFixed(0)} ms`;
+  sendFrame();
+}
+
+function drawDetections(detections) {
+  overlay.width = lastFrame.width; overlay.height = lastFrame.height;
+  const ctx = overlay.getContext("2d");
+  ctx.putImageData(lastFrame, 0, 0);
+  ctx.lineWidth = 2; ctx.font = "14px system-ui"; ctx.strokeStyle = ctx.fillStyle = "#00ff80";
+  for (const d of detections) {
+    const b = d.box;
+    ctx.strokeRect(b.xmin, b.ymin, b.xmax - b.xmin, b.ymax - b.ymin);
+    ctx.fillText(`${d.label} ${Math.round(d.score * 100)}%`, b.xmin + 3, Math.max(14, b.ymin - 4));
+  }
+  overlay.hidden = false; result.hidden = true;
+  $("caption").textContent = `The reply of the graph: ${detections.length} detections, drawn by the page`;
+}
+
+function stop() {
+  running = false;
+  $("start").textContent = "Start";
+  if (socket) { socket.onclose = null; socket.close(); socket = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  video.pause();
+}
+
+function showError(message) { $("error").textContent = message; }
+</script>
+</body>
+</html>

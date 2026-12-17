@@ -5,3 +5,10 @@
 streams:
   mystream:
     - ffmpeg:/config/male_0_kmh.mp3#audio=pcml/16000
+  # The same recording as telephone-quality audio: G.711 A-law at 8 kHz
+  # (for pipeline_media.yaml).
+  telephone:
+    - ffmpeg:/config/male_0_kmh.mp3#audio=pcma/8000
+  # Silence in the same format, to see that nothing is sent without speech.
+  silence:
+    - exec:ffmpeg -re -f lavfi -i anullsrc=r=8000:cl=mono -c:a pcm_alaw -f rtsp {output}

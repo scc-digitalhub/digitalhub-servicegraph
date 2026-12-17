@@ -14,6 +14,11 @@ RUN apt-get update && apt-get install -y \
     libxcb1 \
     && rm -rf /var/lib/apt/lists/*
 
+# The pip bundled with the base image rejects wheels whose metadata uses the
+# normalized project name (e.g. typing_extensions) and falls back to building
+# from source, which fails against the PyTorch-only index below.
+RUN pip install --no-cache-dir --upgrade pip
+
 RUN pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cpu \
     "torch==2.5.1" \

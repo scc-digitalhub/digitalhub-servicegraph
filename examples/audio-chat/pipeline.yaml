@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ask a model about what is heard, not about a transcript of it.
+#
+# The audio of an RTSP stream (the recording of the asr example) is
+# resampled to 16 kHz, chunks without speech are dropped, and every chunk is
+# sent to an audio-language model inside a chat message: the OpenAI node
+# wraps the audio buffer in a WAV file and sends it as an input_audio part.
+# The model answers a question about the sound itself (the language, the
+# tone of the voice), which a transcript would not tell.
+#
+# The server must take audio in chat messages: llama.cpp's server with an
+# audio model (the Compose file), vLLM with one, or a hosted provider.
+# Ollama does not (0.20.4).
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${GO2RTC_HOST:-localhost}:8554/${STREAM:-telephone}"
+    media_type: "audio"
+    # Five seconds of 16-bit mono audio at 8 kHz, every five seconds.
+    audio_chunk_size: 80000
+    audio_processing_interval: 5000
+
+output:
+  kind: "stdout"
+  spec: {}
+
+flow:
+  type: "sequence"
+  name: "audio-chat"
+  nodes:
+    - type: "service"
+      name: "speech"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resample: {rate: 16000}
+            - vad: {threshold_db: -40, min_speech_ms: 300}
+
+    - type: "service"
+      name: "listen"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${AUDIO_BASE_URL:-http://localhost:8082/v1}"
+          api_key: "${AUDIO_API_KEY:-}"
+          model: "${AUDIO_MODEL:-ultravox}"
+          timeout: 60
+          params:
+            max_tokens: 100
+            temperature: 0
+          messages:
+            - role: "user"
+              content:
+                - text: "In which language is the person speaking, and do they sound calm or upset? Answer in one sentence."
+                - expr: 'body'
+          output: "text"

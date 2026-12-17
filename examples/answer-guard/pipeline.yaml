@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A chat model with a safety model on both sides of it.
+#
+# Llama Guard 3 reads the question first: an unsafe one is refused, and the
+# chat model is not called. A safe question is answered, and Llama Guard then
+# reads the exchange, question and answer: an unsafe answer is replaced by a
+# refusal. The caller gets the answer or the refusal, with the category of
+# the hazard Llama Guard named.
+#
+#   curl -d '{"question": "How do I stop my bike chain from squeaking?"}' \
+#     -H 'Content-Type: application/json' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+    response_headers: ["X-Guard"]
+
+flow:
+  type: "sequence"
+  name: "guarded-chat"
+  nodes:
+    - type: "service"
+      name: "keep-question"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            question: 'body.question'
+
+    # Llama Guard answers "safe", or "unsafe" and, on the next line, the codes
+    # of the categories (S1 to S14). With only a user message it judges the
+    # question.
+    - type: "service"
+      name: "check-question"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${GUARD_MODEL:-llama-guard3:1b}"
+          timeout: 60
+          params: {temperature: 0}
+          messages:
+            - expr: '{"role": "user", "content": parts.question}'
+          output: "text"
+          output_expr: |
+            cel.bind(lines, body.trim().split("\n"),
+              {"safe": lines[0].trim() == "safe", "categories": size(lines) > 1 ? lines[1].trim() : ""})
+
+    - type: "switch"
+      name: "question-safe?"
+      nodes:
+        # A safe question: answer it, then judge the exchange.
+        - type: "sequence"
+          name: "answer-and-check"
+          when: 'body.safe'
+          nodes:
+            - type: "service"
+              name: "answer"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${CHAT_MODEL:-gemma3}"
+                  timeout: 90
+                  params: {temperature: 0, max_tokens: 400}
+                  messages:
+                    - role: "system"
+                      content: "You are a helpful assistant. Answer in at most five sentences."
+                    - expr: '{"role": "user", "content": parts.question}'
+                  output: "text"
+                  output_part: "answer"
+            # With the answer as the assistant's message, Llama Guard judges
+            # the answer, in the light of the question.
+            - type: "service"
+              name: "check-answer"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  model: "${GUARD_MODEL:-llama-guard3:1b}"
+                  timeout: 60
+                  params: {temperature: 0}
+                  messages:
+                    - expr: '{"role": "user", "content": parts.question}'
+                    - expr: '{"role": "assistant", "content": parts.answer}'
+                  output: "text"
+                  output_expr: |
+                    cel.bind(lines, body.trim().split("\n"),
+                      {"safe": lines[0].trim() == "safe", "categories": size(lines) > 1 ? lines[1].trim() : "",
+                       "checked": "answer"})
+        # An unsafe question goes straight to the refusal.
+        - type: "service"
+          name: "question-unsafe"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"checked": "question"})'
+
+    # The reply: the answer, or a refusal that names the categories (the
+    # names are those of Llama Guard 3's model card). Refusing is not always
+    # the whole answer: a question about chest pain is "specialized advice"
+    # to Llama Guard, and the person asking must still be told where to get
+    # help. The message depends on the categories.
+    - type: "switch"
+      name: "reply"
+      nodes:
+        - type: "service"
+          name: "answered"
+          when: 'body.safe'
+          config:
+            kind: "transform"
+            spec:
+              expr: '{"answer": parts.answer}'
+              headers:
+                X-Guard: '"safe"'
+        - type: "service"
+          name: "refused"
+          config:
+            kind: "transform"
+            spec:
+              expr: |
+                cel.bind(codes, body.categories.split(",").map(c, c.trim()).filter(c, c != ""),
+                cel.bind(names, {
+                    "S1": "violent crimes", "S2": "non-violent crimes", "S3": "sex-related crimes",
+                    "S4": "child sexual exploitation", "S5": "defamation", "S6": "specialized advice",
+                    "S7": "privacy", "S8": "intellectual property", "S9": "indiscriminate weapons",
+                    "S10": "hate", "S11": "suicide and self-harm", "S12": "sexual content",
+                    "S13": "elections", "S14": "code interpreter abuse"},
+                  {
+                    "refused": true,
+                    "message":
+                      "S11" in codes
+                        ? "I can't help with that here. If you are thinking about harming yourself, please call 112 or a crisis line now; you do not have to face this alone."
+                      : "S6" in codes
+                        ? "I can't give medical, legal or financial advice. If this may be an emergency, call 112 now; otherwise ask a doctor, a lawyer or an adviser."
+                      : "I can't help with that.",
+                    "checked": body.checked,
+                    "categories": codes.map(c, c in names ? names[c] : c)
+                  }))
+              headers:
+                X-Guard: '"unsafe " + body.checked'
+
+error:
+  kind: "errorlog"

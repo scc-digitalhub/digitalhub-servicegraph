@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ollama serves the vision model; go2rtc the video stream of the camera
+# pipeline. With Ollama already running on this machine, start go2rtc only:
+# docker compose up -d go2rtc
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  # Downloads the model into the Ollama service once, then exits.
+  pull-model:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${VISION_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "../pipeline/config:/config:ro"   # the sample video of the pipeline example
+    ports:
+      - "1985:1984"
+
+volumes:
+  ollama:

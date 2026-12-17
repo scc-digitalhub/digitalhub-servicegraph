@@ -14,7 +14,7 @@ This example demonstrates a complete visual question answering (VQA) pipeline us
 - [Technology Stack](#technology-stack)
 - [Testing the VQA Service](#testing-the-vqa-service)
 - [Configuration](#configuration)
-- [Performance](#performance)
+- [Performance](#performance-considerations)
 - [Advanced Usage](#advanced-usage)
 - [Use Cases](#use-cases)
 - [Extending the Example](#extending-the-example)
@@ -23,79 +23,91 @@ This example demonstrates a complete visual question answering (VQA) pipeline us
 
 ## Quick Start
 
-### One-Minute Setup
+There are two ways to run the captioning model, each with its own pipeline:
 
-**1. Start VQA Service**
-```bash
-cd examples/vqa-blip
-./setup.sh
-./start_service.sh
-```
+| Variant | Model server | Pipeline | Service Graph node |
+|---------|--------------|----------|--------------------|
+| A (Docker) | [`vqa_service.py`](vqa_service.py), a PyTriton server speaking the Open Inference Protocol | [`vqa-pipeline-v2.yaml`](vqa-pipeline-v2.yaml) | `openinference` over gRPC (port 8001) |
+| B (local Python) | [`vqa_http_service.py`](vqa_http_service.py), a Flask service | [`vqa-pipeline.yaml`](vqa-pipeline.yaml) | `http` (port 8000) |
 
-**2. Run Pipeline** (in another terminal)
-```bash
-# Build service graph
-cd /Users/raman/workspace/digitalhub-servicegraph
-go build -o digitalhub-servicegraph main.go
+Both pipelines read the MJPEG stream `camera` from a [go2rtc](https://github.com/AlexxIT/go2rtc) server on port 1984. The Compose file starts it with the sample video of the [video-anonymization](../video-anonymization/) example (a 15-second street scene); to use a real camera, change the pipeline's `input.url` (see [MJPEG Source Settings](#mjpeg-source-settings)).
 
-# Edit MJPEG URL in examples/vqa-blip/vqa-pipeline.yaml
-# Then run:
-./digitalhub-servicegraph examples/vqa-blip/vqa-pipeline.yaml
-```
+Both variants use port 8000, so run one at a time. Build Service Graph once, from the repository root: `go build -o servicegraph .`
 
-### Local Setup (Detailed)
+### Variant A: Docker (PyTriton)
 
-1. **Set up the Python environment:**
+1. Start the model server and the video source:
+
    ```bash
-   chmod +x setup.sh
-   ./setup.sh
+   cd examples/vqa-blip
+   docker compose up --build -d
    ```
 
-2. **Start the VQA service:**
+   The first build installs PyTorch and Transformers (the image is about 1.7 GB), and the server downloads the BLIP model (about 1 GB) when it starts. Wait until the model is ready:
+
    ```bash
-   chmod +x start_service.sh
+   curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/v2/models/vqa_blip/ready
+   # 200
+   ```
+
+2. From the repository root, run the pipeline:
+
+   ```bash
+   ./servicegraph examples/vqa-blip/vqa-pipeline-v2.yaml
+   ```
+
+**What to expect.** Service Graph prints a caption for every tenth frame (`frame_interval: 10`), about one per second:
+
+```
+Event Status: 200
+Event Body: {
+  "caption": ["people walking in the street"]
+}
+Event Status: 200
+Event Body: {
+  "caption": ["a street scene with people walking and sitting"]
+}
+```
+
+The model server logs each caption (`docker compose logs -f vqa-service`): `Generated caption: a street scene with people walking and sitting`.
+
+### Variant B: local Python service
+
+1. Create a Python environment and install the service's packages:
+
+   ```bash
+   cd examples/vqa-blip
+   python3 -m venv venv
+   source venv/bin/activate
+   pip install torch transformers pillow flask numpy
+   ```
+
+   `./setup.sh` does the same with [`requirements.txt`](requirements.txt), which also installs `nvidia-pytriton` for variant A; that package is published for Linux only, so on macOS install the packages above instead. On Apple Silicon, use a native arm64 Python (`python3 -c "import platform; print(platform.machine())"` must print `arm64`): an x86-64 Python running under Rosetta gets an old PyTorch that current Transformers rejects.
+
+2. Start the service (it downloads the BLIP model on first start, then listens on http://localhost:8000):
+
+   ```bash
    ./start_service.sh
    ```
-   
-   The service will be available at `http://localhost:8000`
 
-3. **In another terminal, build the service graph:**
+3. In another terminal, start only the video source, then run the pipeline from the repository root:
+
    ```bash
-   cd ../..  # Navigate to digitalhub-servicegraph root
-   go build -o digitalhub-servicegraph main.go
+   docker compose up -d go2rtc
+   cd ../..
+   ./servicegraph examples/vqa-blip/vqa-pipeline.yaml
    ```
 
-4. **Configure your MJPEG source:**
-   
-   Edit `vqa-pipeline.yaml` and update the MJPEG URL:
-   ```yaml
-   input:
-     kind: "mjpeg"
-     spec:
-       url: "http://your-camera-ip:port/video.mjpeg"
-   ```
+**What to expect.** The output template wraps the service's JSON response, so each caption looks like:
 
-5. **Run the pipeline:**
-   ```bash
-   ./digitalhub-servicegraph examples/vqa-blip/vqa-pipeline.yaml
-   ```
-
-### Docker Setup
-
-**Build and start services:**
-```bash
-cd examples/vqa-blip
-docker-compose up --build
+```
+Event Status: 200
+Event Body: Caption: "{\"caption\":\"a street scene with people walking and sitting on benches\",\"status\":\"success\"}\n"
 ```
 
-This starts:
-- VQA service on port 8000
-- Service graph with MJPEG processing
+### Stopping
 
-**View captions:**
-```bash
-docker-compose logs -f servicegraph
-```
+Press Ctrl-C in Service Graph's terminal (and in the service's terminal for variant B), then `docker compose down` in this folder.
 
 ## Project Structure
 

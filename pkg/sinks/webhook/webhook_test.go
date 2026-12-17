@@ -174,8 +174,9 @@ func TestNewConfiguration_NilMaps(t *testing.T) {
 	if len(conf.Headers) != 0 {
 		t.Errorf("expected empty headers, got %v", conf.Headers)
 	}
-	if conf.Parallelism != 0 {
-		t.Errorf("expected parallelism 0, got %d", conf.Parallelism)
+	// Zero workers would stall the pipeline: the default is one.
+	if conf.Parallelism != 1 {
+		t.Errorf("expected default parallelism 1, got %d", conf.Parallelism)
 	}
 }
 
@@ -191,8 +192,9 @@ func TestConfiguration_Ground(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
-	if out.GetURL() != "http://test.com" {
-		t.Errorf("expected URL http://test.com, got %s", out.GetURL())
+	// Configured params are sent as query parameters.
+	if out.GetURL() != "http://test.com?p1=v1" {
+		t.Errorf("expected URL http://test.com?p1=v1, got %s", out.GetURL())
 	}
 	if out.GetHeaders()["h1"] != "v1" {
 		t.Errorf("expected header h1=v1, got %v", out.GetHeaders())

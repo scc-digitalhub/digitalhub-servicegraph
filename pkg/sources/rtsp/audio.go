@@ -6,27 +6,29 @@ package rtsp
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
-	gortsplib "github.com/bluenviron/gortsplib/v4"
-	"github.com/bluenviron/gortsplib/v4/pkg/description"
-	"github.com/bluenviron/gortsplib/v4/pkg/format"
+	gortsplib "github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
 
 	"github.com/pion/rtp"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/g711"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
 )
 
 // RTSPAudioEvent carries a snapshot of the rolling LPCM audio buffer.
-// All payloads are delivered as 16-bit big-endian linear PCM regardless of
-// the wire codec (LPCM, G.711 µ-law, or G.711 A-law); the original codec is
-// reported in the X-Audio-Codec header so downstream nodes can identify the
-// source without inspecting the bytes.
+// All payloads are delivered as linear PCM in little-endian byte order
+// regardless of the wire codec (LPCM, G.711 µ-law, or G.711 A-law). G.711 is
+// expanded to 16 bits; LPCM keeps the stream's sample size, reported in the
+// X-Audio-Bit-Depth header. The original codec is reported in the
+// X-Audio-Codec header so downstream nodes can identify the source without
+// inspecting the bytes.
 type RTSPAudioEvent struct {
 	streams.GenericEvent
 	audioData  []byte
@@ -46,7 +48,7 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 	codec string, sampleRate, bitDepth, channels int) *RTSPAudioEvent {
 	dataCopy := make([]byte, len(audioData))
 	copy(dataCopy, audioData)
-	return &RTSPAudioEvent{
+	event := &RTSPAudioEvent{
 		audioData:  dataCopy,
 		codec:      codec,
 		sampleRate: sampleRate,
@@ -56,9 +58,19 @@ func NewRTSPAudioEvent(ctx context.Context, audioData []byte, url string,
 		ctx:        ctx,
 		url:        url,
 	}
+	// The content of the event is an audio part: nodes read the format of
+	// the samples from it instead of parsing the headers.
+	event.SetMainPart(payload.NewPCM(dataCopy, sampleRate, bitDepth, channels, codec))
+	return event
 }
 
-func (e *RTSPAudioEvent) GetContentType() string      { return "audio/L16" }
+// AudioContentType is the content type of audio events: raw linear PCM in
+// little-endian byte order, whatever the stream's codec; the sample size is
+// in the X-Audio-Bit-Depth header (16 for G.711). (It is not audio/L16,
+// which by definition is big-endian.)
+const AudioContentType = payload.ContentTypePCM
+
+func (e *RTSPAudioEvent) GetContentType() string      { return AudioContentType }
 func (e *RTSPAudioEvent) GetBody() []byte             { return e.audioData }
 func (e *RTSPAudioEvent) GetTimestamp() time.Time     { return e.timestamp }
 func (e *RTSPAudioEvent) GetContext() context.Context { return e.ctx }
@@ -66,27 +78,40 @@ func (e *RTSPAudioEvent) GetURL() string              { return e.url }
 
 func (e *RTSPAudioEvent) GetHeaders() map[string]string {
 	return map[string]string{
-		"Content-Type":        "audio/L16",
+		"Content-Type":        AudioContentType,
+		"X-Audio-Byte-Order":  "little-endian",
 		"X-Source-URL":        e.url,
 		"X-Audio-Codec":       e.codec,
 		"X-Audio-Sample-Rate": fmt.Sprintf("%d", e.sampleRate),
 		"X-Audio-Bit-Depth":   fmt.Sprintf("%d", e.bitDepth),
-		"X-Audio-Channels":    fmt.Sprintf("%d", e.channels),
+		// The samples are always integers: see the media node's headers.
+		"X-Audio-Sample-Format": "int",
+		"X-Audio-Channels":      fmt.Sprintf("%d", e.channels),
 	}
 }
 
 func (e *RTSPAudioEvent) GetHeader(key string) string { return e.GetHeaders()[key] }
 
 // audioBuffer is a mutex-protected rolling byte buffer.
-// Oldest bytes are discarded when the buffer exceeds maxBytes.
+// Oldest bytes are discarded when the buffer exceeds maxBytes, a whole frame
+// (one sample of every channel) at a time, so that the buffer and every chunk
+// taken from it start on a frame boundary.
 type audioBuffer struct {
 	mu       sync.Mutex
 	data     []byte
 	maxBytes int
+	frame    int // bytes per frame; 1 until the format is known
 }
 
 func newAudioBuffer(maxBytes int) *audioBuffer {
-	return &audioBuffer{maxBytes: maxBytes}
+	return &audioBuffer{maxBytes: maxBytes, frame: 1}
+}
+
+// setFormat sets the frame size from the PCM format the buffer receives.
+func (b *audioBuffer) setFormat(bitDepth, channels int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.frame = max((bitDepth+7)/8, 1) * max(channels, 1)
 }
 
 // append adds samples to the buffer, trimming the oldest bytes if needed.
@@ -94,8 +119,9 @@ func (b *audioBuffer) append(samples []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.data = append(b.data, samples...)
-	if len(b.data) > b.maxBytes {
-		b.data = b.data[len(b.data)-b.maxBytes:]
+	if excess := len(b.data) - b.maxBytes; excess > 0 {
+		excess = (excess + b.frame - 1) / b.frame * b.frame // whole frames
+		b.data = b.data[min(excess, len(b.data)):]
 	}
 }
 
@@ -111,11 +137,13 @@ func (b *audioBuffer) snapshot() []byte {
 	return out
 }
 
-// latestChunk returns a copy of the last chunkSize bytes in the buffer.
-// Returns nil when the buffer contains fewer than chunkSize bytes.
+// latestChunk returns a copy of the last chunkSize bytes in the buffer,
+// rounded down to whole frames. Returns nil when the buffer contains fewer
+// than that.
 func (b *audioBuffer) latestChunk(chunkSize int) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	chunkSize = max(chunkSize/b.frame*b.frame, b.frame)
 	if len(b.data) < chunkSize {
 		return nil
 	}
@@ -124,23 +152,34 @@ func (b *audioBuffer) latestChunk(chunkSize int) []byte {
 	return chunk
 }
 
-func convertBigEndianToLittleEndian(in []byte) []byte {
+// toLittleEndian converts big-endian PCM samples (as RTP carries them) of
+// bitDepth bits to little-endian by reversing the bytes of each sample.
+// Samples of one byte (or less) have no byte order and are copied as they
+// are, as is a trailing partial sample.
+func toLittleEndian(in []byte, bitDepth int) []byte {
 	out := make([]byte, len(in))
-	for i := 0; i+1 < len(in); i += 2 {
-		v := binary.BigEndian.Uint16(in[i:])
-		binary.LittleEndian.PutUint16(out[i:], v)
+	copy(out, in)
+	width := (bitDepth + 7) / 8
+	if width < 2 {
+		return out
+	}
+	for i := 0; i+width <= len(out); i += width {
+		sample := out[i : i+width]
+		for a, b := 0, width-1; a < b; a, b = a+1, b-1 {
+			sample[a], sample[b] = sample[b], sample[a]
+		}
 	}
 	return out
 }
 
 // audioFormat holds the PCM encoding parameters discovered during track setup.
 // They are forwarded to every RTSPAudioEvent so downstream nodes can interpret
-// the payload.  bitDepth is always 16 (the expanded L16 representation);
-// codec identifies the wire encoding before expansion.
+// the payload: bitDepth is the stream's sample size for LPCM and 16 for G.711
+// (expanded); codec identifies the wire encoding before expansion.
 type audioFormat struct {
 	codec      string // "lpcm", "g711-ulaw", "g711-alaw"
 	sampleRate int
-	bitDepth   int // always 16 after expansion
+	bitDepth   int // the LPCM sample size, or 16 for expanded G.711
 	channels   int
 }
 
@@ -166,15 +205,16 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 		}
 		c.OnPacketRTP(medi, lpcmFmt, func(pkt *rtp.Packet) {
 			samples, err := rtpDec.Decode(pkt)
-			samples = convertBigEndianToLittleEndian(samples)
 			if err != nil {
 				logger.Warn("LPCM decode error", slog.Any("error", err))
 				return
 			}
+			samples = toLittleEndian(samples, lpcmFmt.BitDepth)
 			if len(samples) > 0 {
 				buf.append(samples)
 			}
 		})
+		buf.setFormat(lpcmFmt.BitDepth, lpcmFmt.ChannelCount)
 		af := audioFormat{
 			codec:      "lpcm",
 			sampleRate: lpcmFmt.SampleRate,
@@ -226,6 +266,7 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 		}
 	})
 
+	buf.setFormat(16, g711Fmt.ChannelCount)
 	af := audioFormat{
 		codec:      codecName,
 		sampleRate: g711Fmt.SampleRate,
@@ -249,10 +290,15 @@ func setupAudioTrack(conf *Configuration, c *gortsplib.Client,
 //
 // af carries the PCM encoding parameters (sample rate, bit depth, channels) that
 // are embedded in every emitted event header.
-func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffer, af audioFormat, output chan<- any) {
+//
+// The returned channel is closed when the goroutine has exited; after that it
+// no longer writes to output.
+func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffer, af audioFormat, output chan<- any) <-chan struct{} {
 	flushInterval := time.Duration(conf.AudioProcessingInterval) * time.Millisecond
 	chunkSize := conf.AudioChunkSize
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(flushInterval)
 		defer ticker.Stop()
 		for {
@@ -269,7 +315,9 @@ func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffe
 				if len(data) == 0 {
 					continue
 				}
-				event := NewRTSPAudioEvent(ctx, data, conf.URL, af.codec, af.sampleRate, af.bitDepth, af.channels)
+				// The event outlives the session context: once in the flow it
+				// is processed to the end even when the source is stopping.
+				event := NewRTSPAudioEvent(context.WithoutCancel(ctx), data, conf.URL, af.codec, af.sampleRate, af.bitDepth, af.channels)
 				select {
 				case output <- event:
 				case <-ctx.Done():
@@ -278,4 +326,5 @@ func startAudioFlusher(ctx context.Context, conf *Configuration, buf *audioBuffe
 			}
 		}
 	}()
+	return done
 }

@@ -38,6 +38,9 @@ services:
   #   volumes:
   #     - ./:/workspace
   #   command: "/workspace/pipeline_http.yaml"
+  #   environment:
+  #     - GO2RTC_HOST=go2rtc
+  #     - ASR_HOST=asr
   #   depends_on:
   #     asr:
   #       condition: service_healthy

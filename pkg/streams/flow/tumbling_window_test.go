@@ -14,21 +14,39 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/internal/assert"
 )
 
+// Timing of the tumbling window tests. Seven elements are sent one spacing
+// apart and must fall into windows as [a b c] [d e f] [g], so the window
+// boundaries have to land between c and d and between f and g:
+//
+//	elements   150  300  450 | 600  750  900 | 1050        (ms)
+//	boundaries                510             1020
+//
+// Elements can only arrive late (a sleep never returns early, and the window
+// starts ticking before the first element is sent), so what matters is the
+// room before each boundary: 60 ms and 120 ms. The original values (window
+// 50 ms, spacing 15 ms) left 5 ms and 10 ms, which a loaded machine exceeds.
+const (
+	tumblingTestWindow  = 510 * time.Millisecond
+	tumblingTestSpacing = 150 * time.Millisecond
+	// The stream is closed after the last boundary has passed.
+	tumblingTestClose = 600 * time.Millisecond
+)
+
 func TestTumblingWindow(t *testing.T) {
 	in := make(chan any)
 	out := make(chan any)
 
 	source := ext.NewChanSource(in)
-	tumblingWindow := flow.NewTumblingWindow[string](50 * time.Millisecond)
+	tumblingWindow := flow.NewTumblingWindow[string](tumblingTestWindow)
 	sink := ext.NewChanSink(out)
 	assert.NotEqual(t, tumblingWindow.Out(), nil)
 
 	go func() {
 		inputValues := []string{"a", "b", "c", "d", "e", "f", "g"}
 		for _, v := range inputValues {
-			ingestDeferred(v, in, 15*time.Millisecond)
+			ingestDeferred(v, in, tumblingTestSpacing)
 		}
-		closeDeferred(in, 160*time.Millisecond)
+		closeDeferred(in, tumblingTestClose)
 	}()
 
 	go func() {
@@ -52,16 +70,16 @@ func TestTumblingWindow_Ptr(t *testing.T) {
 	out := make(chan any)
 
 	source := ext.NewChanSource(in)
-	tumblingWindow := flow.NewTumblingWindow[*string](50 * time.Millisecond)
+	tumblingWindow := flow.NewTumblingWindow[*string](tumblingTestWindow)
 	sink := ext.NewChanSink(out)
 	assert.NotEqual(t, tumblingWindow.Out(), nil)
 
 	go func() {
 		inputValues := ptrSlice([]string{"a", "b", "c", "d", "e", "f", "g"})
 		for _, v := range inputValues {
-			ingestDeferred(v, in, 15*time.Millisecond)
+			ingestDeferred(v, in, tumblingTestSpacing)
 		}
-		closeDeferred(in, 160*time.Millisecond)
+		closeDeferred(in, tumblingTestClose)
 	}()
 
 	go func() {

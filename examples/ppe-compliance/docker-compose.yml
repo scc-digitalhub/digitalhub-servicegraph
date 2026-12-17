@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Run ./setup.sh first: it downloads the hard-hat model and makes the video.
+#
+# Both detectors are the detector service of the detections_consensus example,
+# built from its Dockerfile, each with another model.
+
+services:
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    volumes:
+      - "./go2rtc:/config"
+    ports:
+      - "1985:1984"   # web interface and API
+      - "8554:8554"   # RTSP
+
+  # People, with the COCO model of the other examples.
+  people-detector:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # Heads, with and without a hard hat.
+  hardhat-detector:
+    image: servicegraph-examples/detector:latest
+    depends_on:
+      - people-detector   # which builds the image
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ./models:/workspace/models:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8082
+      - OBJECT_DETECTION_MODEL=/workspace/models/hardhat.pt
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8082/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # Stands in for the alerting system: prints and keeps what it receives.
+  receiver:
+    image: python:3.11-slim
+    working_dir: /workspace
+    volumes:
+      - ./receiver.py:/workspace/receiver.py:ro
+    command: ["python", "receiver.py"]
+    environment:
+      - PORT=8095
+    ports:
+      - "8095:8095"

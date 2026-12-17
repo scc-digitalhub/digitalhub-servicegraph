@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The documentation site, published on GitHub Pages by .github/workflows/docs.yml.
+# Most pages are built from README.md and examples/*/README.md by
+# hooks/readme_pages.py: edit those files, not the site. The pages written for
+# the site only are in site/. Design notes (design/) are not published.
+# Preview with `make docs-serve`; paths here are relative to this folder.
+
+site_name: Service Graph
+site_description: Data flow graphs for streaming data, AI services and media, from a YAML file.
+site_url: https://scc-digitalhub.github.io/digitalhub-servicegraph/
+repo_url: https://github.com/scc-digitalhub/digitalhub-servicegraph
+repo_name: scc-digitalhub/digitalhub-servicegraph
+edit_uri: edit/main/docs/site/
+copyright: Copyright &copy; 2025 DSLab &ndash; Fondazione Bruno Kessler and individual contributors. Apache License 2.0.
+
+docs_dir: site
+# The built site, at the repository root (git-ignored).
+site_dir: ../site
+
+hooks:
+  - hooks/readme_pages.py
+
+theme:
+  name: material
+  language: en
+  icon:
+    logo: material/graph-outline
+    repo: fontawesome/brands/github
+  favicon: assets/favicon.svg
+  font:
+    text: Roboto
+    code: Roboto Mono
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep orange
+      accent: orange
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - navigation.path
+    - navigation.instant
+    - navigation.instant.progress
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/scc-digitalhub/digitalhub-servicegraph
+    - icon: fontawesome/brands/docker
+      link: https://github.com/scc-digitalhub/digitalhub-servicegraph/pkgs/container/digitalhub-servicegraph
+    - icon: material/book-open-variant
+      link: https://scc-digitalhub.github.io/docs/
+      name: DigitalHub documentation
+
+extra_css:
+  - assets/extra.css
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - sane_lists
+  - tables
+  - toc:
+      permalink: true
+      # The anchors of GitHub, so that README links work on the site too.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+validation:
+  links:
+    anchors: warn
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Quick start: getting-started/quick-start.md
+      - Build variants: getting-started/build-variants.md
+      - Validating a configuration: getting-started/validation.md
+  - Guide:
+      - Graph configuration: guide/configuration.md
+      - Events and correlation: guide/events.md
+      - Error handling: guide/error-handling.md
+      - Runtime parameters: guide/runtime-parameters.md
+      - Environment variables: guide/environment-variables.md
+      - Strict validation: guide/strict-validation.md
+      - Operations: guide/operations.md
+      - Visual designer: guide/designer.md
+  - Reference:
+      - Sources:
+          - reference/sources/index.md
+          - HTTP: reference/sources/http.md
+          - WebSocket: reference/sources/websocket.md
+          - MJPEG: reference/sources/mjpeg.md
+          - RTSP: reference/sources/rtsp.md
+      - Sinks:
+          - reference/sinks/index.md
+          - Webhook: reference/sinks/webhook.md
+          - WebSocket: reference/sinks/websocket.md
+          - MJPEG: reference/sinks/mjpeg.md
+          - Stdout: reference/sinks/stdout.md
+          - File: reference/sinks/file.md
+          - Ignore: reference/sinks/ignore.md
+          - Errorlog: reference/sinks/errorlog.md
+      - Flow nodes:
+          - reference/nodes/index.md
+          - Sequence: reference/nodes/sequence.md
+          - Ensemble: reference/nodes/ensemble.md
+          - Switch: reference/nodes/switch.md
+          - Foreach: reference/nodes/foreach.md
+          - Node queue: reference/nodes/queue.md
+          - Service nodes:
+              - reference/nodes/service/index.md
+              - HTTP: reference/nodes/service/http.md
+              - OpenInference: reference/nodes/service/openinference.md
+              - OpenAI: reference/nodes/service/openai.md
+              - WebSocket: reference/nodes/service/websocket.md
+              - Transform: reference/nodes/service/transform.md
+              - Media: reference/nodes/service/media.md
+      - Expressions: reference/expressions.md
+      - Templates: reference/templates.md
+  # Filled in by hooks/readme_pages.py from the table of examples/README.md.
+  - Examples: examples/index.md
+  - About: about.md

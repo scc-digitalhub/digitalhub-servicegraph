@@ -161,30 +161,31 @@ type FolderProcessor struct {
 }
 
 func (c *FolderProcessor) Convert(output model.OutputSpec) (streams.Sink, error) {
-	// marshal to json, unmarshal to config
-	conf := &FolderConfiguration{}
-	err := util.Convert(output.Spec, conf)
+	conf, err := parseFolderConfiguration(output.Spec)
 	if err != nil {
 		return nil, err
 	}
-	sink, err := NewFolderSink(conf.FolderPath, conf.FilenamePattern)
-	if err != nil {
-		return nil, err
-	}
-	return sink, nil
+	return NewFolderSink(conf.FolderPath, conf.FilenamePattern)
 }
 
 func (c *FolderProcessor) Validate(spec model.OutputSpec) error {
+	_, err := parseFolderConfiguration(spec.Spec)
+	return err
+}
+
+// parseFolderConfiguration is the single entry point turning a sink spec into
+// a FolderConfiguration (strict decode and validation), shared by Validate
+// and Convert.
+func parseFolderConfiguration(spec map[string]any) (*FolderConfiguration, error) {
 	conf := &FolderConfiguration{}
-	err := util.Convert(spec.Spec, conf)
-	if err != nil {
-		return err
+	if err := util.Convert(spec, conf); err != nil {
+		return nil, err
 	}
 	if conf.FolderPath == "" {
-		return fmt.Errorf("folder_path is required for folder sink")
+		return nil, fmt.Errorf("folder_path is required for folder sink")
 	}
 	if conf.FilenamePattern == "" {
-		return fmt.Errorf("filename_pattern is required for folder sink")
+		return nil, fmt.Errorf("filename_pattern is required for folder sink")
 	}
-	return nil
+	return conf, nil
 }

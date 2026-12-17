@@ -390,7 +390,7 @@ func TestIntegration_ErrorHandling(t *testing.T) {
 			},
 			input:          []byte{0x00, 0x00, 0x80, 0x3f}, // Valid FP32 data
 			expectError:    true,
-			expectedStatus: 500,
+			expectedStatus: 504, // a timeout is reported as a gateway timeout
 		},
 	}
 

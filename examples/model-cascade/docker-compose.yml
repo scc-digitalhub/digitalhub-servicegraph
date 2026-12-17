@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  # Cat, dog or other: an ImageNet classifier (YOLOv8n-cls, downloaded by
+  # Ultralytics when the service starts, 5.5 MB). It runs in the image of the
+  # detector of the detections_consensus example, which has Ultralytics.
+  cat-dog-classifier:
+    build:
+      context: ../detections_consensus
+      dockerfile: Dockerfile-obj-det
+    image: servicegraph-examples/detector:latest
+    working_dir: /workspace
+    volumes:
+      - ./cat_dog_classifier_server.py:/workspace/cat_dog_classifier_server.py:ro
+    command: ["python", "cat_dog_classifier_server.py"]
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8084
+    ports:
+      - "8084:8084"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8084/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  # The dog-breed classifier of the label_replacement example (a ResNet-50
+  # downloaded from Hugging Face when the service starts).
+  dog-breed-classifier:
+    build:
+      context: ../label_replacement
+      dockerfile: Dockerfile-dog-breed
+    image: servicegraph-examples/dog-breed-classifier:latest
+    working_dir: /workspace
+    volumes:
+      - ../label_replacement/dog_breed_classifier_server.py:/workspace/dog_breed_classifier_server.py:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8083
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8083/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # The object detector, for ensemble.yaml only.
+  detector:
+    image: servicegraph-examples/detector:latest
+    depends_on:
+      - cat-dog-classifier   # which builds the image
+    working_dir: /workspace
+    volumes:
+      - ../detections_consensus/object_detection_server.py:/workspace/object_detection_server.py:ro
+      - ../detections_consensus/yolov8n.pt:/workspace/yolov8n.pt:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PORT=8081
+      - OBJECT_DETECTION_MODEL=/workspace/yolov8n.pt
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8081/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 45s

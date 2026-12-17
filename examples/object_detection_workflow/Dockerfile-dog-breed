@@ -5,12 +5,21 @@ WORKDIR /workspace
 ENV PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONUNBUFFERED=1
 
+# CPU-only PyTorch wheels: the default index pulls the CUDA runtime packages,
+# which add several GB to the image and are not used by this example.
+# pip is upgraded first because the version bundled with the base image
+# rejects some current wheels and cannot build them from the PyTorch-only index.
+RUN pip install --no-cache-dir --upgrade pip
+
+RUN pip install --no-cache-dir \
+	--index-url https://download.pytorch.org/whl/cpu \
+	"torch==2.5.1" \
+	"torchvision==0.20.1"
+
 RUN pip install --no-cache-dir \
 	"flask>=2.3.0" \
 	"pillow>=10.0.0" \
 	"requests>=2.31.0" \
-	"huggingface-hub>=0.24.0" \
-	"torch>=2.3.0" \
-	"torchvision>=0.18.0"
+	"huggingface-hub>=0.24.0"
 
 CMD ["python", "dog_breed_classifier_server.py"]

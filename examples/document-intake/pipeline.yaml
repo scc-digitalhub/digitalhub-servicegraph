@@ -1,0 +1,163 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Receipts turned into records, with the model's reading checked.
+#
+# OCR reads the text of the receipt and a vision model fills in a record
+# under a JSON schema, at once. Then the graph checks the record: the lines
+# add up to the total, the total is printed on the receipt as OCR read it,
+# the date has a date's shape, and the Italian VAT number has a correct check
+# digit. A record that passes goes to the records system; one that fails goes
+# to a review queue, with the checks that failed. The caller gets the record.
+#
+#   curl --data-binary @examples/document-intake/receipt-cafe.png \
+#     -H 'Content-Type: image/png' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "intake"
+  nodes:
+    - type: "ensemble"
+      name: "read"
+      config:
+        spec:
+          merge_mode: "expr"
+          expr: '{"text": results[0], "record": results[1]}'
+      nodes:
+        - type: "service"
+          name: "ocr"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8088/ocr"
+              forward_headers: []
+              timeout: 30
+              output_expr: 'body.text'
+        - type: "service"
+          name: "fill-in"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+              api_key: "${OPENAI_API_KEY:-}"
+              model: "${VISION_MODEL:-gemma3}"
+              timeout: 90
+              params:
+                temperature: 0
+                response_format:
+                  type: "json_schema"
+                  json_schema:
+                    name: "receipt"
+                    strict: true
+                    schema:
+                      type: "object"
+                      properties:
+                        vendor: {type: "string"}
+                        vat_number: {type: "string"}
+                        date: {type: "string"}
+                        lines:
+                          type: "array"
+                          items:
+                            type: "object"
+                            properties:
+                              description: {type: "string"}
+                              amount: {type: "number"}
+                            required: ["description", "amount"]
+                            additionalProperties: false
+                        total: {type: "number"}
+                      required: ["vendor", "vat_number", "date", "lines", "total"]
+                      additionalProperties: false
+              messages:
+                - role: "system"
+                  content: |
+                    You copy receipts into a record. Copy what is printed; never compute or correct.
+                    vendor: the shop's name. vat_number: the digits of the VAT number (P.IVA).
+                    date: as printed, DD/MM/YYYY. lines: every item bought, with the amount printed
+                    on its line. total: the amount printed as the total. Leave out VAT lines.
+                - role: "user"
+                  content:
+                    - text: "Copy this receipt."
+                    - expr: 'body'
+              output: "json"
+
+    # The checks, in CEL. JSON numbers are doubles: amounts are compared to
+    # within half a cent. The VAT number is taken from the OCR text when a
+    # line of it holds one: the model, which reads the picture as a whole,
+    # dropped a digit of both VAT numbers of the example's receipts.
+    - type: "service"
+      name: "check"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            cel.bind(r, body.record,
+            cel.bind(ocr_vat, body.text.split("\n").filter(l, l.contains("IVA") && !l.contains("%"))
+                .map(l, l.replace("P.IVA", "").replace("P. IVA", "").replace(":", "").replace("IT", "").replace(" ", ""))
+                .filter(v, v.matches("^[0-9]{11}$")),
+            cel.bind(vat, size(ocr_vat) > 0 ? ocr_vat[0] : r.vat_number.replace(" ", "").replace("IT", ""),
+            cel.bind(checks, {
+                "lines_add_up": math.abs(sum(r.lines.map(l, l.amount)) - r.total) < 0.005,
+                "total_printed": body.text.contains("%.2f".format([r.total])),
+                "date_shape": r.date.matches("^[0-9]{2}/[0-9]{2}/[0-9]{4}$"),
+                "vat_number": vat.matches("^[0-9]{11}$") &&
+                  cel.bind(s, sum(lists.range(10).map(i, cel.bind(n, int(vat.charAt(i)),
+                      i % 2 == 0 ? n : (n * 2 > 9 ? n * 2 - 9 : n * 2)))),
+                    (10 - s % 10) % 10 == int(vat.charAt(10)))
+              },
+            merge(r, {
+              "vat_number": vat,
+              "vat_number_read_by": size(ocr_vat) > 0 ? "ocr" : "model",
+              "lines_sum": math.round(sum(r.lines.map(l, l.amount)) * 100.0) / 100.0,
+              "checks": checks,
+              "failed": checks.filter(k, !checks[k])
+            })))))
+
+    - type: "service"
+      name: "keep-record"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            record: 'body'
+
+    - type: "switch"
+      name: "route"
+      nodes:
+        - type: "service"
+          name: "records"
+          when: 'size(body.failed) == 0'
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/records"
+              forward_headers: []
+              timeout: 5
+              input_expr: 'parts.record'
+              output_expr: '{"sent_to": "records"}'
+        - type: "service"
+          name: "review"
+          config:
+            kind: "http"
+            spec:
+              url: "http://localhost:8095/review"
+              forward_headers: []
+              timeout: 5
+              input_expr: 'parts.record'
+              output_expr: '{"sent_to": "review"}'
+
+    - type: "service"
+      name: "reply"
+      config:
+        kind: "transform"
+        spec:
+          expr: 'merge(parts.record, body)'
+
+error:
+  kind: "errorlog"

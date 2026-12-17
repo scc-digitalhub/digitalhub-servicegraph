@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Answers a question from the documents of the "handbook" collection:
+# retrieval in two ways at once, a reranker that orders what was found, and a
+# chat model that answers from the three best passages.
+#
+#   curl -d '{"question": "How do I keep a picture for a later node?"}' \
+#     -H 'Content-Type: application/json' http://localhost:8080/
+#
+# Each step that is not the chat model can fail without failing the answer:
+# if one search fails the other is used, and if the reranker fails the
+# passages are taken in the order the searches found them. The reply says
+# which happened.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 180
+
+flow:
+  type: "sequence"
+  name: "ask"
+  nodes:
+    - type: "service"
+      name: "keep-question"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            question: 'body.question'
+
+    # Two searches in parallel: by meaning (embeddings and the vector index)
+    # and by words (Qdrant's full-text index). The passages found by both are
+    # kept once; those of the search by meaning come first.
+    - type: "ensemble"
+      name: "retrieve"
+      config:
+        spec:
+          on_error: "partial"
+          merge_mode: "expr"
+          expr: |
+            cel.bind(meaning, results[0] == null ? [] : results[0],
+            cel.bind(words, results[1] == null ? [] : results[1],
+              meaning + words.filter(d, !meaning.exists(m, m.id == d.id))))
+      nodes:
+        - type: "sequence"
+          name: "by-meaning"
+          nodes:
+            - type: "service"
+              name: "embed"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OPENAI_API_KEY:-}"
+                  operation: "embeddings"
+                  model: "${EMBEDDING_MODEL:-all-minilm}"
+                  param_exprs:
+                    input: 'body.question'
+                  output_expr: 'body.data[0].embedding'
+            - type: "service"
+              name: "vector-search"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://${QDRANT_HOST:-localhost}:6333/collections/handbook/points/query"
+                  forward_headers: []
+                  timeout: 5
+                  circuit_breaker: {failure_threshold: 3, reset_timeout: 30}
+                  input_expr: '{"query": body, "limit": 5, "with_payload": true}'
+                  output_expr: 'body.result.points.map(p, {"id": p.id, "text": p.payload.text})'
+        # The words of the question longer than three letters, except a few
+        # common ones, each a "should" condition: a passage with any of them
+        # is found, in the order of the collection, not by relevance.
+        - type: "service"
+          name: "word-search"
+          config:
+            kind: "http"
+            spec:
+              url: "http://${QDRANT_HOST:-localhost}:6333/collections/handbook/points/scroll"
+              forward_headers: []
+              timeout: 5
+              circuit_breaker: {failure_threshold: 3, reset_timeout: 30}
+              input_expr: |
+                cel.bind(words, body.question.lowerAscii()
+                    .replace("?", " ").replace(",", " ").replace(".", " ").replace("'", " ")
+                    .split(" ")
+                    .filter(w, size(w) > 3 && !(w in ["what", "which", "when", "where", "does",
+                        "with", "that", "this", "have", "from", "there", "about", "should",
+                        "could", "would", "into", "your", "then", "than", "them", "they"])),
+                {
+                  "filter": {"should": words.map(w, {"key": "text", "match": {"text": w}})},
+                  "limit": 5,
+                  "with_payload": true
+                })
+              output_expr: 'body.result.points.map(p, {"id": p.id, "text": p.payload.text})'
+
+    - type: "service"
+      name: "keep-candidates"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            candidates: 'body'
+
+    # The reranker reads the question with each passage and orders them; the
+    # three best are kept. When it fails, or its circuit is open, the first
+    # three passages found are taken instead.
+    - type: "ensemble"
+      name: "order"
+      config:
+        spec:
+          on_error: "partial"
+          merge_mode: "expr"
+          expr: |
+            results[0] != null
+              ? {"passages": results[0], "reranked": true}
+              : {"passages": lists.range(math.least(3, size(results[1]))).map(i, results[1][i]),
+                 "reranked": false}
+      nodes:
+        - type: "service"
+          name: "rerank"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${RERANK_BASE_URL:-http://localhost:8086/v1}"
+              operation: "rerank"
+              model: "reranker"
+              timeout: 10
+              circuit_breaker: {failure_threshold: 3, reset_timeout: 30}
+              params:
+                top_n: 3
+              param_exprs:
+                query: 'parts.question'
+                documents: 'body.map(d, d.text)'
+              output_expr: |
+                body.results.map(r, merge(parts.candidates[int(r.index)], {"score": r.relevance_score}))
+        - type: "service"
+          name: "as-found"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    - type: "service"
+      name: "keep-context"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            context: 'body'
+
+    - type: "service"
+      name: "answer"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${CHAT_MODEL:-gemma3}"
+          stream: true
+          timeout: 60
+          params:
+            temperature: 0
+          messages:
+            - role: "system"
+              content: |
+                Answer the question from the context only, in one or two sentences.
+                If the context does not hold the answer, say that you do not know.
+            - role: "user"
+              content:
+                - expr: '"Context:\n" + body.passages.map(p, p.text).join("\n---\n")'
+                - expr: '"Question: " + parts.question'
+          output: "text"
+          output_expr: |
+            {
+              "answer": body,
+              "sources": parts.context.passages.map(p, p.id),
+              "reranked": parts.context.reranked,
+              "candidates": parts.candidates.map(c, c.id)
+            }
+
+error:
+  kind: "errorlog"
