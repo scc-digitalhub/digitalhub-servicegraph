@@ -22,14 +22,18 @@ export const MERGE_MODES    = ['concat', 'concat_template', 'expr']
 export const ERROR_POLICIES = ['fail_fast', 'partial']
 export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
 // The operations of the OpenAI node: the fields a request must have, whether
-// the answer has text (output: text or json) and whether it takes messages.
+// the answer has text (output: text), whether that text is written by a model
+// and may hold JSON (output: json), and whether it takes messages.
 export const OPENAI_OPERATIONS = {
-  chat:             { required: ['model', 'messages'], text: true, messages: true },
-  completion:       { required: ['model', 'prompt'], text: true },
+  chat:             { required: ['model', 'messages'], text: true, json: true, messages: true },
+  completion:       { required: ['model', 'prompt'], text: true, json: true },
   embeddings:       { required: ['model', 'input'] },
   moderation:       { required: ['input'] },
   rerank:           { required: ['model', 'query', 'documents'] },
   image_generation: { required: ['prompt'] },
+  transcription:    { required: ['model', 'file'], text: true },
+  translation:      { required: ['model', 'file'], text: true },
+  speech:           { required: ['model', 'input', 'voice'] },
 }
 export const OPENAI_OUTPUTS = ['response', 'text', 'json']
 export const MEDIA_OPS = [
@@ -382,6 +386,8 @@ function validateOpenAINode(spec, errors) {
   checkOneOf(errors, spec, 'output', OPENAI_OUTPUTS, 'Output')
   if (operation && !operation.text && ['text', 'json'].includes(spec.output))
     errors.push({ field: 'output', message: `The answer of ${operationName} is not text: use output response` })
+  else if (operation && !operation.json && spec.output === 'json')
+    errors.push({ field: 'output', message: `The answer of ${operationName} is not written by a model: use output response or text` })
   checkOneOf(errors, spec, 'image_detail', ['auto', 'low', 'high'], 'Image detail')
   checkInt(errors, spec, 'max_media_items', { min: 0, label: 'Max media items' })
   checkInt(errors, spec, 'num_instances', { min: 0, label: 'Num instances' })

@@ -12,11 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
 // statusError is a failure of the processing of an event with the status of
@@ -54,31 +57,65 @@ func statusOf(err error) int {
 type requestBuilder struct {
 	conf *Configuration
 	ctx  context.Context
+	ev   streams.Event
 	vars map[string]any
 	// media counts the images and audio items of the request.
 	media int
 }
 
-// buildRequest returns the request for the event, as a JSON document, and
-// the request as a map (for the span). The fields come in layers; a later
-// layer replaces a field an earlier one set:
+// buildRequest returns the request for the event, encoded (as a JSON
+// document, or a multipart form for an operation that uploads a file) with
+// its content type, and the request as a map (for the span). The fields
+// come in layers; a later layer replaces a field an earlier one set:
 //
 //  1. input_expr: the whole request;
 //  2. params, for the fields the request does not have yet;
 //  3. param_exprs;
 //  4. messages;
 //  5. model.
-func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) ([]byte, map[string]any, error) {
-	b := &requestBuilder{conf: conf, ctx: ctx, vars: expr.EventVars(ev)}
+func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) (body []byte, contentType string, request map[string]any, err error) {
+	request, err = conf.requestFields(ctx, ev)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if conf.op.form {
+		b := &requestBuilder{conf: conf, ctx: ctx, ev: ev}
+		parts, err := b.formParts(request)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		body, contentType, err = util.EncodeMultipartForm(parts)
+		if err != nil {
+			return nil, "", nil, unprocessable("the form cannot be encoded: %v", err)
+		}
+		return body, contentType, request, nil
+	}
+	ready, err := jsonReady(request)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(ready); err != nil {
+		return nil, "", nil, unprocessable("the request cannot be encoded as JSON: %v", err)
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), payload.ContentTypeJSON, request, nil
+}
+
+// requestFields returns the fields of the request for the event, by layer
+// (see buildRequest), with the messages converted to what the API takes.
+func (conf *Configuration) requestFields(ctx context.Context, ev streams.Event) (map[string]any, error) {
+	b := &requestBuilder{conf: conf, ctx: ctx, ev: ev, vars: expr.EventVars(ev)}
 	request := map[string]any{}
 	if conf.inputExpr != nil {
 		value, err := conf.inputExpr.EvalValue(ctx, b.vars)
 		if err != nil {
-			return nil, nil, exprFailure("input_expr", err)
+			return nil, exprFailure("input_expr", err)
 		}
 		given, ok := value.(map[string]any)
 		if !ok {
-			return nil, nil, unprocessable("input_expr must give the request as a map, got %s", describe(value))
+			return nil, unprocessable("input_expr must give the request as a map, got %s", describe(value))
 		}
 		for name, field := range given {
 			request[name] = field
@@ -86,7 +123,7 @@ func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) (
 		// The caller's client expects a stream the graph cannot give: one
 		// event is answered with one document.
 		if stream, _ := request["stream"].(bool); stream {
-			return nil, nil, &statusError{status: http.StatusBadRequest,
+			return nil, &statusError{status: http.StatusBadRequest,
 				err: errors.New("the request asks for a streamed answer, which this graph does not give: send it with \"stream\": false")}
 		}
 	}
@@ -98,14 +135,14 @@ func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) (
 	for _, field := range conf.paramExprs {
 		value, err := field.program.EvalValue(ctx, b.vars)
 		if err != nil {
-			return nil, nil, exprFailure("param_exprs."+field.name, err)
+			return nil, exprFailure("param_exprs."+field.name, err)
 		}
 		request[field.name] = value
 	}
 	if len(conf.messages) > 0 {
 		messages, err := b.messages()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		request["messages"] = messages
 	}
@@ -117,28 +154,18 @@ func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) (
 		if messages, ok := request["messages"]; ok {
 			converted, err := b.convertMessages(messages)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			request["messages"] = converted
 		}
 	}
 	for _, field := range conf.op.required {
 		if value, ok := request[field]; !ok || value == nil {
-			return nil, nil, unprocessable("the request has no %q", field)
+			return nil, unprocessable("the request has no %q", field)
 		}
 	}
 
-	ready, err := jsonReady(request)
-	if err != nil {
-		return nil, nil, err
-	}
-	var buf bytes.Buffer
-	encoder := json.NewEncoder(&buf)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(ready); err != nil {
-		return nil, nil, unprocessable("the request cannot be encoded as JSON: %v", err)
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), request, nil
+	return request, nil
 }
 
 // messages builds the messages written in the spec.
@@ -446,4 +473,142 @@ func describe(value any) string {
 		return "a value of type " + v.ContentType()
 	}
 	return fmt.Sprintf("a value of type %T", value)
+}
+
+// formParts returns the fields of a request as the parts of a multipart
+// form, in the order of their names:
+//
+//   - an audio buffer is a file audio.wav, wrapped in a WAV container;
+//   - bytes are a file named by what they are (audio.mp3, image.png, ...),
+//     recognised from their first bytes, or else from the content type of
+//     the event; servers choose their decoder by the extension;
+//   - an image is a file image.jpg or image.png;
+//   - a string, a number or a boolean is a text field;
+//   - a list is the field repeated, as name[] (timestamp_granularities[]);
+//   - a map is a text field holding its JSON.
+//
+// The field "file" of the operation must be a file.
+func (b *requestBuilder) formParts(request map[string]any) ([]util.FormPart, error) {
+	names := make([]string, 0, len(request))
+	for name := range request {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var parts []util.FormPart
+	for _, name := range names {
+		added, err := b.formValue(name, request[name], true)
+		if err != nil {
+			return nil, unprocessable("%s: %v", name, err)
+		}
+		parts = append(parts, added...)
+	}
+	for _, field := range b.conf.op.required {
+		if field != "file" {
+			continue
+		}
+		for _, part := range parts {
+			if part.Name == "file" && !part.IsFile() {
+				return nil, unprocessable("file must be audio: an audio buffer, or the bytes of an audio file")
+			}
+		}
+	}
+	return parts, nil
+}
+
+func (b *requestBuilder) formValue(name string, value any, listAllowed bool) ([]util.FormPart, error) {
+	text := func(t string) ([]util.FormPart, error) { return []util.FormPart{{Name: name, Text: t}}, nil }
+	switch v := value.(type) {
+	case string:
+		return text(v)
+	case bool:
+		return text(strconv.FormatBool(v))
+	case int64:
+		return text(strconv.FormatInt(v, 10))
+	case uint64:
+		return text(strconv.FormatUint(v, 10))
+	case float64:
+		return text(strconv.FormatFloat(v, 'f', -1, 64))
+	case map[string]any:
+		ready, err := jsonReady(v)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := json.Marshal(ready)
+		if err != nil {
+			return nil, err
+		}
+		return text(string(encoded))
+	case []any, *payload.List:
+		if !listAllowed {
+			return nil, errors.New("a list inside a list has no form in a form")
+		}
+		items, _ := v.([]any)
+		if list, ok := v.(*payload.List); ok {
+			for _, item := range list.Items() {
+				items = append(items, item)
+			}
+		}
+		repeated := name
+		if !strings.HasSuffix(repeated, "[]") {
+			repeated += "[]"
+		}
+		var parts []util.FormPart
+		for _, item := range items {
+			added, err := b.formValue(repeated, item, false)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, added...)
+		}
+		return parts, nil
+	case *payload.Audio:
+		return []util.FormPart{{Name: name, File: payload.WAV(v), Filename: "audio.wav", ContentType: payload.ContentTypeWAV}}, nil
+	case *payload.Image:
+		data, err := v.Bytes()
+		if err != nil {
+			return nil, fmt.Errorf("the image cannot be encoded: %w", err)
+		}
+		return b.fileOf(name, data, payload.MediaType(v.ContentType()))
+	case *payload.Raw:
+		data, _ := v.Bytes()
+		contentType := payload.MediaType(v.ContentType())
+		if payload.IsImageType(contentType) || payload.AudioFormat(contentType) != "" || payload.SniffMedia(data) != "" {
+			return b.fileOf(name, data, contentType)
+		}
+		decoded, err := expr.DecodeBody(data, v.ContentType())
+		if err != nil {
+			return nil, err
+		}
+		return b.formValue(name, decoded, listAllowed)
+	case []byte:
+		return b.fileOf(name, v, "")
+	case nil:
+		return nil, errors.New("the value is null")
+	}
+	return nil, fmt.Errorf("%s has no form in a form", describe(value))
+}
+
+// fileOf returns bytes as a file part, named by what they are: recognised
+// from their first bytes, or else from contentType, or else from the content
+// type of the event.
+func (b *requestBuilder) fileOf(name string, data []byte, contentType string) ([]util.FormPart, error) {
+	kind := payload.SniffMedia(data)
+	if kind == "" {
+		kind = payload.MediaType(contentType)
+	}
+	if kind == "" || kind == payload.ContentTypeOctetStream {
+		kind = payload.MediaType(b.ev.GetContentType())
+	}
+	var filename string
+	switch {
+	case payload.AudioFormat(kind) != "":
+		filename = "audio." + payload.AudioFormat(kind)
+	case kind == payload.ContentTypeJPEG:
+		filename = "image.jpg"
+	case kind == payload.ContentTypePNG:
+		filename = "image.png"
+	default:
+		return nil, errors.New("bytes of a type that is not recognised: give audio (WAV, MP3, FLAC, Ogg, M4A, WebM) or a picture (JPEG, PNG)")
+	}
+	return []util.FormPart{{Name: name, File: data, Filename: filename, ContentType: kind}}, nil
 }

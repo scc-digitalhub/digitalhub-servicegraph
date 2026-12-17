@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # OpenAI-compatible service node: design
 
-- Status: phase 1 is implemented (17 December 2026, not yet merged): the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phases 2 to 4 are not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
+- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phases 3 and 4 are not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
 - Scope: a new service type (`type: service`, `kind: openai`) that calls services speaking the OpenAI API (chat completion, embeddings, speech recognition, speech synthesis and the other operations of that API) with text, images and audio taken from the event. The transformation functions it needs, and the examples to add to the repository.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -227,6 +227,7 @@ In a multipart form (`transcription`, `translation`), by field:
 | An image | A file part `image.jpg` or `image.png` |
 | A string, number or boolean | A text field |
 | A list | The field repeated, as `name[]` (`timestamp_granularities[]`) |
+| A map | A text field holding its JSON (as implemented; not in the first draft) |
 
 Everywhere else in a request the rule of expressions holds: an image, an audio buffer or bytes inside a JSON value is a base64 string, a tensor its JSON object.
 
@@ -373,15 +374,15 @@ What the node needs from the rest of the project, and what a graph needs around 
 
 ## Examples
 
-Eight scenarios, covering text, images and audio, request/reply and live streams. The five of phase 1 are in the repository and were run against Ollama on 17 December 2026 ([below](#the-examples-of-phase-1-as-built-and-run)); their graphs are in the files, not repeated here. The three audio examples are proposals: their graphs below were written against this design, and need the operations of phase 2.
+Eight scenarios, covering text, images and audio, request/reply and live streams. All are in the repository. The five of phase 1 were run against Ollama ([below](#the-examples-of-phase-1-as-built-and-run)), and two of the three of phase 2 against Speaches and Ollama ([below](#the-examples-of-phase-2-as-built-and-run)), on 17 December 2026. Their graphs are in the files, not repeated here.
 
 The model servers are standard images with small models that run on a CPU, on amd64 and arm64, as the existing examples do:
 
 | Server | Serves | Used for |
 |---|---|---|
 | Ollama | Chat completion (text and pictures), embeddings | `gemma3` (4B, takes pictures) for chat and vision, `all-minilm` for embeddings. Used for the five examples of phase 1. |
-| Speaches | Transcription, translation, speech | Whisper (`Systran/faster-whisper-small`) and a speech synthesis model |
-| llama.cpp server | Chat completion with audio input | A small audio-language model (Ultravox). To be confirmed when the example is built. |
+| Speaches | Transcription, translation, speech | `Systran/faster-whisper-small` and `speaches-ai/Kokoro-82M-v1.0-ONNX`. Used for `asr/pipeline_openai.yaml` and `voice-assistant`. |
+| llama.cpp server | Chat completion with audio input | Ultravox 0.5 (Llama 3.2 1B). The server of `audio-chat`; not run (see below). Ollama 0.20.4 does not take audio in chat messages. |
 
 The servers and model names of the audio examples are candidates: each example fixes them when it is built and run, and its README records what it was run against.
 
@@ -393,8 +394,8 @@ Every graph takes `base_url`, key and model from environment variables, so the s
 | `label_replacement/pipeline-vlm.yaml` | An uploaded picture | `chat` per crop | A vision model in place of the classifier service: `crop`, `foreach`, results put back on the detections | Yes |
 | `rag` | JSON documents; a question | `embeddings`, `chat` | Two graphs over one vector store: indexing in a batch, and answering from what was retrieved | Yes |
 | `asr/pipeline_openai.yaml` | RTSP audio | `transcription` | The multipart upload of an audio buffer; a standard server in place of `whisper_server.py` | Phase 2 |
-| `voice-assistant` | An uploaded recording | `transcription`, `chat`, `speech` | Three operations in a sequence; audio in, audio out | |
-| `audio-chat` | RTSP audio | `chat` with audio | An audio buffer in a message: a question about what is heard | |
+| `voice-assistant` | An uploaded recording | `transcription`, `chat`, `speech` | Three operations in a sequence; audio in, audio out | Phase 2 |
+| `audio-chat` | RTSP audio | `chat` with audio | An audio buffer in a message: a question about what is heard | Phase 2, not run |
 | `llm-triage` | JSON text | `chat`, `embeddings` | A schema, `output: json`, a `switch` on the answer; `cosine` as the cheaper router | Yes |
 | `llm-gateway` | An OpenAI chat request | `chat` with `input_expr` | A graph between an OpenAI client and a model: a check before, the model imposed, an answer in the API's format either way | Yes |
 
@@ -417,126 +418,21 @@ Where the examples differ from the drafts of this design:
 - **`label_replacement/pipeline-vlm.yaml`** has no `switch`: a picture without detections gives an empty list of crops, and `foreach` answers an empty list with an empty list. It replies to its caller. The prompt allows "not a dog", but the box of the person in `dogs.jpg` also holds a dog, and the model names its breed; the README says so and shows the filter that asks about dogs only.
 - **`llm-gateway`** puts the operator's system message in front of the client's messages (`merge(parts.request, {"messages": [...] + parts.request.messages})`), which the draft did not. Its check needed two corrections to work with a 4B model, recorded under [Risks](#risks-and-open-questions).
 
-### Audio: `asr/pipeline_openai.yaml`
+### The examples of phase 2, as built and run
 
-The `pipeline_media.yaml` of the example with its Python service replaced by a standard server. The node wraps the audio buffer in a WAV file and uploads it:
+Run on 17 December 2026 on the same machine, with Speaches (its `latest-cpu` image of that day) serving `Systran/faster-whisper-small` and `speaches-ai/Kokoro-82M-v1.0-ONNX`, and Ollama 0.20.4 with `gemma3`, all on the CPU.
 
-```yaml
-    - type: "service"
-      name: "speech"
-      config:
-        kind: "media"
-        spec:
-          ops:
-            - resample: {rate: 16000}
-            - vad: {threshold_db: -40, min_speech_ms: 300}
+| Example | Files | Result |
+|---|---|---|
+| `asr/pipeline_openai.yaml` | [`pipeline_openai.yaml`](../examples/asr/pipeline_openai.yaml) | The `telephone` stream (G.711 at 8 kHz), resampled and filtered by the media node as in `pipeline_media.yaml`, each five-second chunk uploaded as a WAV file: nine chunks transcribed in 50 s, the German text of the recording ("Eins, dritten, sich Nord, Wind und Sonne. Wer von ihnen beiden wohl der stärkere wäre?"). |
+| `voice-assistant` | [`pipeline.yaml`](../examples/voice-assistant/pipeline.yaml), [`question.wav`](../examples/voice-assistant/question.wav) | The recorded question answered with an MP3 in 5.2 s; the question and the answer as headers. The answer, transcribed back, says the opening hours of the system message. |
+| `audio-chat` | [`pipeline.yaml`](../examples/audio-chat/pipeline.yaml) | Not run. Ollama refuses an `input_audio` part ("image: unknown format"). llama.cpp's server with Ultravox was started in a container, but the download of the model failed: the disk of the Docker machine was full (93 GB used, the space taken by other volumes). The README says it was not run. |
 
-    - type: "service"
-      name: "transcribe"
-      config:
-        kind: "openai"
-        spec:
-          base_url: "http://${ASR_HOST:-localhost}:8000/v1"
-          api_key: "${ASR_API_KEY:-}"
-          operation: "transcription"
-          model: "${ASR_MODEL:-Systran/faster-whisper-small}"
-          timeout: 120
-          params:
-            language: "de"
-          param_exprs:
-            file: 'body'
-          output: "text"
-```
+Where they differ from the drafts:
 
-On the platform the same graph calls a `vllmserve-speech` or `kubeai-speech` service: `transcribe.base_url=http://localhost:8000/v1 transcribe.model=<model_name of the function>`.
-
-### Audio: `voice-assistant`
-
-A recording in, a spoken answer out: `curl --data-binary @question.wav -H 'Content-Type: audio/wav' http://localhost:8080 -o answer.mp3`.
-
-```yaml
-input:
-  kind: "http"
-  spec:
-    port: 8080
-    process_timeout: 180
-
-flow:
-  type: "sequence"
-  name: "voice-assistant"
-  nodes:
-    - type: "service"
-      name: "listen"
-      config:
-        kind: "openai"
-        spec:
-          base_url: "http://${SPEECH_HOST:-localhost}:8000/v1"
-          operation: "transcription"
-          model: "${ASR_MODEL:-Systran/faster-whisper-small}"
-          param_exprs:
-            file: 'body'
-          output: "text"
-
-    - type: "service"
-      name: "think"
-      config:
-        kind: "openai"
-        spec:
-          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
-          api_key: "${OPENAI_API_KEY:-}"
-          model: "${CHAT_MODEL:-qwen2.5:1.5b}"
-          timeout: 120
-          params:
-            max_tokens: 150
-          messages:
-            - role: "system"
-              content: "You are a voice assistant. Answer in one or two short sentences, without lists or symbols."
-            - role: "user"
-              content:
-                - expr: 'body'
-          output: "text"
-
-    - type: "service"
-      name: "speak"
-      config:
-        kind: "openai"
-        spec:
-          base_url: "http://${SPEECH_HOST:-localhost}:8000/v1"
-          operation: "speech"
-          model: "${TTS_MODEL:-speaches-ai/Kokoro-82M-v1.0-ONNX}"
-          params:
-            voice: "af_heart"
-            response_format: "mp3"
-          param_exprs:
-            input: 'body'
-```
-
-### Audio: `audio-chat`
-
-Audio as the input of a chat model, not as text first: what is asked is about the sound itself. The node after the `media` node of the `asr` example:
-
-```yaml
-    - type: "service"
-      name: "listen"
-      queue:
-        size: 1
-        overflow: "drop_oldest"
-      config:
-        kind: "openai"
-        spec:
-          base_url: "${OPENAI_BASE_URL:-http://localhost:8082/v1}"
-          api_key: "${OPENAI_API_KEY:-}"
-          model: "${AUDIO_MODEL:-ultravox}"
-          timeout: 60
-          params:
-            max_tokens: 100
-          messages:
-            - role: "user"
-              content:
-                - text: "In which language is the person speaking, and do they sound calm or upset? One sentence."
-                - expr: 'body'
-          output: "text"
-```
+- **`voice-assistant`** sets its `X-Question` and `X-Answer` headers in a `transform` node after `speak`, from named parts. The draft had no headers; a first version set them before `speak`, and they were lost: the result of a service node carries the headers of its service, not those of the event it received. This is how every service node behaves; the README of the example says it.
+- **`question.wav`** was made with the `speech` operation of Speaches (Kokoro, Apache-2.0), so the recording in the repository has a known licence.
+- **`asr/pipeline_openai.yaml`** has a queue of two that drops the oldest in front of the node, as a slow server must not hold the stream back.
 
 ## Decisions and rejected alternatives
 
@@ -569,6 +465,7 @@ Audio as the input of a chat model, not as text first: what is asked is about th
 |---|---|---|
 | "Compatible" is a range | Servers differ in what they accept: audio as `input_audio` or as `audio_url`, `response_format` with a schema or only `json_object`, the names in `usage`. | The node sends what the spec says and adds nothing a server might refuse. The tests replay responses of three servers; two are recorded from Ollama, the others (vLLM, the OpenAI API) written from their documentation and still to be recorded. Each example states the servers it was run against: Ollama only, so far. The map entry is the way out for one server's part type. |
 | Answers vary | A model returns text around the JSON, or cuts it at `max_tokens`. `output: json` then fails the event. | 502 with the `finish_reason` in the message. Text around a fenced JSON block is tolerated: `gemma3` asked for JSON without a schema answers with a fence and an explanation after it (recorded in `testdata`). With a schema (`response_format`), every answer of the runs of the examples was JSON. Open: an option to call again on an answer that does not parse; not proposed, as the runs gave no case for it. |
+| Audio in chat messages | Few compatible servers take audio in chat messages, and they disagree on the form (`input_audio`, `audio_url`). | Found: Ollama 0.20.4 takes an `input_audio` part for a picture and fails. The node sends `input_audio`, the form of the OpenAI API; a server that takes another is given a map written by hand with `data_url(body)`. `audio-chat` documents llama.cpp's server as the one to use; it remains to be run. |
 | A small model as a judge | A schema that puts the decision first makes a small model commit before it has read the message. | Found with `gemma3` in `llm-gateway`: `{"allowed": boolean, "reason": string}` gave `"allowed": true` and a reason saying the request was out of scope; and a system message that described the assistant made the judge answer as the assistant, refusing a legitimate question. Fixed in the example with a field that names the topic before an `allow`/`refuse` decision, and a system message that says the model only decides; the README explains it, and the README of the node gives the rule. Seven test messages were then decided correctly. A judge of 4B parameters is a help, not a guarantee. |
 | Cost on a stream | A graph on a camera calls a paid API for every event, for as long as it runs. | Token metrics, the queue and the frame interval. Open: a limit of tokens per minute on the node. It would be the first node to refuse events for a budget; left until asked for. |
 | The key in a graph file | A literal `api_key` committed to a repository. Runtime parameters on the command line are visible in the process list. | The documentation and the examples use `${VAR}` only; the designer warns on a literal. The node cannot tell: variables are expanded before the spec is parsed. |
@@ -635,11 +532,22 @@ Found while implementing:
 
 Done when `asr/pipeline_openai.yaml` transcribes the `telephone` stream of the example as `pipeline_media.yaml` does, and `voice-assistant` answers a recorded question with audio.
 
-- [ ] Multipart encoding: file parts for audio buffers, bytes and images, text fields, repeated fields; usable outside the node. (M)
-- [ ] `transcription` and `translation`: JSON and text responses, `output: text`. (S)
-- [ ] `speech`: the audio as the result, with its content type. (S)
-- [ ] Examples `asr/pipeline_openai.yaml`, `voice-assistant`, `audio-chat`; the server for audio in chat confirmed or replaced. (M)
-- [ ] README: the audio operations; the note on cold starts and timeouts. (S)
+Implemented on 17 December 2026, not yet merged; both examples of the criterion ran (see [Examples](#the-examples-of-phase-2-as-built-and-run)). `go vet ./...`, the full suite with the race detector and the designer's tests pass; in one run of the suite two timing tests of `pkg/streams/flow` (sliding window, throttler), which this work does not touch, failed while Speaches and go2rtc were loading the machine, and passed in three runs after.
+
+- [x] Multipart encoding (`util.EncodeMultipartForm`): file parts for audio buffers, bytes and images, text fields, repeated fields, maps as JSON text; usable outside the node. (M)
+- [x] `transcription` and `translation`: JSON and text responses, `output: text`. (S)
+- [x] `speech`: the audio as the result, with its content type; an answer that is not audio is a 502. (S)
+- [x] Examples `asr/pipeline_openai.yaml` and `voice-assistant`, run. (M)
+- [ ] Example `audio-chat`: written (graph, Compose file with llama.cpp and Ultravox, README), not run; the server for audio in chat is not confirmed. (S)
+- [x] Responses of Speaches recorded in `testdata` (a transcription; the content types of its text and speech answers). (S)
+- [x] README: the audio operations, uploads, speech results; the note on timeouts was added in phase 1. (S)
+- [x] Designer: the three operations; `output: json` only for the operations whose text a model writes. (S)
+
+Where the implementation differs from the design:
+
+- `output: json` is refused at start-up for `transcription` and `translation`, as their text is not written by a model; the design allowed `json` wherever `text` was.
+- A map in a form is sent as a text field holding its JSON; the design did not say.
+- Speaches names MP3 `audio/mp3`, not `audio/mpeg`: the node keeps the content type of the answer as it is.
 
 ### Phase 3 — Streams
 

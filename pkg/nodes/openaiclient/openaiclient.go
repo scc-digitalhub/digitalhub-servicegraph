@@ -164,15 +164,18 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", n.name, err), statusOf(err))
 	}
 
-	body, request, err := n.conf.buildRequest(ctx, msg)
+	body, contentType, request, err := n.conf.buildRequest(ctx, msg)
 	if err != nil {
 		return fail(err), false, false
 	}
 	if model, ok := request["model"].(string); ok {
 		span.SetAttributes(attribute.String("gen_ai.request.model", model))
 	}
-	util.AddRequestToSpan(ctx, body, payload.ContentTypeJSON)
-	headers := n.requestHeaders(msg)
+	if !n.conf.op.form {
+		// A form holds a file: it is not text to record.
+		util.AddRequestToSpan(ctx, body, contentType)
+	}
+	headers := n.requestHeaders(msg, contentType)
 
 	policy := resilience.RetryPolicy{
 		MaxRetries: n.conf.MaxRetries,
@@ -221,7 +224,7 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 		return built, true, resp.StatusCode >= 500
 	}
 
-	a, err := readAnswer(resp.Body, util.GetHeader(responseHeaders, "Content-Type"))
+	a, err := n.conf.op.read(resp.Body, util.GetHeader(responseHeaders, "Content-Type"))
 	if err != nil {
 		return fail(err), true, false
 	}
@@ -234,7 +237,7 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 	if err != nil {
 		return fail(err), true, false
 	}
-	if util.TraceBodiesEnabled() && out.part == nil {
+	if util.TraceBodiesEnabled() && out.part == nil && n.conf.op.reply != replyAudio {
 		util.AddResponseToSpan(ctx, out.body, out.contentType)
 	}
 	return built, true, false
@@ -244,14 +247,16 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 // order of precedence: the headers of the original request that
 // forward_headers selects (none by default), the content type, the event
 // ID, the key, and the configured headers.
-func (n *node) requestHeaders(msg streams.Event) map[string]string {
+func (n *node) requestHeaders(msg streams.Event, contentType string) map[string]string {
 	originHeaders := msg.GetHeaders()
 	if origin := msg.GetOrigin(); origin != nil {
 		originHeaders = origin.Headers
 	}
 	headers := n.conf.forwarding.Select(originHeaders)
-	util.SetHeader(headers, "Content-Type", payload.ContentTypeJSON)
-	util.SetHeader(headers, "Accept", payload.ContentTypeJSON)
+	util.SetHeader(headers, "Content-Type", contentType)
+	if n.conf.op.reply == replyJSON {
+		util.SetHeader(headers, "Accept", payload.ContentTypeJSON)
+	}
 	if id := msg.GetID(); id != "" {
 		util.SetHeader(headers, streams.EventIDHeader, string(id))
 	}

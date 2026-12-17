@@ -35,29 +35,50 @@ const (
 // that limits its rate is working, and says when to come back.
 var defaultRetryOn = []int{429, 500, 502, 503, 504}
 
+// replyKind is the form of the answer of an operation.
+type replyKind int
+
+const (
+	// replyJSON: a JSON document.
+	replyJSON replyKind = iota
+	// replyTranscript: a JSON document with the text, or the text itself
+	// when the request asked for it (response_format text, srt, vtt).
+	replyTranscript
+	// replyAudio: an audio file.
+	replyAudio
+)
+
 // operation describes one operation of the API: where it is, what a request
-// must have, and where the text of its answer is.
+// must have, how it is sent, and what its answer is.
 type operation struct {
 	path     string
 	required []string
 	// messages: the operation takes chat messages.
 	messages bool
-	// text returns the text of the answer, and whether there is one. Nil
+	// form: the request is a multipart form (an upload), not JSON.
+	form  bool
+	reply replyKind
+	// text returns the text of a JSON answer, and whether there is one. Nil
 	// for an operation whose answer is not text.
 	text func(doc map[string]any) (string, bool)
+	// generated: the text is written by a model, and may hold the JSON a
+	// request asked for (output: json).
+	generated bool
 	// span is the gen_ai.operation.name of the OpenTelemetry conventions.
 	span string
 }
 
-// operations are the operations of the API this node calls. They all take
-// and return JSON.
+// operations are the operations of the API this node calls.
 var operations = map[string]operation{
-	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, text: chatText, span: "chat"},
-	"completion":       {path: "/completions", required: []string{"model", "prompt"}, text: completionText, span: "text_completion"},
+	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, text: chatText, generated: true, span: "chat"},
+	"completion":       {path: "/completions", required: []string{"model", "prompt"}, text: completionText, generated: true, span: "text_completion"},
 	"embeddings":       {path: "/embeddings", required: []string{"model", "input"}, span: "embeddings"},
 	"moderation":       {path: "/moderations", required: []string{"input"}, span: "moderation"},
 	"rerank":           {path: "/rerank", required: []string{"model", "query", "documents"}, span: "rerank"},
 	"image_generation": {path: "/images/generations", required: []string{"prompt"}, span: "image_generation"},
+	"transcription":    {path: "/audio/transcriptions", required: []string{"model", "file"}, form: true, reply: replyTranscript, text: transcriptText, span: "transcription"},
+	"translation":      {path: "/audio/translations", required: []string{"model", "file"}, form: true, reply: replyTranscript, text: transcriptText, span: "translation"},
+	"speech":           {path: "/audio/speech", required: []string{"model", "input", "voice"}, reply: replyAudio, span: "speech"},
 }
 
 func operationNames() []string {
@@ -75,7 +96,8 @@ type Configuration struct {
 	// "https://api.openai.com/v1", "http://vllm:8000/v1".
 	BaseURL string `json:"base_url"`
 	// Operation is what is called: chat (default), completion, embeddings,
-	// moderation, rerank, image_generation.
+	// moderation, rerank, image_generation, transcription, translation,
+	// speech.
 	Operation string `json:"operation,omitempty"`
 	// Path replaces the path of the operation, appended to BaseURL.
 	Path string `json:"path,omitempty"`
@@ -190,9 +212,13 @@ func (conf *Configuration) check() error {
 	case "":
 		conf.Output = outputResponse
 	case outputResponse:
-	case outputText, outputJSON:
+	case outputText:
 		if op.text == nil {
 			return fmt.Errorf("output %q: the answer of operation %q is not text; use output: response", conf.Output, conf.Operation)
+		}
+	case outputJSON:
+		if !op.generated {
+			return fmt.Errorf("output %q: the answer of operation %q is not written by a model; use output: response or text", conf.Output, conf.Operation)
 		}
 	default:
 		return fmt.Errorf("output must be %q, %q or %q", outputResponse, outputText, outputJSON)

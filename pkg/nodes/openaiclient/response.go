@@ -35,14 +35,45 @@ func badAnswer(format string, args ...any) error {
 
 // answer is what the node read from a successful response.
 type answer struct {
+	// doc is the response document; nil when the answer is not JSON (a
+	// transcription asked as text, audio).
 	doc map[string]any
+	// text is the text of the answer, when hasText.
+	text    string
+	hasText bool
 	// usage, from the document; -1 when it does not say.
 	inputTokens, outputTokens int64
 	model, finishReason       string
 }
 
-// readAnswer decodes a successful response.
-func readAnswer(body []byte, contentType string) (*answer, error) {
+// read reads a successful response of the operation.
+func (op operation) read(body []byte, contentType string) (*answer, error) {
+	mediaType := payload.MediaType(contentType)
+	isJSON := mediaType == payload.ContentTypeJSON || strings.HasSuffix(mediaType, "+json")
+	switch op.reply {
+	case replyTranscript:
+		if !isJSON {
+			// The text itself (response_format text, srt, vtt).
+			return &answer{text: string(body), hasText: true, inputTokens: -1, outputTokens: -1}, nil
+		}
+	case replyAudio:
+		if isJSON || strings.HasPrefix(mediaType, "text/") {
+			return nil, badAnswer("the service answered with %s, not audio", mediaType)
+		}
+		return &answer{inputTokens: -1, outputTokens: -1}, nil
+	}
+	a, err := readJSONAnswer(body, contentType)
+	if err != nil {
+		return nil, err
+	}
+	if op.text != nil {
+		a.text, a.hasText = op.text(a.doc)
+	}
+	return a, nil
+}
+
+// readJSONAnswer decodes a successful response that is a JSON document.
+func readJSONAnswer(body []byte, contentType string) (*answer, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
 		described := payload.MediaType(contentType)
@@ -125,6 +156,13 @@ func chatText(doc map[string]any) (string, bool) {
 	return "", false
 }
 
+// transcriptText is the text of a transcription or translation in JSON
+// (response_format json or verbose_json).
+func transcriptText(doc map[string]any) (string, bool) {
+	text, ok := doc["text"].(string)
+	return text, ok
+}
+
 // completionText is the text of a completion: that of the first choice.
 func completionText(doc map[string]any) (string, bool) {
 	choice := firstChoice(doc)
@@ -187,12 +225,18 @@ func (n *node) output(msg streams.Event, body []byte, headers map[string]string,
 	case outputResponse:
 		out = result{body: body, contentType: util.GetHeader(headers, "Content-Type")}
 		if out.contentType == "" {
-			out.contentType = payload.ContentTypeJSON
+			switch {
+			case conf.op.reply == replyAudio && payload.SniffMedia(body) != "":
+				out.contentType = payload.SniffMedia(body)
+			case conf.op.reply == replyAudio:
+				out.contentType = payload.ContentTypeOctetStream
+			default:
+				out.contentType = payload.ContentTypeJSON
+			}
 		}
 	case outputText, outputJSON:
-		var ok bool
-		text, ok = conf.op.text(a.doc)
-		if !ok {
+		text = a.text
+		if !a.hasText {
 			return result{}, badAnswer("the answer has no text (finish_reason: %s)", orUnknown(a.finishReason))
 		}
 		if conf.Output == outputText {

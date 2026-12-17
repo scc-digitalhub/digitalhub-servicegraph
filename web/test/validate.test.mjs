@@ -109,13 +109,19 @@ test('an openai node with messages, or with input_expr, is valid', () => {
   assert.deepEqual(messages(openai({ base_url: '${OPENAI_BASE_URL:-http://localhost:11434/v1}', messages: ask })), [])
   assert.deepEqual(messages(openai({ operation: 'embeddings', param_exprs: { input: 'body.texts' } })), [])
   assert.deepEqual(messages(openai({ messages: [{ expr: 'body.history' }] })), [])
+  assert.deepEqual(messages(openai({ operation: 'transcription', param_exprs: { file: 'body' }, output: 'text' })), [])
+  assert.deepEqual(messages(openai({ operation: 'speech', params: { voice: 'alloy' }, param_exprs: { input: 'body' } })), [])
 })
 
 test('an openai node is refused as the application refuses it', () => {
   const cases = [
     [{ base_url: undefined, messages: ask }, 'Base URL is required'],
     [{ base_url: 'model:8000', messages: ask }, 'Base URL must be an http or https address'],
-    [{ operation: 'transcription', messages: ask }, 'Operation must be one of: chat, completion, embeddings, moderation, rerank, image_generation'],
+    [{ operation: 'responses', messages: ask }, 'Operation must be one of: chat, completion, embeddings, moderation, rerank, image_generation, transcription, translation, speech'],
+    [{ operation: 'transcription' }, 'Operation transcription needs "file": set it in params or param_exprs'],
+    [{ operation: 'transcription', param_exprs: { file: 'body' }, output: 'json' }, 'The answer of transcription is not written by a model: use output response or text'],
+    [{ operation: 'speech', params: { input: 'hi' } }, 'Operation speech needs "voice": set it in params or param_exprs'],
+    [{ operation: 'speech', params: { input: 'hi', voice: 'alloy' }, output: 'text' }, 'The answer of speech is not text: use output response'],
     [{}, 'Operation chat needs "messages": set it in messages'],
     [{ model: undefined, messages: ask }, 'Operation chat needs "model": set it in model'],
     [{ operation: 'embeddings' }, 'Operation embeddings needs "input": set it in params or param_exprs'],

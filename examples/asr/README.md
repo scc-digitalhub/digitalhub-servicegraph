@@ -94,6 +94,24 @@ Event Body: transcription: "{\"transcription\": \" Eins stritten sich Nordwind u
 - **Send results elsewhere.** Replace the `stdout` output with a `webhook` or `file` sink (see the main [README](../../README.md#sinks)).
 - **Use your own audio.** Put a file next to `male_0_kmh.mp3` and change the stream in [`go2rtc/go2rtc.yaml`](go2rtc/go2rtc.yaml), or point `input.url` at any RTSP server that offers LPCM or G.711 audio.
 
+- **A standard server instead of `whisper_server.py`.** `pipeline_openai.yaml` is `pipeline_media.yaml` with its last node replaced by an [OpenAI node](../../README.md#openai-node): every chunk is uploaded, as a WAV file, to `/v1/audio/transcriptions` of any server of the OpenAI API. [Speaches](https://speaches.ai) serves it with faster-whisper, on a CPU:
+
+  ```sh
+  docker run -d --name speaches -p 8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu
+  curl -X POST http://localhost:8000/v1/models/Systran/faster-whisper-small   # downloads the model
+  ./servicegraph examples/asr/pipeline_openai.yaml
+  ```
+
+  Run on 17 December 2026 with the `telephone` stream (Apple M4 Pro, CPU), the first chunks:
+
+  ```
+  Event Body: {"transcription":"Eins, dritten, sich Nord, Wind und Sonne. Wer von ihnen beiden wohl der stärkere wäre?"}
+  Event Body: {"transcription":"ein Wanderer, der in einen warmen Mantel gehüllt war, des Weges daher kamen."}
+  Event Body: {"transcription":"wurden einig, dass derjenige für den Stärkeren gelten sollte, der den Wanderer zwingen wird."}
+  ```
+
+  Words that fall on the edge of two chunks are cut, as they are with any fixed chunks. On DigitalHub, a `vllmserve-speech` or `kubeai-speech` service serves the same API: `ASR_BASE_URL=<its address>/v1 ASR_MODEL=<its model_name>`.
+
 ## Stop and clean up
 
 Press Ctrl-C in Service Graph's terminal, then, in this folder:

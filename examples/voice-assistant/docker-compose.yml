@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Speaches serves speech recognition (faster-whisper) and synthesis (Kokoro)
+# with the OpenAI API; Ollama the chat model. With Ollama already running on
+# this machine, start Speaches only: docker compose up -d speaches
+#
+# The models are downloaded into Speaches once, after it starts (see the
+# README): about 0.8 GB.
+
+services:
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    ports:
+      - "8000:8000"
+    volumes:
+      - speaches:/home/ubuntu/.cache/huggingface/hub
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  # Downloads the chat model into the Ollama service once, then exits.
+  pull-model:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${CHAT_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  speaches:
+  ollama:

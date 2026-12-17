@@ -671,7 +671,7 @@ Failures are reported with a status that tells whose they are: 502 when the serv
 ```
 
 #### OpenAI Node
-Calls a service that speaks the OpenAI API: chat completion, embeddings and the other operations below, as served by vLLM, KubeAI, Ollama, llama.cpp, LiteLLM or a hosted provider. On DigitalHub, the `vllmserve-text`, `vllmserve-speech`, `vllmserve-pooling`, `kubeai-text` and `kubeai-speech` runtimes serve this API. The node builds the request of its operation from the event, sends pictures and audio in the form the API has for them, and reads the answer as the whole document, as its text, or as the JSON in its text.
+Calls a service that speaks the OpenAI API: chat completion, embeddings, speech recognition and synthesis, and the other operations below, as served by vLLM, KubeAI, Ollama, llama.cpp, LiteLLM or a hosted provider. On DigitalHub, the `vllmserve-text`, `vllmserve-speech`, `vllmserve-pooling`, `kubeai-text` and `kubeai-speech` runtimes serve this API. The node builds the request of its operation from the event, sends pictures and audio in the form the API has for them, and reads the answer as the whole document, as its text, or as the JSON in its text.
 
 ```yaml
 - type: "service"
@@ -726,8 +726,40 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings and the 
 | `moderation` | `/moderations` | `input` | — |
 | `rerank` | `/rerank` (vLLM, KubeAI; not an operation of OpenAI) | `model`, `query`, `documents` | — |
 | `image_generation` | `/images/generations` | `prompt` | — |
+| `transcription` | `/audio/transcriptions`, a multipart form | `model`, `file` | `text`, or the answer itself when `response_format` is `text`, `srt` or `vtt` |
+| `translation` | `/audio/translations`, a multipart form | `model`, `file` | As for `transcription` |
+| `speech` | `/audio/speech` | `model`, `input`, `voice` | — (the answer is audio) |
 
-At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` (the node reads the answer as one document), `messages` or `output: text` on an operation without them, and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called. Speech recognition and synthesis (`/audio/...`) are not operations of the node yet: they take uploads in `multipart/form-data`.
+At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` (the node reads the answer as one document), `messages` or `output: text` on an operation without them, `output: json` on an operation whose text is not written by a model (only `chat` and `completion` have one), and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called.
+
+**Uploads.** `transcription` and `translation` send their request as a multipart form (`multipart/form-data`), field by field, in the order of their names:
+
+| Value of a field | Sent as |
+|---|---|
+| An audio buffer | A file `audio.wav`: the audio in a WAV container |
+| Bytes | A file named by what they are: `audio.wav`, `audio.mp3`, `audio.flac`, `audio.ogg`, `audio.m4a`, `audio.webm`, `image.jpg`, `image.png`, read from their first bytes, or else from the content type of the event. Servers choose their decoder by the extension. Bytes of no known type fail the event (422) |
+| An image | A file `image.jpg` or `image.png` |
+| A string, a number, a boolean | A text field |
+| A list | The field repeated, as `name[]`: `timestamp_granularities: [word, segment]` |
+| A map | A text field holding its JSON |
+
+`file` must be a file: an audio buffer, the bytes of an upload (`param_exprs: {file: 'body'}`), or the WAV file of a [media node](#media-node)'s `wav` operation.
+
+```yaml
+- type: "service"
+  name: "transcribe"
+  config:
+    kind: "openai"
+    spec:
+      base_url: "http://speaches:8000/v1"
+      operation: "transcription"
+      model: "Systran/faster-whisper-small"
+      params: {language: "de"}
+      param_exprs: {file: 'body'}           # the audio of the event
+      output: "text"
+```
+
+**Speech.** The answer of `speech` is audio: the result is its bytes, with the content type of the response (`audio/mpeg` for MP3, the default of most servers; `response_format` in `params` chooses another). A graph that replies to its caller returns it as it is; with `output_part` it travels next to the text it says.
 
 **Messages.** An entry of `messages` is a message, or an expression that gives messages:
 
@@ -766,7 +798,7 @@ Elsewhere in a request a picture, an audio buffer or bytes are base64 strings, a
 
 | `output` | Result | Content type |
 |---|---|---|
-| `response` | The response document as the service gave it | `application/json` |
+| `response` | The answer as the service gave it: the response document, the text of a transcription asked as text, the audio of `speech` | That of the answer |
 | `text` | The text of the answer (see the table above) | `text/plain` |
 | `json` | The JSON in the answer: the whole text when it is JSON, otherwise the first Markdown code fence in it that holds JSON (models put JSON in a fence, often with an explanation after it). An answer without JSON is an error with status 502: the service did not give what was asked. Ask for JSON with `response_format` in `params` | `application/json` |
 
@@ -774,9 +806,9 @@ With `text` and `json`, an answer without text (the model called tools, or the c
 
 The result carries the headers of the response, and four of its own, when the document has them: `X-OpenAI-Model` (the model that answered), `X-OpenAI-Finish-Reason` (`stop`, `length`, `tool_calls`, ...), `X-OpenAI-Input-Tokens` and `X-OpenAI-Output-Tokens`. An answer cut at `max_tokens` is not an error; a [switch](#switch-node) can test `headers["x-openai-finish-reason"] == "length"`. The tokens are also counted in the `servicegraph_openai_tokens_total` [metric](#metrics), and calls are traced with the `gen_ai.*` attributes of the OpenTelemetry conventions.
 
-Failures: an expression that fails, or a value with no form in a message, 422; a caller's request that asks for a stream, 400; the service unreachable, 502, or no answer in time, 504; an answer with status ≥ 400, that status with the body of the service (the error object of the API, which the HTTP source returns to its caller unchanged); an answer that is not the JSON of the operation, or not what `output` asks for, 502.
+Failures: an expression that fails, or a value with no form in a message, 422; a caller's request that asks for a stream, 400; the service unreachable, 502, or no answer in time, 504; an answer with status ≥ 400, that status with the body of the service (the error object of the API, which the HTTP source returns to its caller unchanged); an answer that is not the JSON of the operation, a `speech` answer that is not audio, or an answer that is not what `output` asks for, 502.
 
-**Model output is data.** Where an answer decides a route, ask for a schema (`response_format` with `json_schema`), read it with `output: json`, and test fields with a closed set of values (`body.category == "billing"`), never free text. A small model answers a schema better when the field it reasons in comes before the one that decides. See the [examples](examples/README.md): `vision-chat`, `rag`, `llm-triage`, `llm-gateway`, and `pipeline-vlm.yaml` of `label_replacement`.
+**Model output is data.** Where an answer decides a route, ask for a schema (`response_format` with `json_schema`), read it with `output: json`, and test fields with a closed set of values (`body.category == "billing"`), never free text. A small model answers a schema better when the field it reasons in comes before the one that decides. See the [examples](examples/README.md): `vision-chat`, `rag`, `llm-triage`, `llm-gateway`, `voice-assistant`, `audio-chat`, `pipeline-vlm.yaml` of `label_replacement` and `pipeline_openai.yaml` of `asr`.
 
 #### WebSocket Service
 Sends WebSocket messages.
@@ -1825,6 +1857,8 @@ The [`examples/`](examples/) directory contains complete scenarios: services sta
 | [rag](examples/rag/) | HTTP request | Retrieval-augmented generation: embeddings, a vector store and a chat model |
 | [llm-triage](examples/llm-triage/) | HTTP request | Routing on a model's answer under a JSON schema; routing by embedding similarity |
 | [llm-gateway](examples/llm-gateway/) | OpenAI chat request | A graph between an OpenAI client and a model: a check, the operator's instructions, refusals in the API's format |
+| [voice-assistant](examples/voice-assistant/) | HTTP request (a recording) | Speech recognition, a chat model and speech synthesis through the OpenAI API: a spoken question in, a spoken answer out |
+| [audio-chat](examples/audio-chat/) | RTSP audio | Audio inside a chat message, for a model that hears it (not run yet) |
 
 ## Security Policy
 

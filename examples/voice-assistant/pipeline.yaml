@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A spoken question in, a spoken answer out.
+#
+# Three operations of the OpenAI API in a sequence: the recording is
+# transcribed, a chat model answers the text, and the answer is spoken. The
+# reply to the caller is the audio (MP3); its headers carry the question and
+# the answer as text.
+#
+#   curl --data-binary @examples/voice-assistant/question.wav -H 'Content-Type: audio/wav' \
+#     -D - -o answer.mp3 http://localhost:8080/
+#
+# Speech recognition and synthesis: Speaches (SPEECH_BASE_URL). The chat
+# model: Ollama by default (OPENAI_BASE_URL). Any server of the API will do
+# for either.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 180
+    response_headers: ["X-Question", "X-Answer"]
+
+flow:
+  type: "sequence"
+  name: "voice-assistant"
+  nodes:
+    - type: "service"
+      name: "listen"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+          api_key: "${SPEECH_API_KEY:-}"
+          operation: "transcription"
+          model: "${ASR_MODEL:-Systran/faster-whisper-small}"
+          timeout: 60
+          param_exprs:
+            file: 'body'
+          output: "text"
+          output_expr: 'body.trim()'
+
+    - type: "service"
+      name: "keep-question"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            question: 'body'
+
+    - type: "service"
+      name: "think"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${CHAT_MODEL:-gemma3}"
+          timeout: 120
+          params:
+            max_tokens: 150
+            temperature: 0
+          messages:
+            - role: "system"
+              content: |
+                You are the voice assistant of the city library. It is open Monday to Saturday,
+                from 9 in the morning to 7 in the evening. Loans last four weeks and can be renewed
+                twice online. Answer in one or two short sentences, as you would speak them:
+                no lists, no symbols, no formatting.
+            - role: "user"
+              content:
+                - expr: 'body'
+          output: "text"
+          output_expr: 'body.trim()'
+
+    - type: "service"
+      name: "keep-answer"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            answer: 'body'
+
+    - type: "service"
+      name: "speak"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+          api_key: "${SPEECH_API_KEY:-}"
+          operation: "speech"
+          model: "${TTS_MODEL:-speaches-ai/Kokoro-82M-v1.0-ONNX}"
+          timeout: 60
+          params:
+            voice: "${TTS_VOICE:-af_heart}"
+            response_format: "mp3"
+          param_exprs:
+            input: 'body'
+
+    # The text of the question and of the answer, as headers of the reply:
+    # the body is audio. A service node's result has the headers of its
+    # service, so they are set after the last one. (A header is one line:
+    # line breaks become spaces.)
+    - type: "service"
+      name: "label"
+      config:
+        kind: "transform"
+        spec:
+          headers:
+            X-Question: 'parts.question.replace("\n", " ")'
+            X-Answer: 'parts.answer.replace("\n", " ")'

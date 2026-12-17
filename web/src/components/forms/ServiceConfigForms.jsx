@@ -412,11 +412,11 @@ export function OpenAIForm({ spec, setSpec, errors }) {
     <Section title="Result" />
     <SelectField label="Output" value={spec.output || 'response'} field="output" errors={errors}
       options={OPENAI_OUTPUTS
-        .filter(o => o === 'response' || operation?.text)
+        .filter(o => o === 'response' || (o === 'text' && operation?.text) || (o === 'json' && operation?.json))
         .map(o => ({ value: o, label: { response: 'response — the document', text: 'text — the text of the answer', json: 'json — the JSON in the answer' }[o] }))}
       onChange={(v) => setSpec('output', v === 'response' ? undefined : v)} />
     <CodeField label="Output Expression" value={spec.output_expr} field="output_expr" errors={errors}
-      placeholder={operationName === 'embeddings' ? 'body.data.map(d, d.embedding)' : '{"answer": body}'}
+      placeholder={{ embeddings: 'body.data.map(d, d.embedding)', speech: 'body', transcription: '{"text": body}' }[operationName] ?? '{"answer": body}'}
       hint="Over the result: body, the headers of the response (x-openai-*), parts and origin of the event"
       onChange={(v) => setSpec('output_expr', v)} />
     <TextInput label="Output Part" value={spec.output_part} placeholder="the content of the event"
