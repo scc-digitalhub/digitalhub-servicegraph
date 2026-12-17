@@ -40,3 +40,7 @@ output/
 # Service Graph binaries built in the repository root (go build, make build)
 /digitalhub-servicegraph
 /servicegraph
+
+# Documentation site: build output and tools (make docs-build, make docs-serve)
+/site/
+/.venv-docs/

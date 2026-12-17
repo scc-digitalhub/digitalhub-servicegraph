@@ -150,7 +150,7 @@ A bare head counts even when the person detector found no body under it (a close
 
 ## Limitations
 
-- **An alert for every frame**, as long as the bare head is in view: 27 alerts in 30 seconds here. Alerting once per person, or once a minute per camera, needs state between events, which the graph does not have yet. See B3 in [the scenario proposal](../../docs/example-scenarios.md#b3-debounced-alerts-and-cooldowns).
+- **An alert for every frame**, as long as the bare head is in view: 27 alerts in 30 seconds here. Alerting once per person, or once a minute per camera, needs state between events, which the graph does not have yet. See B3 in [the scenario proposal](../../docs/design/example-scenarios.md#b3-debounced-alerts-and-cooldowns).
 - **The matching is a rule of thumb.** In a crowd a head can lie in the upper half of two people's boxes; the person in front then gets the status of the head behind.
 
 ## Ports

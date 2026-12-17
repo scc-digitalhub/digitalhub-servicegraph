@@ -117,11 +117,11 @@ HTTP/1.1 502 Bad Gateway
 
 The ensemble waits for both answers before it replies, so the caller waits for the slower model. Here production alone answered in about 0.11 s (measured with the candidate's circuit open), and with the candidate about 0.27 s: YOLOv8s is the slower model. The candidate's `timeout` bounds the cost: never more than one second, and nothing once its circuit is open.
 
-A shadow that adds no time at all needs the reply to leave before the candidate has answered, which a graph that replies to its caller cannot do: the reply is the result of the whole flow. Asynchronous mode (an `output` section) answers the caller at once with `ack`, but then the caller does not get production's answer either. A branch the reply does not wait for is proposed as B18 in [the scenario proposal](../../docs/example-scenarios.md#b18-a-shadow-or-side-call-the-reply-does-not-wait-for).
+A shadow that adds no time at all needs the reply to leave before the candidate has answered, which a graph that replies to its caller cannot do: the reply is the result of the whole flow. Asynchronous mode (an `output` section) answers the caller at once with `ack`, but then the caller does not get production's answer either. A branch the reply does not wait for is proposed as B18 in [the scenario proposal](../../docs/design/example-scenarios.md#b18-a-shadow-or-side-call-the-reply-does-not-wait-for).
 
 ## Things to try
 
-- **A canary in place of a shadow**: send a share of the traffic to the candidate only. That needs a branch chosen by weight, which the switch does not have yet (B14 in [the scenario proposal](../../docs/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling)).
+- **A canary in place of a shadow**: send a share of the traffic to the candidate only. That needs a branch chosen by weight, which the switch does not have yet (B14 in [the scenario proposal](../../docs/design/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling)).
 - **Another comparison**: the merge expression has both answers, so it can compare anything (scores per class, counts, a classifier's top label).
 - **A real monitor**: point `monitor.url` at a time-series database (InfluxDB's line protocol over HTTP) or at a model monitoring service.
 

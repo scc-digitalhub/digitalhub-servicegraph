@@ -67,7 +67,7 @@ Run on 17 December 2026 on an Apple M4 Pro, with the services in Podman 5.8 (lin
 In this busy street every frame had an uncertain detection, so every frame was stored, one a second: about 10 GB a day, mostly the same scene again. A real collector stores far less:
 
 - **Fewer frames**: raise `frame_interval`, or lower the upper bound of `uncertain` (0.5 in place of 0.6).
-- **A share of them, at random**: needs a random or hashed choice in the switch (B14 in [the scenario proposal](../../docs/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling)).
+- **A share of them, at random**: needs a random or hashed choice in the switch (B14 in [the scenario proposal](../../docs/design/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling)).
 - **Only frames that changed, or at most one a minute**: needs state between events (B3 and B6).
 
 ## How the graph works

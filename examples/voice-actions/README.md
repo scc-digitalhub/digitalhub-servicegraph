@@ -22,7 +22,7 @@ What it shows:
 - **Every action is a branch**: the graph cannot call anything but the three device endpoints, each a node you can see, count in the metrics and trace. A request the model cannot map to a function goes to the default branch.
 - **Audio in, audio out**: `transcription`, two `chat` calls and `speech`, as in [voice-assistant](../voice-assistant/), with an action in the middle.
 
-Why one round and not an agent: a loop in which the model calls functions until it decides it is done would hide the calls, their cost and their failures inside one node. Section B8 of [the scenario proposal](../../docs/example-scenarios.md#b8-agents-tool-loops-of-unknown-length) explains why that is left to an agent service the graph calls.
+Why one round and not an agent: a loop in which the model calls functions until it decides it is done would hide the calls, their cost and their failures inside one node. Section B8 of [the scenario proposal](../../docs/design/example-scenarios.md#b8-agents-tool-loops-of-unknown-length) explains why that is left to an agent service the graph calls.
 
 Inspired by "Mobile Actions" and "Tiny Garden" in the Google AI Edge Gallery, which turn natural language into function calls on the device.
 

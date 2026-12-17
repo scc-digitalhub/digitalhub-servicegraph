@@ -14,7 +14,7 @@ RTSP audio ──▶ speech (media: resample to 16 kHz, drop silence) ──▶ 
 
 The [OpenAI node](../../README.md#openai-node) sees that the expression `body` gives an audio buffer, wraps it in a WAV file and sends it as an `input_audio` part of the message. The stream is the recording of the [asr example](../asr/) (German, as telephone-quality audio).
 
-> **Not run.** The graph is valid and the request the node builds is covered by its tests, but the example has not been run against a server. On the machine where the other examples ran, the disk of Docker was full and the model could not be downloaded. Ollama, which the other examples use, does not take audio in chat messages (0.20.4 refuses an `input_audio` part as "image: unknown format").
+> **llama.cpp version.** The Compose file pins `llama.cpp:server-b12602`. Later builds (b13024 to at least b13409) abort on the first audio sent to Ultravox (`encode: expected output 188 tokens, got 187`). The container then exits, and the pipeline only logs `connection refused` on port 8082. Ollama, which the other examples use, does not take audio in chat messages (0.20.4 refuses an `input_audio` part as "image: unknown format").
 
 ## The server
 
@@ -30,7 +30,7 @@ The server must take audio in chat messages, which not every OpenAI-compatible s
 
 ```sh
 cd examples/audio-chat
-docker compose up -d                 # go2rtc and llama.cpp; wait until http://localhost:8082/health answers 200
+docker compose up -d                 # (or podman compose) go2rtc and llama.cpp; wait until http://localhost:8082/health answers 200
 cd ../..
 ./servicegraph examples/audio-chat/pipeline.yaml
 ```

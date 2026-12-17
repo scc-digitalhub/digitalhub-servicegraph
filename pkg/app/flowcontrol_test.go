@@ -4,7 +4,7 @@
 
 package app
 
-// Regression tests for Phase 4 of docs/hardening-tasks.md: flow control,
+// Regression tests for Phase 4 of docs/design/hardening-tasks.md: flow control,
 // resilience and observability.
 
 import (

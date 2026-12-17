@@ -4,7 +4,7 @@
 
 package app
 
-// Regression tests for the hardening work tracked in docs/hardening-tasks.md
+// Regression tests for the hardening work tracked in docs/design/hardening-tasks.md
 // (Phase 0: defects; Phase 1: synchronous error contract).
 
 import (

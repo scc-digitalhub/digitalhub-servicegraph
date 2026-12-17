@@ -115,7 +115,7 @@ The resulting event continues the incoming one: same ID, origin and named parts.
 | `api_key` | string | Sent as `Authorization: Bearer <key>`. Empty: no such header (a local server). Written as `${VAR}`; see [Security](#8-security). | Empty |
 | `model` | string | The model to call. Sets the `model` field of every request. | — |
 | `params` | map | Fields of the request, as literal values and under the names the API gives them: `temperature`, `max_tokens`, `response_format`, `tools`, `voice`, `dimensions`, ... Sent as they are; the node does not check them. | — |
-| `param_exprs` | map of string | Fields of the request computed from the event: a field name and an [expression](../README.md#expressions). `input: 'body.texts'`, `file: 'parts.audio'`. | — |
+| `param_exprs` | map of string | Fields of the request computed from the event: a field name and an [expression](../../README.md#expressions). `input: 'body.texts'`, `file: 'parts.audio'`. | — |
 | `messages` | list | The `messages` of a chat request, written as text and expressions. `chat` only. See [Messages](#messages). | — |
 | `input_expr` | string | Expression giving the whole request, as a map: the request of a caller passed on (`'body'`), or one built entirely in the expression. | — |
 | `image_detail` | string | `auto`, `low` or `high`: the `detail` of the image parts the node builds. | Not sent |
@@ -140,7 +140,7 @@ The spec is validated strictly, as every spec is. On top of that the node refuse
 - `stream` or `stream_options` in `params` (the node decides how it reads the response);
 - an `api_key` that still holds `${...}`: the variable was not set, and the placeholder would be sent as the key.
 
-Every setting can be changed with a [runtime parameter](../README.md#runtime-parameters): `describe.base_url=http://localhost:11434/v1 describe.model=moondream` points the same graph at another server.
+Every setting can be changed with a [runtime parameter](../../README.md#runtime-parameters): `describe.base_url=http://localhost:11434/v1 describe.model=moondream` points the same graph at another server.
 
 ### 3. Operations
 
@@ -301,7 +301,7 @@ With `stream: true` the node sends `"stream": true` and `"stream_options": {"inc
 - **The circuit breaker** counts as on the HTTP node: unreachable, timed out, or a status ≥ 500. A 429 does not open the circuit: the service is working.
 - **Cold starts.** A model scaled to zero (KubeAI) answers its first request after it has loaded, which can take minutes. The `timeout` of the node and the `process_timeout` of the HTTP source must allow for it; the README says so with the node.
 - **Size.** A picture is in memory three times while its request is built (bytes, base64, the request). `max_media_items` bounds how many. Reduce pictures to what the model uses with a `media` node (`resize` with `mode: fit`) in front: it lowers the cost in tokens too.
-- **Live streams.** Every event is a call that takes from a tenth of a second to many seconds, and on a hosted provider costs money. `frame_interval` on the source, a `drop_oldest` [queue](../README.md#node-queue) on the node and `vad` for audio are the existing means, and the examples use them.
+- **Live streams.** Every event is a call that takes from a tenth of a second to many seconds, and on a hosted provider costs money. `frame_interval` on the source, a `drop_oldest` [queue](../../README.md#node-queue) on the node and `vad` for audio are the existing means, and the examples use them.
 
 ### 8. Security
 
@@ -406,11 +406,11 @@ Run on 17 December 2026 against Ollama 0.20.4 on an Apple M4 Pro (CPU and GPU of
 
 | Example | Files | Result |
 |---|---|---|
-| `vision-chat` | [`pipeline.yaml`](../examples/vision-chat/pipeline.yaml), [`pipeline-camera.yaml`](../examples/vision-chat/pipeline-camera.yaml) | A question about `dogs.jpg` answered in 2 to 5 s ("there are **four** dogs"). On the MJPEG stream of the `pipeline` example: 28 answers in 75 s, each in the JSON of the schema with the number of its frame; the queue in front of the model dropped the frames in between, as designed. |
-| `rag` | [`ingest.yaml`](../examples/rag/ingest.yaml), [`ask.yaml`](../examples/rag/ask.yaml) | Eight documents indexed in Qdrant 1.20.4 with one embeddings call; three questions answered from the retrieved documents, and "I do not know." for one the documents do not answer. |
-| `llm-triage` | [`pipeline.yaml`](../examples/llm-triage/pipeline.yaml), [`pipeline-embeddings.yaml`](../examples/llm-triage/pipeline-embeddings.yaml) | Four messages routed by both graphs as expected; the embeddings graph sends a greeting to the front desk because no category reaches the threshold. |
-| `llm-gateway` | [`pipeline.yaml`](../examples/llm-gateway/pipeline.yaml) | Called with the official OpenAI Python client (3.72.0): an allowed question answered with the operator's system message and model; a refusal written by the graph read by the client like any answer; `stream=True` refused with 400; a missing model's 404 and error object passed through. |
-| `label_replacement/pipeline-vlm.yaml` | [`pipeline-vlm.yaml`](../examples/label_replacement/pipeline-vlm.yaml) | The example's detector and one `gemma3` call per crop: four objects relabelled in 7.8 s. |
+| `vision-chat` | [`pipeline.yaml`](../../examples/vision-chat/pipeline.yaml), [`pipeline-camera.yaml`](../../examples/vision-chat/pipeline-camera.yaml) | A question about `dogs.jpg` answered in 2 to 5 s ("there are **four** dogs"). On the MJPEG stream of the `pipeline` example: 28 answers in 75 s, each in the JSON of the schema with the number of its frame; the queue in front of the model dropped the frames in between, as designed. |
+| `rag` | [`ingest.yaml`](../../examples/rag/ingest.yaml), [`ask.yaml`](../../examples/rag/ask.yaml) | Eight documents indexed in Qdrant 1.20.4 with one embeddings call; three questions answered from the retrieved documents, and "I do not know." for one the documents do not answer. |
+| `llm-triage` | [`pipeline.yaml`](../../examples/llm-triage/pipeline.yaml), [`pipeline-embeddings.yaml`](../../examples/llm-triage/pipeline-embeddings.yaml) | Four messages routed by both graphs as expected; the embeddings graph sends a greeting to the front desk because no category reaches the threshold. |
+| `llm-gateway` | [`pipeline.yaml`](../../examples/llm-gateway/pipeline.yaml) | Called with the official OpenAI Python client (3.72.0): an allowed question answered with the operator's system message and model; a refusal written by the graph read by the client like any answer; `stream=True` refused with 400; a missing model's 404 and error object passed through. |
+| `label_replacement/pipeline-vlm.yaml` | [`pipeline-vlm.yaml`](../../examples/label_replacement/pipeline-vlm.yaml) | The example's detector and one `gemma3` call per crop: four objects relabelled in 7.8 s. |
 
 Where the examples differ from the drafts of this design:
 
@@ -425,9 +425,9 @@ Run on 17 December 2026 on the same machine, with Speaches (its `latest-cpu` ima
 
 | Example | Files | Result |
 |---|---|---|
-| `asr/pipeline_openai.yaml` | [`pipeline_openai.yaml`](../examples/asr/pipeline_openai.yaml) | The `telephone` stream (G.711 at 8 kHz), resampled and filtered by the media node as in `pipeline_media.yaml`, each five-second chunk uploaded as a WAV file: nine chunks transcribed in 50 s, the German text of the recording ("Eins, dritten, sich Nord, Wind und Sonne. Wer von ihnen beiden wohl der stärkere wäre?"). |
-| `voice-assistant` | [`pipeline.yaml`](../examples/voice-assistant/pipeline.yaml), [`question.wav`](../examples/voice-assistant/question.wav) | The recorded question answered with an MP3 in 5.2 s; the question and the answer as headers. The answer, transcribed back, says the opening hours of the system message. |
-| `audio-chat` | [`pipeline.yaml`](../examples/audio-chat/pipeline.yaml) | Not run. Ollama refuses an `input_audio` part ("image: unknown format"). llama.cpp's server with Ultravox was started in a container, but the download of the model failed: the disk of the Docker machine was full (93 GB used, the space taken by other volumes). The README says it was not run. |
+| `asr/pipeline_openai.yaml` | [`pipeline_openai.yaml`](../../examples/asr/pipeline_openai.yaml) | The `telephone` stream (G.711 at 8 kHz), resampled and filtered by the media node as in `pipeline_media.yaml`, each five-second chunk uploaded as a WAV file: nine chunks transcribed in 50 s, the German text of the recording ("Eins, dritten, sich Nord, Wind und Sonne. Wer von ihnen beiden wohl der stärkere wäre?"). |
+| `voice-assistant` | [`pipeline.yaml`](../../examples/voice-assistant/pipeline.yaml), [`question.wav`](../../examples/voice-assistant/question.wav) | The recorded question answered with an MP3 in 5.2 s; the question and the answer as headers. The answer, transcribed back, says the opening hours of the system message. |
+| `audio-chat` | [`pipeline.yaml`](../../examples/audio-chat/pipeline.yaml) | Not run. Ollama refuses an `input_audio` part ("image: unknown format"). llama.cpp's server with Ultravox was started in a container, but the download of the model failed: the disk of the Docker machine was full (93 GB used, the space taken by other volumes). The README says it was not run. |
 
 Where they differ from the drafts:
 
@@ -609,4 +609,4 @@ Where the implementation differs from the design:
 - OpenTelemetry: [semantic conventions for generative AI](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
 - [Data transformation in the service graph: design](transformation-design.md): typed parts, expressions, the `media` and `foreach` nodes
 - [Generating service graphs with a coding agent: design](agent-generation-design.md): the multipart gap and the chat recipe this node replaces
-- [README](../README.md): [HTTP Service](../README.md#http-service), [Expressions](../README.md#expressions), [Images, audio and tensors](../README.md#images-audio-and-tensors), [Error handling](../README.md#error-handling)
+- [README](../../README.md): [HTTP Service](../../README.md#http-service), [Expressions](../../README.md#expressions), [Images, audio and tensors](../../README.md#images-audio-and-tensors), [Error handling](../../README.md#error-handling)

@@ -75,7 +75,7 @@ flow:
 | A step without `data`, which KServe's documentation says receives the original request; the image pipeline writes `data: $request` for it | The request kept as a [named part](../../README.md#images-audio-and-tensors) at the start, and sent with `input_expr: 'parts.image'`. Mind the difference when translating: in a KServe sequence a step without `data` gets the request, in a service graph it gets the previous answer |
 | `Switch` node, conditions on the request | `switch` node; `when` sees the content, the headers, the query parameters and the original request (`origin`) |
 | `Ensemble` node, answers keyed by step name | `ensemble` node with `merge_mode: expr`, keys written in the expression ([`ensemble.yaml`](ensemble.yaml)) |
-| `Splitter` node, traffic split by weight | Not available. See B14 in [the scenario proposal](../../docs/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling) |
+| `Splitter` node, traffic split by weight | Not available. See B14 in [the scenario proposal](../../docs/design/example-scenarios.md#b14-weighted-traffic-splitting-and-sampling) |
 | A step that is another node (`nodeName`) | A node nested in another: any node can be a step of a sequence or a branch |
 | `serviceName` (an InferenceService) or `serviceUrl` | `http` node with the URL, or `openinference` node for the Open Inference Protocol (V2) over REST or gRPC |
 | `routerTimeouts` | `process_timeout` of the HTTP source; `timeout`, retries and a circuit breaker per node |

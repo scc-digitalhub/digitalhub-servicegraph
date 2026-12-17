@@ -6,6 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Service Graph
 
+**Documentation:** [scc-digitalhub.github.io/digitalhub-servicegraph](https://scc-digitalhub.github.io/digitalhub-servicegraph/)
+
 ## Description
 
 Service Graph is a Go-based tool for building and executing data flow graphs that process streaming data. It allows users to define graphs consisting of input sources, processing flows with various transformation nodes, and output sinks. The tool supports both synchronous and asynchronous execution modes, enabling real-time data processing pipelines for applications such as API gateways, data integration, and event-driven architectures.

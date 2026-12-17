@@ -4,7 +4,7 @@
 
 package app
 
-// Regression tests for Phase 3 of docs/hardening-tasks.md: runtime lifecycle.
+// Regression tests for Phase 3 of docs/design/hardening-tasks.md: runtime lifecycle.
 
 import (
 	"context"

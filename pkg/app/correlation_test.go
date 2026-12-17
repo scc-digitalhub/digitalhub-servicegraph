@@ -4,7 +4,7 @@
 
 package app
 
-// Regression tests for Phase 2 of docs/hardening-tasks.md: event correlation
+// Regression tests for Phase 2 of docs/design/hardening-tasks.md: event correlation
 // in ensembles and the header-forwarding policy.
 
 import (

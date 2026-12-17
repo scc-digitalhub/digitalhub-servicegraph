@@ -85,7 +85,7 @@ Run on 17 December 2026 on an Apple M4 Pro, with the services in Podman 5.8 (lin
 
 ## Limitations
 
-- **An alert for every window** in which the sound is heard: a smoke alarm that rings for a minute posts sixty. Alerting once per event needs state between events (B3 in [the scenario proposal](../../docs/example-scenarios.md#b3-debounced-alerts-and-cooldowns)).
+- **An alert for every window** in which the sound is heard: a smoke alarm that rings for a minute posts sixty. Alerting once per event needs state between events (B3 in [the scenario proposal](../../docs/design/example-scenarios.md#b3-debounced-alerts-and-cooldowns)).
 - **One score per class and window**, with nothing about where in the two seconds the sound was.
 
 ## Ports

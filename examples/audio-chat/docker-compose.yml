@@ -17,7 +17,9 @@ services:
       - "8554:8554"
 
   llama:
-    image: ghcr.io/ggml-org/llama.cpp:server
+    # Pinned: later builds (b13024 to at least b13409) abort on the first
+    # audio of Ultravox ("encode: expected output 188 tokens, got 187").
+    image: ghcr.io/ggml-org/llama.cpp:server-b12602
     command: ["-hf", "ggml-org/ultravox-v0_5-llama-3_2-1b-GGUF", "--host", "0.0.0.0", "--port", "8080", "-c", "4096"]
     ports:
       - "8082:8080"

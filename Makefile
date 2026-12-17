@@ -11,7 +11,7 @@ BUILDER_NAME ?= servicegraph-builder
 MEDIA_TAGS   ?= openh264 libjpegturbo
 
 .PHONY: help build test build-media test-media docker-build docker-buildx docker-push docker-buildx-push \
-	docker-build-media docker-buildx-push-media setup-buildx clean
+	docker-build-media docker-buildx-push-media setup-buildx docs-install docs-serve docs-build clean
 
 help: ## Show this help message
 	@echo 'Usage: make [target]'
@@ -86,8 +86,25 @@ docker-buildx-push-media: setup-buildx ## Build the multi-arch media image and p
 		--push \
 		.
 
+# ─── Documentation site ──────────────────────────────────────────────────────
+# Built from README.md and examples/*/README.md (see docs/mkdocs.yml), in a virtual
+# environment of its own.
+
+DOCS_VENV ?= .venv-docs
+
+docs-install: ## Install the tools of the documentation site in $(DOCS_VENV)
+	python3 -m venv $(DOCS_VENV)
+	$(DOCS_VENV)/bin/pip install -q -r docs/requirements.txt
+
+docs-serve: docs-install ## Preview the documentation site at http://127.0.0.1:8000, reloading on changes
+	NO_MKDOCS_2_WARNING=1 $(DOCS_VENV)/bin/mkdocs serve -f docs/mkdocs.yml
+
+docs-build: docs-install ## Build the documentation site into site/, failing on broken links
+	NO_MKDOCS_2_WARNING=1 $(DOCS_VENV)/bin/mkdocs build --strict -f docs/mkdocs.yml
+
 # ─── Cleanup ─────────────────────────────────────────────────────────────────
 
 clean: ## Remove the local binary and Docker builder
 	rm -f servicegraph
+	rm -rf site
 	-docker buildx rm $(BUILDER_NAME) 2>/dev/null || true

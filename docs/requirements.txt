@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The documentation site (mkdocs.yml). Install with `make docs-install`.
+mkdocs==1.6.1
+mkdocs-material==9.8.2
+pymdown-extensions==14.0

@@ -88,7 +88,7 @@ What the model gets wrong, as you will see on the stream:
 
 ## Limitations
 
-- **An alert for every frame** while someone is lying down, and one frame is enough: a fall that lasts, or "lying for more than ten seconds", needs state between events (B3 and B15 in [the scenario proposal](../../docs/example-scenarios.md)).
+- **An alert for every frame** while someone is lying down, and one frame is enough: a fall that lasts, or "lying for more than ten seconds", needs state between events (B3 and B15 in [the scenario proposal](../../docs/design/example-scenarios.md)).
 - **No skeleton** is drawn, only the keypoints: lines and points need new media operations (B9).
 
 ## Ports

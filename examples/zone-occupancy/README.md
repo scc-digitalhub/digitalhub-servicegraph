@@ -16,7 +16,7 @@ camera                                                (CEL, ray casting)        
 What it shows:
 
 - **Geometry in CEL**: a person is in a zone when the point under the feet (the middle of the bottom of the box) is inside the zone's polygon, found by ray casting over the polygon's edges. The zones are any polygons, not only rectangles.
-- **A time series written on the way**: the counts go to InfluxDB as its line protocol, with an HTTP node in an ensemble branch with `on_error: partial`, so the stream goes on when InfluxDB is down. All sinks receive the same content, so data for a database and frames for a viewer cannot be two sinks of one graph (B12 in [the scenario proposal](../../docs/example-scenarios.md#b12-iot-and-industrial-integration-batch-processing)).
+- **A time series written on the way**: the counts go to InfluxDB as its line protocol, with an HTTP node in an ensemble branch with `on_error: partial`, so the stream goes on when InfluxDB is down. All sinks receive the same content, so data for a database and frames for a viewer cannot be two sinks of one graph (B12 in [the scenario proposal](../../docs/design/example-scenarios.md#b12-iot-and-industrial-integration-batch-processing)).
 - **Data kept as a named part**: the zones are set once, at the start, and used both to count and to draw.
 
 Inspired by `supervision`'s count_people_in_zone and occupancy analytics, Ultralytics' Object Counting in Regions, Queue Management and Parking Management, and DeepStream's nvdsanalytics (ROI filtering and overcrowding).
@@ -83,7 +83,7 @@ The first run wrote with `precision=s` and no timestamp of its own, so InfluxDB 
 
 ## Limitations
 
-- **Counts, not people**: someone standing in a zone for a minute is counted 120 times, and two people swapping places leave the count unchanged. Counting distinct people, or how long each stays, needs tracking across frames (B1 and B2 in [the scenario proposal](../../docs/example-scenarios.md)).
+- **Counts, not people**: someone standing in a zone for a minute is counted 120 times, and two people swapping places leave the count unchanged. Counting distinct people, or how long each stays, needs tracking across frames (B1 and B2 in [the scenario proposal](../../docs/design/example-scenarios.md)).
 - **No polygons on the stream**: the media node draws rectangles only (B9).
 
 ## Ports
