@@ -73,6 +73,10 @@ var (
 		Name: "servicegraph_openai_tokens_total",
 		Help: "Tokens an OpenAI-compatible service reported for the calls of a node, by type (input, output).",
 	}, []string{"node", "type"})
+	modelLimited = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "servicegraph_openai_limited_total",
+		Help: "Events an OpenAI node refused because its limit of tokens per minute was reached.",
+	}, []string{"node"})
 	modelFirstToken = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "servicegraph_openai_first_token_seconds",
 		Help:    "Time from sending a streamed request of an OpenAI node to the first piece of the answer.",
@@ -93,7 +97,7 @@ func newRegistry() *prometheus.Registry {
 func init() {
 	Registry.MustRegister(EventsIn, EventsError, SinkDrops,
 		nodeEvents, nodeDuration, nodeInFlight, breakerState, breakerRejected, queueDepth, queueDropped,
-		ensembleUnanswered, modelTokens, modelFirstToken)
+		ensembleUnanswered, modelTokens, modelFirstToken, modelLimited)
 }
 
 // Handler serves the metrics in the Prometheus text format.
@@ -163,6 +167,7 @@ func (n *Node) BreakerRejected() {
 type Tokens struct {
 	input, output prometheus.Counter
 	firstToken    prometheus.Observer
+	limited       prometheus.Counter
 }
 
 // ForTokens returns the token counters of the named node.
@@ -171,6 +176,7 @@ func ForTokens(node string) *Tokens {
 		input:      modelTokens.WithLabelValues(node, "input"),
 		output:     modelTokens.WithLabelValues(node, "output"),
 		firstToken: modelFirstToken.WithLabelValues(node),
+		limited:    modelLimited.WithLabelValues(node),
 	}
 }
 
@@ -184,6 +190,13 @@ func (t *Tokens) Add(input, output int64) {
 	}
 	if output > 0 {
 		t.output.Add(float64(output))
+	}
+}
+
+// Limited counts an event refused for the limit of tokens of the node.
+func (t *Tokens) Limited() {
+	if t != nil {
+		t.limited.Inc()
 	}
 }
 

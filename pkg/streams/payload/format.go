@@ -7,6 +7,8 @@ package payload
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 )
 
 // Content types of the encoded media this package recognises.
@@ -98,4 +100,82 @@ func WAV(audio *Audio) []byte {
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(data)))
 	out = append(out, data...)
 	return out
+}
+
+// Format codes of the fmt chunk of a WAV file.
+const (
+	wavFormatPCM        = 1
+	wavFormatFloat      = 3
+	wavFormatExtensible = 0xFFFE
+)
+
+// DecodeWAV reads a WAV file into an audio buffer: integer PCM of 8, 16, 24
+// or 32 bits (8-bit samples are unsigned, as in WAV), or 32-bit floats, in
+// the plain or the extensible format. The samples are not copied. Chunks
+// other than fmt and data are skipped; a data chunk whose size is unknown
+// (0 or 0xFFFFFFFF, as streaming writers leave it) runs to the end of the
+// file.
+func DecodeWAV(data []byte) (*Audio, error) {
+	if len(data) < 12 || !bytes.Equal(data[0:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WAVE")) {
+		return nil, errors.New("not a WAV file")
+	}
+	var (
+		format, channels, bits uint16
+		rate                   uint32
+		haveFormat             bool
+	)
+	rest := data[12:]
+	for len(rest) >= 8 {
+		id := string(rest[0:4])
+		size := binary.LittleEndian.Uint32(rest[4:8])
+		body := rest[8:]
+		if id == "data" && (size == 0 || size == 0xFFFFFFFF || uint64(size) > uint64(len(body))) {
+			size = uint32(len(body))
+		}
+		if uint64(size) > uint64(len(body)) {
+			return nil, fmt.Errorf("the %q chunk of the WAV file is cut short", id)
+		}
+		chunk := body[:size]
+		switch id {
+		case "fmt ":
+			if len(chunk) < 16 {
+				return nil, errors.New("the fmt chunk of the WAV file is too short")
+			}
+			format = binary.LittleEndian.Uint16(chunk[0:2])
+			channels = binary.LittleEndian.Uint16(chunk[2:4])
+			rate = binary.LittleEndian.Uint32(chunk[4:8])
+			bits = binary.LittleEndian.Uint16(chunk[14:16])
+			if format == wavFormatExtensible {
+				if len(chunk) < 26 {
+					return nil, errors.New("the fmt chunk of the extensible WAV file is too short")
+				}
+				// The first two bytes of the sub-format GUID are the format.
+				format = binary.LittleEndian.Uint16(chunk[24:26])
+			}
+			haveFormat = true
+		case "data":
+			if !haveFormat {
+				return nil, errors.New("the WAV file has its data before its format")
+			}
+			if channels == 0 || rate == 0 {
+				return nil, fmt.Errorf("the WAV file has no valid format (%d Hz, %d channels)", rate, channels)
+			}
+			frame := int(channels) * int((bits+7)/8)
+			samples := chunk[:len(chunk)-len(chunk)%frame]
+			switch {
+			case format == wavFormatPCM && (bits == 8 || bits == 16 || bits == 24 || bits == 32):
+				return NewPCM(samples, int(rate), int(bits), int(channels), "wav"), nil
+			case format == wavFormatFloat && bits == 32:
+				return NewFloatPCM(samples, int(rate), int(channels), "wav"), nil
+			}
+			return nil, fmt.Errorf("WAV audio of format %d with %d bits per sample is not supported (integer PCM of 8 to 32 bits, or 32-bit floats)", format, bits)
+		}
+		// Chunks are padded to an even size.
+		next := 8 + int(size) + int(size%2)
+		if next > len(rest) {
+			break
+		}
+		rest = rest[next:]
+	}
+	return nil, errors.New("the WAV file has no data chunk")
 }

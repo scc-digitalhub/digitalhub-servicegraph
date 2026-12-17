@@ -25,7 +25,8 @@ export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
 // the answer has text (output: text), whether that text is written by a model
 // and may hold JSON (output: json), and whether it takes messages.
 export const OPENAI_OPERATIONS = {
-  chat:             { required: ['model', 'messages'], text: true, json: true, messages: true, streams: true },
+  chat:             { required: ['model', 'messages'], text: true, json: true, messages: 'messages', streams: true },
+  responses:        { required: ['model', 'input'], text: true, json: true, messages: 'input' },
   completion:       { required: ['model', 'prompt'], text: true, json: true, streams: true },
   embeddings:       { required: ['model', 'input'] },
   moderation:       { required: ['input'] },
@@ -35,7 +36,7 @@ export const OPENAI_OPERATIONS = {
   translation:      { required: ['model', 'file'], text: true },
   speech:           { required: ['model', 'input', 'voice'] },
 }
-export const OPENAI_OUTPUTS = ['response', 'text', 'json']
+export const OPENAI_OUTPUTS = ['response', 'text', 'json', 'tensor']
 export const MEDIA_OPS = [
   'decode', 'encode', 'crop', 'resize', 'color', 'blur', 'pixelate', 'draw_boxes',
   'to_tensor', 'from_tensor',
@@ -72,7 +73,8 @@ const SPEC_FIELDS = {
                     'retry_backoff_ms', 'circuit_breaker', 'input_templates', 'output_template',
                     'input_exprs', 'output_expr'],
     openai:        ['base_url', 'operation', 'path', 'api_key', 'model', 'params', 'param_exprs', 'messages',
-                    'input_expr', 'image_detail', 'max_media_items', 'stream', 'output', 'output_expr', 'output_part',
+                    'input_expr', 'image_detail', 'max_media_items', 'stream', 'output', 'tensor_name', 'output_expr', 'output_part',
+                    'max_tokens_per_minute',
                     'headers', 'query', 'forward_headers', 'num_instances', 'timeout', 'max_retries',
                     'retry_on', 'retry_backoff_ms', 'circuit_breaker'],
     transform:     ['expr', 'headers', 'parts', 'num_instances'],
@@ -384,10 +386,15 @@ function validateOpenAINode(spec, errors) {
   if (isSet(spec.path) && !String(spec.path).startsWith('/'))
     errors.push({ field: 'path', message: 'Path must start with /' })
   checkOneOf(errors, spec, 'output', OPENAI_OUTPUTS, 'Output')
-  if (operation && !operation.text && ['text', 'json'].includes(spec.output))
+  if (operation && !operation.text && ['text', 'json'].includes(spec.output) && spec.output !== 'tensor')
     errors.push({ field: 'output', message: `The answer of ${operationName} is not text: use output response` })
   else if (operation && !operation.json && spec.output === 'json')
     errors.push({ field: 'output', message: `The answer of ${operationName} is not written by a model: use output response or text` })
+  if (spec.output === 'tensor' && operationName !== 'embeddings')
+    errors.push({ field: 'output', message: 'Only the embeddings operation gives a tensor' })
+  if (isSet(spec.tensor_name) && spec.output !== 'tensor')
+    errors.push({ field: 'tensor_name', message: 'Tensor name is the name of the tensor of output tensor' })
+  checkInt(errors, spec, 'max_tokens_per_minute', { min: 0, label: 'Max tokens per minute' })
   checkOneOf(errors, spec, 'image_detail', ['auto', 'low', 'high'], 'Image detail')
   if (spec.stream !== undefined && typeof spec.stream !== 'boolean')
     errors.push({ field: 'stream', message: 'Stream must be true or false' })
@@ -421,6 +428,7 @@ function validateOpenAINode(spec, errors) {
 
   const messages = spec.messages
   const hasMessages = Array.isArray(messages) ? messages.length > 0 : isSet(messages)
+  const messagesField = typeof operation?.messages === 'string' ? operation.messages : 'messages'
   if (hasMessages) {
     if (!Array.isArray(messages)) errors.push({ field: 'messages', message: 'The messages must be a YAML list' })
     else messages.forEach((m, i) => {
@@ -429,17 +437,18 @@ function validateOpenAINode(spec, errors) {
     })
     if (operation && !operation.messages)
       errors.push({ field: 'messages', message: `Operation ${operationName} takes no messages` })
-    if (inParams('messages') || inExprs('messages'))
-      errors.push({ field: 'messages', message: '"messages" is set both as messages and in params or param_exprs: set it in one' })
+    if (inParams(messagesField) || inExprs(messagesField))
+      errors.push({ field: 'messages', message: `"${messagesField}" is set both by messages and in params or param_exprs: set it in one` })
   }
   // With input_expr the request, and its required fields, come with the event.
   if (operation && isBlank(spec.input_expr)) {
     operation.required.forEach((field) => {
+      const fromMessages = !!operation.messages && field === messagesField
       const given = inParams(field) || inExprs(field) ||
-        (field === 'model' && isSet(spec.model)) || (field === 'messages' && hasMessages)
+        (field === 'model' && isSet(spec.model)) || (fromMessages && hasMessages)
       if (!given) {
-        const where = field === 'model' || field === 'messages' ? field : 'params or param_exprs'
-        errors.push({ field: field === 'model' || field === 'messages' ? field : 'params',
+        const where = field === 'model' ? 'model' : fromMessages ? 'messages' : 'params or param_exprs'
+        errors.push({ field: field === 'model' ? 'model' : fromMessages ? 'messages' : 'params',
           message: `Operation ${operationName} needs "${field}": set it in ${where}` })
       }
     })

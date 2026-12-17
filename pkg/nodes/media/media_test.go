@@ -886,3 +886,25 @@ func TestBlurSmallKernelsMatchOpenCV(t *testing.T) {
 	assert.InDelta(t, 255*0.125, level(1, 2), 1)
 	assert.InDelta(t, 255*0.0625, level(1, 1), 1)
 }
+
+// A WAV file (an upload, the answer of a speech service) is audio for the
+// audio operations: it is read, not sent to a decoder first.
+func TestAudioOperationsTakeAWAVFile(t *testing.T) {
+	pcm := payload.NewPCM(make([]byte, 2*800), 8000, 16, 1, "lpcm") // 0.1 s at 8 kHz
+	out := run(t, `ops: [{resample: {rate: 16000}}]`, eventOf(t, payload.WAV(pcm), "audio/wav"))
+	require.Less(t, out.GetStatus(), 400, string(out.GetBody()))
+	audio, ok := streams.MainPart(out).(*payload.Audio)
+	require.True(t, ok, "the result is audio")
+	assert.Equal(t, 16000, audio.SampleRate())
+	assert.Equal(t, 1600, audio.Frames())
+	assert.Equal(t, "16000", out.GetHeader("X-Audio-Sample-Rate"))
+
+	// Without a content type, the file is recognised by its header.
+	out = run(t, `ops: [{pcm: {format: f32}}]`, eventOf(t, payload.WAV(pcm), ""))
+	require.Less(t, out.GetStatus(), 400, string(out.GetBody()))
+	assert.True(t, streams.MainPart(out).(*payload.Audio).IsFloat())
+
+	out = run(t, `ops: [{resample: {rate: 16000}}]`, eventOf(t, []byte("RIFF\x00\x00\x00\x00WAVEjunk"), "audio/wav"))
+	assert.Equal(t, 422, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "WAV")
+}

@@ -150,3 +150,18 @@ func TestSniffMedia(t *testing.T) {
 	assert.Equal(t, "wav", payload.AudioFormat("audio/x-wav"))
 	assert.Equal(t, "", payload.AudioFormat("image/png"))
 }
+
+// audio(bytes) reads a WAV file; audio operations take one as audio.
+func TestAudioOfAWAVFile(t *testing.T) {
+	samples := make([]byte, 2*1600) // 0.1 s, 16-bit mono at 16 kHz
+	wavEvent, err := streams.NewGenericEvent(context.Background(),
+		payload.WAV(payload.NewPCM(samples, 16000, 16, 1, "lpcm")), "", "", map[string]string{"Content-Type": "audio/wav"}, nil, 200)
+	require.NoError(t, err)
+	assert.Equal(t, int64(16000), evalOver(t, wavEvent, "audio(body).sample_rate"))
+	assert.InDelta(t, 0.1, evalOver(t, wavEvent, "audio(body).duration"), 1e-9)
+	assert.Equal(t, int64(1600), evalOver(t, wavEvent, "audio(body).frames"))
+	audio, _ := audioEvent(t, 10)
+	assert.Equal(t, int64(16000), evalOver(t, audio, "audio(body).sample_rate"), "an audio buffer is itself")
+	assert.Contains(t, evalError(t, jsonEvent(t, `{}`), `audio(b"RIFF")`), "not a WAV file")
+	assert.Contains(t, evalError(t, jsonEvent(t, `{"a": 1}`), `audio(body.a)`), "must be an audio buffer")
+}

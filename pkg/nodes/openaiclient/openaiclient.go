@@ -15,12 +15,16 @@ package openaiclient
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -55,6 +59,11 @@ type node struct {
 	metrics      *metrics.Node
 	tokens       *metrics.Tokens
 	logger       *slog.Logger
+	// limit is the budget of tokens per minute; nil without one.
+	limit *tokenLimit
+	// noUsage is told once that the service reports no usage, so that the
+	// limit of tokens cannot work.
+	noUsage sync.Once
 }
 
 func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.Tokens) *node {
@@ -64,7 +73,7 @@ func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.
 	client, transport := createClient(conf.Timeout)
 	logger := slog.Default().With(slog.Group("node", slog.String("type", Kind), slog.String("name", name)))
 	n := &node{conf: conf, name: name, client: client, transport: transport, metrics: m, tokens: tokens, logger: logger,
-		streamClient: &http.Client{Transport: client.Transport}}
+		streamClient: &http.Client{Transport: client.Transport}, limit: newTokenLimit(conf.MaxTokensPerMinute)}
 	n.breaker = resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
 		m.BreakerState(int(state))
 		logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
@@ -116,6 +125,10 @@ func (n *node) process(msg streams.Event) (result streams.Event) {
 	// be used, and the failure would be blamed on the service.
 	if ctx := msg.GetContext(); ctx != nil && ctx.Err() != nil {
 		return streams.NewErrorEventFrom(msg, fmt.Errorf("node %q: %w", n.name, ctx.Err()), transportErrorStatus(ctx.Err()))
+	}
+	if wait, ok := n.limit.allow(); !ok {
+		n.tokens.Limited()
+		return n.refuse(msg, wait)
 	}
 	ticket, allowed := n.breaker.Allow()
 	if !allowed {
@@ -292,6 +305,14 @@ func (n *node) requestHeaders(msg streams.Event, contentType string) map[string]
 // record counts the tokens of an answer and adds what it says to the span.
 func (n *node) record(span trace.Span, a *answer) {
 	n.tokens.Add(a.inputTokens, a.outputTokens)
+	if n.limit != nil {
+		if a.inputTokens < 0 && a.outputTokens < 0 {
+			n.noUsage.Do(func() {
+				n.logger.Warn("The service reports no usage: max_tokens_per_minute cannot count its tokens")
+			})
+		}
+		n.limit.add(max(a.inputTokens, 0) + max(a.outputTokens, 0))
+	}
 	if a.model != "" {
 		span.SetAttributes(attribute.String("gen_ai.response.model", a.model))
 	}
@@ -345,6 +366,25 @@ func (n *node) resultEvent(msg streams.Event, out result, responseHeaders map[st
 	}
 	a.headers(headers)
 	return builder.WithHeaders(headers).WithStatus(status).Build()
+}
+
+// refuse answers an event the limit of tokens does not let through: 429,
+// with the time to wait in Retry-After, which the HTTP source passes on to
+// its caller.
+func (n *node) refuse(msg streams.Event, wait time.Duration) streams.Event {
+	seconds := int64(math.Ceil(wait.Seconds()))
+	if seconds < 1 {
+		seconds = 1
+	}
+	body, _ := json.Marshal(map[string]string{"error": fmt.Sprintf(
+		"node %q: the limit of %d tokens per minute is reached; try again in %d s", n.name, n.conf.MaxTokensPerMinute, seconds)})
+	refused, err := streams.Derive(msg).WithBody(body).
+		WithHeaders(map[string]string{"Content-Type": payload.ContentTypeJSON, "Retry-After": strconv.FormatInt(seconds, 10)}).
+		WithStatus(http.StatusTooManyRequests).Build()
+	if err != nil {
+		return streams.NewErrorEventFrom(msg, err, http.StatusTooManyRequests)
+	}
+	return refused
 }
 
 // redact removes the key from a text, should it appear in it.

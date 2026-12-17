@@ -29,6 +29,7 @@ const (
 	outputResponse = "response"
 	outputText     = "text"
 	outputJSON     = "json"
+	outputTensor   = "tensor"
 )
 
 // defaultRetryOn adds 429 to the statuses the HTTP node retries: a service
@@ -53,8 +54,12 @@ const (
 type operation struct {
 	path     string
 	required []string
-	// messages: the operation takes chat messages.
-	messages bool
+	// messages: the operation takes chat messages, in the field
+	// messagesField of the request; parts says how their content is
+	// written.
+	messages      bool
+	messagesField string
+	parts         partStyle
 	// form: the request is a multipart form (an upload), not JSON.
 	form  bool
 	reply replyKind
@@ -72,7 +77,8 @@ type operation struct {
 
 // operations are the operations of the API this node calls.
 var operations = map[string]operation{
-	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, text: chatText, generated: true, streams: true, span: "chat"},
+	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, messagesField: "messages", parts: chatParts, text: chatText, generated: true, streams: true, span: "chat"},
+	"responses":        {path: "/responses", required: []string{"model", "input"}, messages: true, messagesField: "input", parts: responsesParts, text: responsesText, generated: true, span: "responses"},
 	"completion":       {path: "/completions", required: []string{"model", "prompt"}, text: completionText, generated: true, streams: true, span: "text_completion"},
 	"embeddings":       {path: "/embeddings", required: []string{"model", "input"}, span: "embeddings"},
 	"moderation":       {path: "/moderations", required: []string{"input"}, span: "moderation"},
@@ -97,9 +103,9 @@ type Configuration struct {
 	// BaseURL is the address of the API up to and including its version:
 	// "https://api.openai.com/v1", "http://vllm:8000/v1".
 	BaseURL string `json:"base_url"`
-	// Operation is what is called: chat (default), completion, embeddings,
-	// moderation, rerank, image_generation, transcription, translation,
-	// speech.
+	// Operation is what is called: chat (default), responses, completion,
+	// embeddings, moderation, rerank, image_generation, transcription,
+	// translation, speech.
 	Operation string `json:"operation,omitempty"`
 	// Path replaces the path of the operation, appended to BaseURL.
 	Path string `json:"path,omitempty"`
@@ -125,8 +131,16 @@ type Configuration struct {
 	// the document the service gives without one. Timeout is then the time
 	// allowed between two pieces of the answer. chat and completion only.
 	Stream bool `json:"stream,omitempty"`
-	// Output says what the result is: response (default), text or json.
+	// Output says what the result is: response (default), text, json, or
+	// tensor (embeddings only).
 	Output string `json:"output,omitempty"`
+	// TensorName is the name of the tensor of output: tensor (default
+	// "embeddings").
+	TensorName string `json:"tensor_name,omitempty"`
+	// MaxTokensPerMinute, when set, refuses the events of the node (429)
+	// while the service has reported that many tokens, input and output, in
+	// the last minute.
+	MaxTokensPerMinute int64 `json:"max_tokens_per_minute,omitempty"`
 	// OutputExpr is an expression over the result that produces the content
 	// of the resulting event.
 	OutputExpr string `json:"output_expr,omitempty"`
@@ -226,11 +240,24 @@ func (conf *Configuration) check() error {
 		if !op.generated {
 			return fmt.Errorf("output %q: the answer of operation %q is not written by a model; use output: response or text", conf.Output, conf.Operation)
 		}
+	case outputTensor:
+		if conf.Operation != "embeddings" {
+			return fmt.Errorf("output %q: only the embeddings operation gives a tensor", conf.Output)
+		}
+		if conf.TensorName == "" {
+			conf.TensorName = "embeddings"
+		}
 	default:
-		return fmt.Errorf("output must be %q, %q or %q", outputResponse, outputText, outputJSON)
+		return fmt.Errorf("output must be %q, %q, %q or %q", outputResponse, outputText, outputJSON, outputTensor)
+	}
+	if conf.TensorName != "" && conf.Output != outputTensor {
+		return errors.New("tensor_name is the name of the tensor of output: tensor")
+	}
+	if conf.MaxTokensPerMinute < 0 {
+		return errors.New("max_tokens_per_minute must not be negative")
 	}
 	if conf.Stream && !op.streams {
-		return fmt.Errorf("stream: the answer of operation %q is not streamed; only chat and completion are", conf.Operation)
+		return fmt.Errorf("stream: the answer of operation %q is not streamed by this node; only chat and completion are", conf.Operation)
 	}
 	switch conf.ImageDetail {
 	case "", "auto", "low", "high":
@@ -341,10 +368,11 @@ func (conf *Configuration) checkFields() error {
 		if !conf.op.messages {
 			return fmt.Errorf("messages: operation %q takes no messages", conf.Operation)
 		}
-		_, inParams := conf.Params["messages"]
-		_, inExprs := conf.ParamExprs["messages"]
+		field := conf.op.messagesField
+		_, inParams := conf.Params[field]
+		_, inExprs := conf.ParamExprs[field]
 		if inParams || inExprs {
-			return errors.New(`"messages" is set both as messages and in params or param_exprs: set it in one`)
+			return fmt.Errorf("%q is set both by messages and in params or param_exprs: set it in one", field)
 		}
 	}
 	if conf.InputExpr != "" {
@@ -368,20 +396,17 @@ func (conf *Configuration) gives(field string) bool {
 	if _, ok := conf.ParamExprs[field]; ok {
 		return true
 	}
-	switch field {
-	case "model":
+	if field == "model" {
 		return conf.Model != ""
-	case "messages":
-		return len(conf.Messages) > 0
 	}
-	return false
+	return field == conf.op.messagesField && len(conf.Messages) > 0
 }
 
 func (conf *Configuration) whereToSet(field string) string {
-	switch field {
-	case "model":
+	switch {
+	case field == "model":
 		return "model"
-	case "messages":
+	case field == conf.op.messagesField:
 		return "messages"
 	}
 	return "params or param_exprs"

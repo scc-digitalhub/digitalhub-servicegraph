@@ -145,24 +145,37 @@ func (conf *Configuration) requestFields(ctx context.Context, ev streams.Event) 
 		}
 		request[field.name] = value
 	}
+	field := conf.op.messagesField
 	if len(conf.messages) > 0 {
 		messages, err := b.messages()
 		if err != nil {
 			return nil, err
 		}
-		request["messages"] = messages
+		request[field] = messages
 	}
 	if conf.Model != "" {
 		request["model"] = conf.Model
 	}
 
 	if conf.op.messages {
-		if messages, ok := request["messages"]; ok {
-			converted, err := b.convertMessages(messages)
-			if err != nil {
-				return nil, err
+		// The input of the Responses API may also be one string: a single
+		// user message.
+		if messages, ok := request[field]; ok {
+			if _, isText := messages.(string); !isText {
+				converted, err := b.convertMessages(messages)
+				if err != nil {
+					return nil, err
+				}
+				request[field] = converted
 			}
-			request["messages"] = converted
+		}
+	}
+	if conf.Output == outputTensor {
+		// The vectors as base64: the raw floats, which become the tensor
+		// as they are. A server that ignores it gives lists of numbers,
+		// which are read too.
+		if _, set := request["encoding_format"]; !set {
+			request["encoding_format"] = "base64"
 		}
 	}
 	for _, field := range conf.op.required {
@@ -257,15 +270,16 @@ func joinText(items []any) any {
 // takes for it (see contentParts). A content that is a string is left as it
 // is. The messages are copied: they may be values the event shares.
 func (b *requestBuilder) convertMessages(value any) ([]any, error) {
+	name := b.conf.op.messagesField
 	list, ok := value.([]any)
 	if !ok {
-		return nil, unprocessable("messages must be a list, got %s", describe(value))
+		return nil, unprocessable("%s must be a list of messages, got %s", name, describe(value))
 	}
 	out := make([]any, len(list))
 	for i, element := range list {
 		message, ok := element.(map[string]any)
 		if !ok {
-			return nil, unprocessable("messages[%d] is not a message (a map), but %s", i, describe(element))
+			return nil, unprocessable("%s[%d] is not a message (a map), but %s", name, i, describe(element))
 		}
 		copied := make(map[string]any, len(message))
 		for key, field := range message {
@@ -275,7 +289,7 @@ func (b *requestBuilder) convertMessages(value any) ([]any, error) {
 			if _, isText := content.(string); !isText {
 				parts, err := b.contentParts(content, nil)
 				if err != nil {
-					return nil, unprocessable("messages[%d].content: %v", i, err)
+					return nil, unprocessable("%s[%d].content: %v", name, i, err)
 				}
 				copied["content"] = parts
 			}
@@ -299,7 +313,7 @@ func (b *requestBuilder) convertMessages(value any) ([]any, error) {
 func (b *requestBuilder) contentParts(value any, parts []any) ([]any, error) {
 	switch v := value.(type) {
 	case string:
-		return append(parts, map[string]any{"type": "text", "text": v}), nil
+		return append(parts, b.conf.op.parts.text(v)), nil
 	case map[string]any:
 		return append(parts, v), nil
 	case []any:
@@ -321,7 +335,7 @@ func (b *requestBuilder) contentParts(value any, parts []any) ([]any, error) {
 	case *payload.Image:
 		return b.imagePart(v, parts)
 	case *payload.Audio:
-		return b.audioPart(payload.WAV(v), "wav", parts)
+		return b.audioPart(payload.WAV(v), payload.ContentTypeWAV, parts)
 	case *payload.Raw:
 		data, _ := v.Bytes()
 		if img := payload.AsImage(v); img != nil {
@@ -369,21 +383,23 @@ func (b *requestBuilder) imagePart(img *payload.Image, parts []any) ([]any, erro
 	if contentType == "" {
 		contentType = payload.SniffMedia(data)
 	}
-	imageURL := map[string]any{"url": "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data)}
-	if b.conf.ImageDetail != "" {
-		imageURL["detail"] = b.conf.ImageDetail
-	}
-	return append(parts, map[string]any{"type": "image_url", "image_url": imageURL}), nil
+	url := "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data)
+	return append(parts, b.conf.op.parts.image(url, b.conf.ImageDetail)), nil
 }
 
-// audioBytes adds an audio file, which must be a WAV or an MP3 file: the
-// formats the input_audio part takes.
+// audioBytes adds an audio file. In a chat message it must be a WAV or an
+// MP3 file, the formats the input_audio part names; the Responses API takes
+// any audio file as a data URL.
 func (b *requestBuilder) audioBytes(data []byte, parts []any) ([]any, error) {
-	switch payload.SniffMedia(data) {
+	kind := payload.SniffMedia(data)
+	if b.conf.op.parts.anyAudio && payload.AudioFormat(kind) != "" {
+		return b.audioPart(data, kind, parts)
+	}
+	switch kind {
 	case payload.ContentTypeWAV:
-		return b.audioPart(data, "wav", parts)
+		return b.audioPart(data, payload.ContentTypeWAV, parts)
 	case payload.ContentTypeMP3:
-		return b.audioPart(data, "mp3", parts)
+		return b.audioPart(data, payload.ContentTypeMP3, parts)
 	case "":
 		return nil, errors.New("bytes that are neither an image (JPEG, PNG) nor audio (WAV, MP3)")
 	default:
@@ -391,14 +407,55 @@ func (b *requestBuilder) audioBytes(data []byte, parts []any) ([]any, error) {
 	}
 }
 
-func (b *requestBuilder) audioPart(data []byte, format string, parts []any) ([]any, error) {
+func (b *requestBuilder) audioPart(data []byte, contentType string, parts []any) ([]any, error) {
 	if err := b.countMedia(); err != nil {
 		return nil, err
 	}
-	return append(parts, map[string]any{
-		"type":        "input_audio",
-		"input_audio": map[string]any{"data": base64.StdEncoding.EncodeToString(data), "format": format},
-	}), nil
+	return append(parts, b.conf.op.parts.audio(data, contentType)), nil
+}
+
+// partStyle writes the content parts of the messages of an operation.
+type partStyle struct {
+	// anyAudio: audio of every format the node recognises is sent.
+	anyAudio bool
+	text     func(text string) map[string]any
+	image    func(url, detail string) map[string]any
+	audio    func(data []byte, contentType string) map[string]any
+}
+
+// chatParts are the content parts of chat completion.
+var chatParts = partStyle{
+	text: func(text string) map[string]any { return map[string]any{"type": "text", "text": text} },
+	image: func(url, detail string) map[string]any {
+		imageURL := map[string]any{"url": url}
+		if detail != "" {
+			imageURL["detail"] = detail
+		}
+		return map[string]any{"type": "image_url", "image_url": imageURL}
+	},
+	audio: func(data []byte, contentType string) map[string]any {
+		return map[string]any{"type": "input_audio",
+			"input_audio": map[string]any{"data": base64.StdEncoding.EncodeToString(data), "format": payload.AudioFormat(contentType)}}
+	},
+}
+
+// responsesParts are the content parts of the Responses API: input_text,
+// input_image with the URL itself, and input_audio with a data URL in
+// audio_url (as its reference describes it, read on 17 December 2026).
+var responsesParts = partStyle{
+	anyAudio: true,
+	text:     func(text string) map[string]any { return map[string]any{"type": "input_text", "text": text} },
+	image: func(url, detail string) map[string]any {
+		part := map[string]any{"type": "input_image", "image_url": url}
+		if detail != "" {
+			part["detail"] = detail
+		}
+		return part
+	},
+	audio: func(data []byte, contentType string) map[string]any {
+		return map[string]any{"type": "input_audio",
+			"audio_url": "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data)}
+	},
 }
 
 // jsonReady returns value with the typed parts it holds replaced by their

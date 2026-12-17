@@ -15,7 +15,8 @@ import (
 )
 
 func init() {
-	audioKinds := []kind{unknownKind, audioKind}
+	// Bytes are taken when they are a WAV file.
+	audioKinds := []kind{unknownKind, bytesKind, audioKind}
 	register("pcm", opSpec{accepts: audioKinds, produces: audioKind, build: buildPCM})
 	register("resample", opSpec{accepts: audioKinds, produces: audioKind, build: buildResample})
 	register("pad_or_trim", opSpec{accepts: audioKinds, produces: audioKind, build: buildPadOrTrim})
@@ -23,11 +24,22 @@ func init() {
 	register("wav", opSpec{accepts: audioKinds, produces: wavKind, build: buildWAV})
 }
 
-// asAudio returns a value as audio.
+// asAudio returns a value as audio: an audio buffer, or a WAV file (an
+// upload, the answer of a speech service), which is read into one.
 func asAudio(value streams.Part) (*payload.Audio, error) {
+	if raw, ok := value.(*payload.Raw); ok {
+		data, _ := raw.Bytes()
+		if payload.AudioFormat(raw.ContentType()) == "wav" || payload.SniffMedia(data) == payload.ContentTypeWAV {
+			audio, err := payload.DecodeWAV(data)
+			if err != nil {
+				return nil, err
+			}
+			value = audio
+		}
+	}
 	audio, ok := value.(*payload.Audio)
 	if !ok {
-		return nil, fmt.Errorf("expected audio, got %s (audio comes from the RTSP source, with its sample rate and format)", describe(value))
+		return nil, fmt.Errorf("expected audio, got %s (audio comes from the RTSP source, with its sample rate and format, or as a WAV file)", describe(value))
 	}
 	if audio.Channels() < 1 || audio.SampleRate() < 1 {
 		return nil, fmt.Errorf("the audio has no valid format (%d Hz, %d channels)", audio.SampleRate(), audio.Channels())

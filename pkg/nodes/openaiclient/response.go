@@ -5,8 +5,11 @@
 package openaiclient
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -86,6 +89,15 @@ func readJSONAnswer(body []byte, contentType string) (*answer, error) {
 	a.model, _ = doc["model"].(string)
 	if choice := firstChoice(doc); choice != nil {
 		a.finishReason, _ = choice["finish_reason"].(string)
+	} else if status, ok := doc["status"].(string); ok {
+		// The Responses API: why an incomplete answer stopped, or the
+		// status of a complete one.
+		a.finishReason = status
+		if details, ok := doc["incomplete_details"].(map[string]any); ok {
+			if reason, ok := details["reason"].(string); ok && reason != "" {
+				a.finishReason = reason
+			}
+		}
 	}
 	if usage, ok := doc["usage"].(map[string]any); ok {
 		a.inputTokens = number(usage, "prompt_tokens", "input_tokens")
@@ -163,6 +175,86 @@ func transcriptText(doc map[string]any) (string, bool) {
 	return text, ok
 }
 
+// responsesText is the text of an answer of the Responses API: the texts of
+// the output_text parts of its message items, joined.
+func responsesText(doc map[string]any) (string, bool) {
+	output, _ := doc["output"].([]any)
+	var texts []string
+	for _, element := range output {
+		item, _ := element.(map[string]any)
+		if item["type"] != "message" {
+			continue
+		}
+		parts, _ := item["content"].([]any)
+		for _, p := range parts {
+			part, _ := p.(map[string]any)
+			if part["type"] == "output_text" {
+				if text, ok := part["text"].(string); ok {
+					texts = append(texts, text)
+				}
+			}
+		}
+	}
+	return strings.Join(texts, ""), len(texts) > 0
+}
+
+// embeddingsTensor returns the vectors of an embeddings answer as one FP32
+// tensor of shape [inputs, dimensions], in the order of the inputs. A vector
+// is base64 (the little-endian floats, as encoding_format base64 gives them)
+// or a list of numbers.
+func embeddingsTensor(doc map[string]any, name string) (*payload.Tensor, error) {
+	data, _ := doc["data"].([]any)
+	if len(data) == 0 {
+		return nil, badAnswer("the answer has no embeddings")
+	}
+	vectors := make([][]byte, len(data))
+	dimensions := -1
+	for position, element := range data {
+		item, _ := element.(map[string]any)
+		index := position
+		if i, ok := item["index"].(float64); ok {
+			index = int(i)
+		}
+		if index < 0 || index >= len(data) || vectors[index] != nil {
+			return nil, badAnswer("the embeddings have an index out of order: %d", index)
+		}
+		var raw []byte
+		switch v := item["embedding"].(type) {
+		case string:
+			decoded, err := base64.StdEncoding.DecodeString(v)
+			if err != nil || len(decoded)%4 != 0 {
+				return nil, badAnswer("embedding %d is not base64 of 32-bit floats", index)
+			}
+			raw = decoded
+		case []any:
+			raw = make([]byte, 0, 4*len(v))
+			for _, number := range v {
+				f, ok := number.(float64)
+				if !ok {
+					return nil, badAnswer("embedding %d holds something that is not a number", index)
+				}
+				raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(float32(f)))
+			}
+		default:
+			return nil, badAnswer("embedding %d is missing", index)
+		}
+		if dimensions >= 0 && len(raw)/4 != dimensions {
+			return nil, badAnswer("the embeddings have different sizes (%d and %d)", dimensions, len(raw)/4)
+		}
+		dimensions = len(raw) / 4
+		vectors[index] = raw
+	}
+	values := make([]byte, 0, len(vectors)*dimensions*4)
+	for _, v := range vectors {
+		values = append(values, v...)
+	}
+	tensor, err := payload.NewTensor(name, "FP32", []int64{int64(len(vectors)), int64(dimensions)}, values)
+	if err != nil {
+		return nil, badAnswer("%v", err)
+	}
+	return tensor, nil
+}
+
 // completionText is the text of a completion: that of the first choice.
 func completionText(doc map[string]any) (string, bool) {
 	choice := firstChoice(doc)
@@ -234,6 +326,12 @@ func (n *node) output(msg streams.Event, body []byte, headers map[string]string,
 				out.contentType = payload.ContentTypeJSON
 			}
 		}
+	case outputTensor:
+		tensor, err := embeddingsTensor(a.doc, conf.TensorName)
+		if err != nil {
+			return result{}, err
+		}
+		out = result{part: tensor, contentType: tensor.ContentType()}
 	case outputText, outputJSON:
 		text = a.text
 		if !a.hasText {
@@ -263,7 +361,11 @@ func (n *node) output(msg streams.Event, body []byte, headers map[string]string,
 	}
 	util.SetHeader(eventHeaders, "Content-Type", out.contentType)
 	a.headers(eventHeaders)
-	response, err := streams.Derive(msg).WithBody(out.body).WithHeaders(eventHeaders).WithStatus(status).Build()
+	builder := streams.Derive(msg).WithBody(out.body)
+	if out.part != nil {
+		builder.WithMainPart(out.part)
+	}
+	response, err := builder.WithHeaders(eventHeaders).WithStatus(status).Build()
 	if err != nil {
 		return result{}, err
 	}

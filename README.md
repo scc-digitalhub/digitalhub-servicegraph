@@ -708,7 +708,8 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `image_detail` (string): `auto`, `low` or `high`: the `detail` of the image parts the node builds. Omitted: not sent.
 - `max_media_items` (int): Largest number of pictures and audio items in one request (default 16). More makes the event fail (422).
 - `stream` (bool): Ask for the answer as a stream, and assemble it into the document the service gives without one (`chat` and `completion` only; default false). See "Streamed answers" below.
-- `output` (string): What the result is: `response` (default), `text` or `json`. See below.
+- `output` (string): What the result is: `response` (default), `text`, `json`, or `tensor` (embeddings only). See below.
+- `tensor_name` (string): The name of the tensor of `output: tensor` (default `embeddings`): name it like the input of the model that takes it.
 - `output_expr` (string): Expression over the result that produces the content of the resulting event.
 - `output_part` (string): Store the result as the [named part](#images-audio-and-tensors) of this name and leave the content of the event as it is (a caption next to the frame it describes).
 - `headers` (map[string]string): Headers of every request (`OpenAI-Organization`, the `api-key` of an Azure deployment). They override the others, `Authorization` included.
@@ -718,10 +719,12 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole answer (default 60). With `stream`, the time allowed for the first piece of the answer and then between two pieces. A model that is scaled to zero, or generates long answers on a CPU, needs more; keep the HTTP source's `process_timeout` above it, as it bounds the whole call.
 - `max_retries`, `retry_on`, `retry_backoff_ms`: As for the [HTTP Service](#http-service). `retry_on` defaults to `[429, 500, 502, 503, 504]`: a 429 is retried, after the time its `Retry-After` header asks for. A stream that has begun is not retried.
 - `circuit_breaker`: See [Circuit breaker](#circuit-breaker). A 429 does not count as a failure: the service is working.
+- `max_tokens_per_minute` (int): Refuse events while the service has reported this many tokens (input and output) for the calls of the node in the last minute. See "Token limit" below. Omitted: no limit.
 
 | `operation` | Path | Requires | `output: text` is |
 |---|---|---|---|
 | `chat` | `/chat/completions` | `model`, `messages` | `choices[0].message.content` |
+| `responses` | `/responses` (the Responses API) | `model`, `input` (`messages` gives it) | The `output_text` parts of the `message` items of `output` |
 | `completion` | `/completions` | `model`, `prompt` | `choices[0].text` |
 | `embeddings` | `/embeddings` | `model`, `input` | — |
 | `moderation` | `/moderations` | `input` | — |
@@ -731,7 +734,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 | `translation` | `/audio/translations`, a multipart form | `model`, `file` | As for `transcription` |
 | `speech` | `/audio/speech` | `model`, `input`, `voice` | — (the answer is audio) |
 
-At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` in `params` or `param_exprs` (the `stream` setting of the node asks for a stream), `messages` or `output: text` on an operation without them, `output: json` on an operation whose text is not written by a model (only `chat` and `completion` have one), and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called.
+At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` in `params` or `param_exprs` (the `stream` setting of the node asks for a stream), `messages` or `output: text` on an operation without them, `output: json` on an operation whose text is not written by a model (only `chat`, `responses` and `completion` have one), `output: tensor` on another operation than `embeddings`, and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called.
 
 **Uploads.** `transcription` and `translation` send their request as a multipart form (`multipart/form-data`), field by field, in the order of their names:
 
@@ -779,7 +782,9 @@ messages:
 
 `content` is a string, or a list of entries with `text` (literal text) or `expr` (an expression). **Text is literal**: a prompt may contain braces, quotes and dollar signs, and is never searched for placeholders. What depends on the event is an expression. When every entry of a message gives text, the content is sent as one string, the entries joined by a line break, as some models take only a string; otherwise it is a list of content parts.
 
-**Pictures and audio.** The node sends what an expression gives by its type. This applies to the content of every message, whether it comes from `messages`, `param_exprs` or `input_expr`:
+**The Responses API.** With `operation: responses` the messages are sent as the `input` of the request, and their content parts have the types of that API: `input_text`, `input_image` (the picture as a data URL in `image_url`) and `input_audio` (the audio as a data URL in `audio_url`; any audio file the node recognises, not only WAV and MP3). A system message can be given as `instructions` in `params`; `previous_response_id` and `store` are passed through as any other field. `input` may also be one string. Answers are not streamed (`stream` is for `chat` and `completion`). The finish reason of an answer is the `reason` of its `incomplete_details`, or else its `status`: Ollama reports an answer cut at `max_output_tokens` as `completed`, where the OpenAI API says `incomplete` with the reason `max_output_tokens`.
+
+**Pictures and audio.** The node sends what an expression gives by its type. This applies to the content of every message, whether it comes from `messages`, `param_exprs` or `input_expr`. For `chat`:
 
 | Value | Sent as |
 |---|---|
@@ -802,6 +807,8 @@ Elsewhere in a request a picture, an audio buffer or bytes are base64 strings, a
 
 The reply of the graph is still one document: streaming is how the node reads the answer, not how the graph returns it.
 
+**Token limit.** With `max_tokens_per_minute`, the node counts the tokens its service reports (`usage`, input and output) for its calls of the last minute, across all its flows. While they reach the limit, an event is refused without calling the service: status 429, with a `Retry-After` header that says when enough tokens will have expired (the HTTP source returns it to its caller). The limit is checked before each call against the calls that ended: calls in flight together can go beyond it by their own tokens. A service that reports no usage cannot be limited; the node logs a warning once. Refused events are counted in `servicegraph_openai_limited_total`. On a stream, refused events are error events: a [queue](#node-queue) that drops, or a larger `frame_interval`, keeps them few.
+
 **The request** is built in layers; a later one replaces a field an earlier one set: `input_expr`; `params`, for the fields the request does not have yet (so they are defaults under a caller's request); `param_exprs`; `messages`; `model`. Without `input_expr` the body of the event is sent only where an expression names it. A request from `input_expr` that asks for a stream (`"stream": true`) fails with 400, also when the node itself streams: the graph answers an event with one document, which a client expecting a stream could not read.
 
 **The result**, by `output`:
@@ -811,6 +818,10 @@ The reply of the graph is still one document: streaming is how the node reads th
 | `response` | The answer as the service gave it: the response document, the text of a transcription asked as text, the audio of `speech` | That of the answer |
 | `text` | The text of the answer (see the table above) | `text/plain` |
 | `json` | The JSON in the answer: the whole text when it is JSON, otherwise the first Markdown code fence in it that holds JSON (models put JSON in a fence, often with an explanation after it). An answer without JSON is an error with status 502: the service did not give what was asked. Ask for JSON with `response_format` in `params` | `application/json` |
+
+| `tensor` | The vectors of `embeddings`, in the order of the inputs, as one `FP32` [tensor](#images-audio-and-tensors) of shape `[inputs, dimensions]` named `tensor_name`. The node asks for them as base64 (`encoding_format: base64`, unless `params` sets another), and reads lists of numbers too | `application/json` (the tensor's JSON object, when serialized) |
+
+With `tensor`, the result goes to an [OpenInference node](#openinference-node) as it is, without passing through JSON: a model that takes embeddings as an input named like the tensor receives their raw floats.
 
 With `text` and `json`, an answer without text (the model called tools, or the content was filtered) is an error with status 502 naming its `finish_reason`; use `response` for a model given tools. `output_expr` is then evaluated over the result: `body` is the document, the text (a string, also when it looks like JSON) or the parsed JSON; `headers` and `status` are those of the response; `parts` and `origin` those of the event. Embeddings, one vector per input in order: `output_expr: 'body.data.map(d, d.embedding)'`. A generated picture: `output_expr: 'image(base64.decode(body.data[0].b64_json))'`.
 
@@ -943,7 +954,7 @@ The operations give what Pillow, OpenCV and torchvision give for the same input:
 
 ##### Audio operations
 
-Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which knows its sample rate, sample size and channels.
+Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which knows its sample rate, sample size and channels, or a WAV file (an upload, the answer of a speech service), which they read into one: integer PCM of 8 to 32 bits or 32-bit floats, in the plain or the extensible format.
 
 | Operation | Parameters | Result |
 |---|---|---|
@@ -1045,6 +1056,7 @@ An expression does not look inside a part. It reads its properties, converts it,
 |---|---|
 | `pixels(image)` | The pixels as a `UINT8` tensor of shape `[height, width, 3]`, in RGB order |
 | `pixels(image, order)` | The same in the given order: `"rgb"`, `"bgr"`, or `"gray"` (one channel) |
+| `audio(bytes)` | The audio buffer of a WAV file, for its properties (`audio(body).duration`) or to pass it on as audio. An audio buffer is returned as it is; bytes that are not a WAV file are an error (422). |
 | `image(bytes)` | The image the bytes encode (JPEG or PNG), for an image that arrives inside JSON: `image(base64.decode(body.image_b64)).width`. Its content type (`image/jpeg` or `image/png`) is read from the bytes, so an event whose content it becomes has that content type. Bytes that are not a JPEG or a PNG are an error (422). |
 
 `pixels` also accepts bytes. A `body` with an image content type is an image whatever its source, so `{"image_b64": body}` wraps a picture in JSON and `body.width > 1000` tests its size without decoding it (only the header is read).
@@ -1741,6 +1753,7 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 | `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
 | `servicegraph_openai_tokens_total{node,type}` | counter | Tokens an [OpenAI node](#openai-node)'s service reported for its calls, by `type`: `input` or `output`. |
 | `servicegraph_openai_first_token_seconds{node}` | histogram | Time from sending a streamed request of an OpenAI node to the first piece of the answer. |
+| `servicegraph_openai_limited_total{node}` | counter | Events an OpenAI node refused because its `max_tokens_per_minute` was reached. |
 | `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
 
 In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.

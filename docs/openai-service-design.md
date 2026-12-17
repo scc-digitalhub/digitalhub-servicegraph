@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # OpenAI-compatible service node: design
 
-- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phase 3 is implemented too: streamed answers assembled into one document; of the three servers only Ollama's streams are recorded. Phase 4 is not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
+- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phase 3 is implemented too: streamed answers assembled into one document; of the three servers only Ollama's streams are recorded. Of phase 4, four items are implemented: the Responses API, WAV files in the media node, embeddings as a tensor, and a limit of tokens per minute; the others are not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
 - Scope: a new service type (`type: service`, `kind: openai`) that calls services speaking the OpenAI API (chat completion, embeddings, speech recognition, speech synthesis and the other operations of that API) with text, images and audio taken from the event. The transformation functions it needs, and the examples to add to the repository.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -155,7 +155,7 @@ Every setting can be changed with a [runtime parameter](../README.md#runtime-par
 | `transcription` | `/audio/transcriptions` | Multipart form | `model`, `file` | JSON, or text when `response_format` is `text`, `srt` or `vtt` | `text`, or the text | 2 |
 | `translation` | `/audio/translations` | Multipart form | `model`, `file` | As `transcription` | As `transcription` | 2 |
 | `speech` | `/audio/speech` | JSON | `model`, `input`, `voice` | Audio | — | 2 |
-| `responses` | `/responses` | JSON | `model`, `input` | JSON | The output text | By demand |
+| `responses` | `/responses` | JSON | `model`, `input` | JSON | The output text | 4 |
 
 - `rerank` is not an operation of OpenAI. vLLM and KubeAI serve it next to the others, in the form of the Jina and Cohere APIs, and the platform deploys rerankers with them.
 - The operations of phase 1 differ only in their path and required fields: they share the code of `chat`.
@@ -361,7 +361,7 @@ What the node needs from the rest of the project, and what a graph needs around 
 
 | Addition | Case |
 |---|---|
-| `decode` for a WAV file, giving an audio buffer | An uploaded WAV, or the answer of `speech` asked as `wav`, that must be resampled, cut or checked with `vad` in the graph. Not needed to send a file as it is. |
+| `decode` for a WAV file, giving an audio buffer | An uploaded WAV, or the answer of `speech` asked as `wav`, that must be resampled, cut or checked with `vad` in the graph. Not needed to send a file as it is. Built in phase 4, without a `decode` (see there). |
 | Several frames or audio chunks gathered into one event | A request about a stretch of video (frames as a list of images). It needs the window operator as a node type, an open item of the hardening list. |
 
 ### 11. Implementation notes
@@ -575,14 +575,31 @@ Where the implementation differs from the design:
 
 ### Phase 4 — By demand
 
-- [ ] `responses`, with its content part types.
+Four items implemented on 17 December 2026, not yet merged. `go vet ./...`, the full suite with the race detector and the designer's tests pass.
+
+- [x] `responses`, with its content part types. The messages are sent as `input`; their parts are `input_text`, `input_image` (the data URL in `image_url`) and `input_audio` (a data URL in `audio_url`, any audio file the node recognises). Its text is that of the `output_text` parts of the `message` items; its finish reason the reason of `incomplete_details`, or else `status`. Not streamed: the events of a streamed Responses answer have another form than those of chat completion.
 - [ ] Events per piece of a streamed answer, with the restrictions of the WebSocket node (not in a `foreach`, joined by arrival order in an ensemble).
 - [ ] A streamed reply from the HTTP source, and with it a graph served as an OpenAI-compatible endpoint.
-- [ ] `decode` of a WAV file in the `media` node.
-- [ ] Embeddings as a tensor part (`encoding_format: base64`), for a model that takes them over Open Inference.
-- [ ] A limit of tokens per minute on the node.
+- [x] WAV files in the `media` node: the audio operations read a WAV file into an audio buffer (`payload.DecodeWAV`: integer PCM of 8 to 32 bits, 32-bit floats, plain or extensible, other chunks skipped, a data size left unknown by a streaming writer). An `audio(bytes)` expression function does the same for expressions.
+- [x] Embeddings as a tensor part: `output: tensor`, an `FP32` tensor `[inputs, dimensions]` named `tensor_name` (default `embeddings`), asked as `encoding_format: base64` unless the request sets another; lists of numbers are read too.
+- [x] A limit of tokens per minute on the node: `max_tokens_per_minute`, over the usage the service reported in the last minute; an event refused while it is reached gets 429 and `Retry-After`; `servicegraph_openai_limited_total`.
 - [ ] Calling again on an answer that is not the JSON asked for.
 - [ ] Image edits (multipart with an image and a mask).
+
+The content part types of the Responses API come from its reference, read on 17 December 2026 (developers.openai.com, "Create a model response"). It says that an `input_audio` part takes "exactly one of `audio_url` (a base64 data URL) or `file_id`"; the node sends `audio_url` and no other field. The part was not sent to a server that takes audio: Ollama, the one at hand, takes `input_text` and `input_image` (run below), and has no audio model.
+
+Run against Ollama 0.20.4 on 17 December 2026:
+
+- **Responses**, through the `vision-chat` graph with `describe.operation=responses`: the picture sent as an `input_image` part, the answer read from its `output_text` ("there are **four** dogs"). Ollama reported an answer cut at `max_output_tokens` as `completed`, without `incomplete_details` (recorded in `testdata`); the OpenAI API documents `incomplete` with the reason `max_output_tokens`, which the node reports (written, not recorded).
+- **Token limit**, the same graph with `describe.max_tokens_per_minute=600`: two answers used 640 tokens; the third request was refused with 429 and `Retry-After: 60`, which the HTTP source returned to the caller, and counted in `servicegraph_openai_limited_total`.
+- **Embeddings as a tensor**, with `all-minilm`: three texts gave an `FP32` tensor `[3, 384]` named `input__0`. Ollama's base64 vectors decode to the floats of the same request without base64. The tensor was not sent on to an Open Inference model: none was at hand.
+- **WAV**: `examples/voice-assistant/question.wav` (24 kHz) posted to a graph with a media node `resample: {rate: 16000}` and no decoding step: 3.93 s of audio at 16 kHz, as `audio(body)` read it before.
+
+Where the implementation differs from the design:
+
+- **No `decode` operation for WAV.** The audio operations take a WAV file as audio, as the image operations take the bytes of a JPEG as an image: a `decode` before them would add nothing. `decode` stays an image operation; an `audio(bytes)` function, not in the design, gives the audio buffer of a WAV file to expressions.
+- **`tensor_name`** is a new setting: a tensor has a name, and the model input it goes to decides it.
+- **The token limit refuses**, and does not wait for the budget: a wait would hold workers and run into the deadline of the event.
 
 ## References
 

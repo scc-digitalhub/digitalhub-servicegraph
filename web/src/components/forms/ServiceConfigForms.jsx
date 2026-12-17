@@ -374,7 +374,7 @@ export function OpenAIForm({ spec, setSpec, errors }) {
 
     {operation?.messages && (<>
       <Section title="Messages" />
-      <YamlField label="Messages (YAML list)" shape="list" value={spec.messages} field="messages" errors={errors} rows={6}
+      <YamlField label={operationName === 'responses' ? 'Messages (YAML list; sent as input)' : 'Messages (YAML list)'} shape="list" value={spec.messages} field="messages" errors={errors} rows={6}
         placeholder={'- role: system\n  content: "You describe pictures in one sentence."\n- role: user\n  content:\n    - text: "What is in this picture?"\n    - expr: body'}
         hint="role and content (literal text, or a list of text and expr entries), or expr giving messages. Pictures and audio an expression gives are sent as image and audio parts."
         onChange={(v) => setSpec('messages', v)} />
@@ -412,9 +412,16 @@ export function OpenAIForm({ spec, setSpec, errors }) {
     <Section title="Result" />
     <SelectField label="Output" value={spec.output || 'response'} field="output" errors={errors}
       options={OPENAI_OUTPUTS
-        .filter(o => o === 'response' || (o === 'text' && operation?.text) || (o === 'json' && operation?.json))
-        .map(o => ({ value: o, label: { response: 'response — the document', text: 'text — the text of the answer', json: 'json — the JSON in the answer' }[o] }))}
-      onChange={(v) => setSpec('output', v === 'response' ? undefined : v)} />
+        .filter(o => o === 'response' || (o === 'text' && operation?.text) || (o === 'json' && operation?.json)
+          || (o === 'tensor' && operationName === 'embeddings'))
+        .map(o => ({ value: o, label: { response: 'response — the document', text: 'text — the text of the answer',
+          json: 'json — the JSON in the answer', tensor: 'tensor — the vectors as an FP32 tensor' }[o] }))}
+      onChange={(v) => setSpec({ output: v === 'response' ? undefined : v, tensor_name: v === 'tensor' ? spec.tensor_name : undefined })} />
+    {spec.output === 'tensor' && (
+      <TextInput label="Tensor Name" value={spec.tensor_name} placeholder="embeddings" field="tensor_name" errors={errors}
+        hint="The name of the tensor [inputs, dimensions], as the input of the model that takes it"
+        onChange={(v) => setSpec('tensor_name', v)} />
+    )}
     <CodeField label="Output Expression" value={spec.output_expr} field="output_expr" errors={errors}
       placeholder={{ embeddings: 'body.data.map(d, d.embedding)', speech: 'body', transcription: '{"text": body}' }[operationName] ?? '{"answer": body}'}
       hint="Over the result: body, the headers of the response (x-openai-*), parts and origin of the event"
@@ -441,6 +448,10 @@ export function OpenAIForm({ spec, setSpec, errors }) {
     <Section title="Resilience" />
     <RetryFields spec={spec} setSpec={setSpec} errors={errors} statusCodes />
     <Hint>Default retry statuses: 429, 500, 502, 503, 504. A Retry-After header is honoured.</Hint>
+    <NumField label="Max Tokens per Minute" value={spec.max_tokens_per_minute} placeholder="no limit"
+      field="max_tokens_per_minute" errors={errors}
+      hint="Refuse events (429) while the service has reported this many tokens in the last minute"
+      onChange={(v) => setSpec('max_tokens_per_minute', v)} />
     <BreakerFields spec={spec} setSpec={setSpec} errors={errors} />
   </>)
 }

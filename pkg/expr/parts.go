@@ -34,6 +34,7 @@ const (
 	overloadPixels      = "servicegraph_pixels_dyn"
 	overloadPixelsOrder = "servicegraph_pixels_dyn_string"
 	overloadImage       = "servicegraph_image_dyn"
+	overloadAudio       = "servicegraph_audio_dyn"
 )
 
 // partValue is a typed part as a CEL value.
@@ -241,6 +242,7 @@ func (v partValue) embedded() (any, error) {
 //	pixels(image)         the pixels as a UINT8 tensor [height, width, 3], RGB
 //	pixels(image, order)  the same in the given order: "rgb", "bgr" or "gray"
 //	image(bytes)          the image the bytes encode (JPEG or PNG)
+//	audio(bytes)          the audio buffer of a WAV file
 //
 // Both accept bytes in place of an image. Their arguments and results are
 // dynamically typed, like the body they are applied to.
@@ -269,6 +271,8 @@ func partFunctions() []cel.EnvOption {
 					}
 					return pixelsOf(value, string(name))
 				}))),
+		cel.Function("audio", cel.Overload(overloadAudio, []*cel.Type{cel.DynType}, cel.DynType,
+			cel.UnaryBinding(audioOf))),
 		cel.Function("image", cel.Overload(overloadImage, []*cel.Type{cel.DynType}, cel.DynType,
 			cel.UnaryBinding(func(value ref.Val) ref.Val {
 				img, problem := imageOf("image", value)
@@ -331,4 +335,26 @@ func pixelsOf(value ref.Val, order string) ref.Val {
 		return types.NewErr("pixels: %v", err)
 	}
 	return newPartValue(tensor)
+}
+
+// audioOf implements audio(value): an audio buffer as it is, or the bytes of
+// a WAV file read into one.
+func audioOf(value ref.Val) ref.Val {
+	switch v := value.(type) {
+	case partValue:
+		if _, ok := v.part.(*payload.Audio); ok {
+			return v
+		}
+		if raw, ok := v.part.(*payload.Raw); ok {
+			data, _ := raw.Bytes()
+			return audioOf(types.Bytes(data))
+		}
+	case types.Bytes:
+		audio, err := payload.DecodeWAV([]byte(v))
+		if err != nil {
+			return types.NewErr("audio: %v", err)
+		}
+		return newPartValue(audio)
+	}
+	return types.NewErr("audio: the argument must be an audio buffer or the bytes of a WAV file, got %s", value.Type().TypeName())
 }
