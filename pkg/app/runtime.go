@@ -74,6 +74,7 @@ func (a *App) prepare(startRun bool) (*sharedResources, error) {
 	a.dropMu.Lock()
 	a.drops = map[string]*dropLog{}
 	a.dropMu.Unlock()
+	model.AssignLabels(a.graph.Flow)
 	if err := res.prepareNode(a.graph.Flow); err != nil {
 		res.close()
 		return nil, err
@@ -83,15 +84,9 @@ func (a *App) prepare(startRun bool) (*sharedResources, error) {
 }
 
 func (res *sharedResources) prepareNode(node *model.Node) error {
-	// Every node gets a label for logs and metrics.
-	label := node.Name
-	if label == "" {
-		kind := string(node.Type)
-		if node.Type == model.Service {
-			kind = node.Config.Kind
-		}
-		label = fmt.Sprintf("%s-%d", kind, len(res.labels)+1)
-	}
+	// Every node has a label for logs, metrics and errors (see
+	// model.AssignLabels, called on the whole flow first).
+	label := node.Label()
 	res.labels[node] = label
 
 	switch node.Type {
@@ -99,7 +94,7 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 		node.Config.NodeName = label
 		factory, err := nodes.RegistrySingleton.FactoryFor(node.Config.Kind, &node.Config)
 		if err != nil {
-			return fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
+			return fmt.Errorf("failed to create node %q (%s): %w", label, node.Config.Kind, err)
 		}
 		res.factories[node] = factory
 		return nil
@@ -124,7 +119,7 @@ func (res *sharedResources) prepareNode(node *model.Node) error {
 			}
 			program, err := expr.CompileCondition(branch.When)
 			if err != nil {
-				return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Name, branchName(branch, i), err)
+				return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", label, branchName(branch, i), err)
 			}
 			res.whens[branch] = program
 		}
@@ -227,7 +222,7 @@ func (a *App) releaseShared() {
 func (res *sharedResources) close() {
 	for node, factory := range res.factories {
 		if err := factory.Close(); err != nil {
-			slog.Warn("Error releasing node resources", slog.String("node", node.Name), slog.Any("error", err))
+			slog.Warn("Error releasing node resources", slog.String("node", node.Label()), slog.Any("error", err))
 		}
 	}
 }
@@ -253,11 +248,11 @@ func (a *App) instantiate(ctx context.Context, res *sharedResources, node *model
 	if node.Type == model.Service {
 		factory, ok := res.factories[node]
 		if !ok {
-			return nil, fmt.Errorf("node %q (%s) was not prepared", node.Name, node.Config.Kind)
+			return nil, fmt.Errorf("node %q (%s) was not prepared", node.Label(), node.Config.Kind)
 		}
 		f, err := factory.NewFlow(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create node %q (%s): %w", node.Name, node.Config.Kind, err)
+			return nil, fmt.Errorf("failed to create node %q (%s): %w", node.Label(), node.Config.Kind, err)
 		}
 		inst.flow = f
 		*created = append(*created, f)

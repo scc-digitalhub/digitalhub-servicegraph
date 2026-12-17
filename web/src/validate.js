@@ -549,6 +549,10 @@ export function validateGraph(graph) {
 
   // Flow
   const replies = !hasOutputs
+  // Only the WebSocket source replies in flows that carry many events, where
+  // a queue can fill: in HTTP request/reply mode every request has a flow of
+  // its own.
+  const longLivedReplies = replies && graph.input.kind === 'websocket'
   const names = new Set()
   const walk = (node, path, parentType, insideBranch) => {
     if (node.name) {
@@ -577,8 +581,8 @@ export function validateGraph(graph) {
     if (!insideBranch && replies && mediaDropsEvents(node))
       err(path, `Node ${label} may drop events (vad), so it cannot be used in a graph that replies to its caller: add an output`)
     // A dropping queue in a branch is reported by validateNode.
-    if (!insideBranch && replies && node.queue && OVERFLOW_POLICIES.includes(node.queue.overflow) && node.queue.overflow !== 'block')
-      err(path, `Node ${label} has a queue that drops events, so it cannot be used in a graph that replies to its caller: add an output, or use overflow block`)
+    if (!insideBranch && longLivedReplies && node.queue && OVERFLOW_POLICIES.includes(node.queue.overflow) && node.queue.overflow !== 'block')
+      err(path, `Node ${label} has a queue that drops events, so it cannot be used in a WebSocket graph that replies to its caller: add an output, or use overflow block`)
     if (!CONTAINER_TYPES.includes(node.type) && node.type !== 'service') return
 
     const childInside = insideBranch || node.type === 'ensemble' || node.type === 'foreach'

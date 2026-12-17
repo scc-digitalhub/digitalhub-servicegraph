@@ -530,8 +530,6 @@ func buildBlur(params map[string]any) (operation, error) {
 	}, nil
 }
 
-// gaussianKernel returns the weights of a Gaussian of the given standard
-// deviation from -radius to radius, summing to 1.
 // openCVSmallKernels are the kernels OpenCV's getGaussianKernel uses, by
 // size, when the size is at most 7 and no sigma is given
 // (cv2.GaussianBlur(img, (k, k), 0)), instead of computing them from the
@@ -543,6 +541,8 @@ var openCVSmallKernels = map[int][]float32{
 	7: {0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125},
 }
 
+// gaussianKernel returns the weights of a Gaussian of the given standard
+// deviation from -radius to radius, summing to 1.
 func gaussianKernel(sigma float64, radius int) []float32 {
 	kernel := make([]float32, 2*radius+1)
 	sum := 0.0

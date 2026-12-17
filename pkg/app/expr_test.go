@@ -311,15 +311,18 @@ func TestExpressions_CostLimitFromTheGraph(t *testing.T) {
 	assert.Contains(t, r.body, "the cost limit of 500 was exceeded")
 }
 
-// A queue that drops events leaves its caller waiting in a graph that
-// replies: refused at start-up, as nodes that drop events are. With an
-// output, or with overflow block, it is accepted.
+// A queue that drops events leaves its caller waiting in a WebSocket graph
+// that replies, whose flow carries the messages of a whole connection:
+// refused at start-up there. In HTTP request/reply mode every request has a
+// flow of its own and the queue never drops: accepted, as it always was. An
+// output, or overflow block, is accepted everywhere.
 func TestQueue_DroppingQueueRefusedWhenTheGraphReplies(t *testing.T) {
 	reader, err := model.NewReader()
 	require.NoError(t, err)
-	node := func(overflow string) string {
-		return strings.Replace(transformNode("  - ", "slow", "expr: 'body'\n"), "    name: slow\n",
-			"    name: slow\n    queue:\n      size: 2\n      overflow: "+overflow+"\n", 1)
+	node := func(name, overflow string) string {
+		out := transformNode("  - ", name, "expr: 'body'\n")
+		return strings.Replace(out, "    name: "+name+"\n",
+			"    name: "+name+"\n    queue:\n      size: 2\n      overflow: "+overflow+"\n", 1)
 	}
 	build := func(yaml string) error {
 		graph, err := reader.ReadYAML(strings.NewReader(yaml))
@@ -327,11 +330,45 @@ func TestQueue_DroppingQueueRefusedWhenTheGraphReplies(t *testing.T) {
 		_, err = NewApp(*graph)
 		return err
 	}
-	err = build(syncGraph("  type: sequence\n  nodes:\n" + node("drop_oldest")))
+	websocket := func(flowYAML string) string {
+		return "input:\n  kind: websocket\n  spec:\n    port: 0\nflow:\n" + flowYAML
+	}
+	sequence := func(nodes string) string { return "  type: sequence\n  nodes:\n" + nodes }
+
+	err = build(websocket(sequence(node("slow", "drop_oldest"))))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `node "slow" has a queue that drops events (overflow "drop_oldest"), so it cannot be used in a graph that replies`)
-	require.NoError(t, build(syncGraph("  type: sequence\n  nodes:\n"+node("block"))))
-	require.NoError(t, build(syncGraph("  type: sequence\n  nodes:\n"+node("drop_oldest"))+"output:\n  kind: stdout\n  spec: {}\n"))
+	assert.Contains(t, err.Error(), `node "slow" has a queue that drops events (overflow "drop_oldest"), so it cannot be used in a WebSocket graph that replies`)
+	require.NoError(t, build(websocket(sequence(node("slow", "block")))))
+	require.NoError(t, build(websocket(sequence(node("slow", "drop_oldest")))+"output:\n  kind: stdout\n  spec: {}\n"))
+	require.NoError(t, build(syncGraph(sequence(node("slow", "drop_oldest")))), "HTTP request/reply: one flow per request")
+
+	// A node without a name is named by its label, as at run time.
+	unnamed := strings.Replace(node("x", "drop_newest"), "    name: x\n", "", 1)
+	err = build(websocket(sequence(unnamed)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `node "transform-2" has a queue that drops events`)
+}
+
+// Start-up errors name a node without a name by its label (its kind and
+// position in the flow), as errors at run time do: not as "".
+func TestStartupErrorsNameUnnamedNodesByTheirLabel(t *testing.T) {
+	reader, err := model.NewReader()
+	require.NoError(t, err)
+	build := func(flowYAML string) error {
+		graph, err := reader.ReadYAML(strings.NewReader(syncGraph(flowYAML)))
+		require.NoError(t, err)
+		_, err = NewApp(*graph)
+		return err
+	}
+	err = build("  type: sequence\n  queue:\n    size: 0\n  nodes:\n" + transformNode("  - ", "t", "expr: 'body'\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `node "sequence-1": queue size must be at least 1`)
+
+	unnamed := strings.Replace(transformNode("  - ", "t", "expr: 'body.'\n"), "    name: t\n", "", 1)
+	err = build("  type: sequence\n  nodes:\n" + transformNode("  - ", "first", "expr: 'body'\n") + unnamed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `node "transform-3"`)
+	assert.NotContains(t, err.Error(), `node ""`)
 }
 
 // Parts added inside the branches of an ensemble do not survive the merge;

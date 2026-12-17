@@ -5,6 +5,7 @@
 package model
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/ohler55/ojg/jp"
@@ -66,6 +67,48 @@ type Node struct {
 	// Queue, when set, puts a bounded queue in front of the node.
 	Queue               *QueueSpec `json:"queue,omitempty"`
 	conditionExpression *jp.Expr
+	// label is set by AssignLabels.
+	label string
+}
+
+// Label returns how logs, metrics and error messages name the node: its name,
+// or, for a node without one, the label AssignLabels gave it (its kind and
+// position, such as switch-1).
+func (n *Node) Label() string {
+	if n.Name != "" {
+		return n.Name
+	}
+	if n.label != "" {
+		return n.label
+	}
+	return string(n.Type)
+}
+
+// AssignLabels gives every node of the tree rooted at root its label (see
+// Label): a node without a name is named by its kind (the type of the node,
+// or the kind of a service) and its position in the tree, counted from 1 in
+// pre-order, such as switch-1 or transform-3. The labels depend only on the
+// tree, so the checks at start-up and the running graph give the same ones.
+func AssignLabels(root *Node) {
+	count := 0
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		count++
+		n.label = n.Name
+		if n.label == "" {
+			kind := string(n.Type)
+			if n.Type == Service {
+				kind = n.Config.Kind
+			}
+			n.label = fmt.Sprintf("%s-%d", kind, count)
+		}
+		for i := range n.Nodes {
+			walk(&n.Nodes[i])
+		}
+	}
+	if root != nil {
+		walk(root)
+	}
 }
 
 func (n *Node) ConditionExpression() jp.Expr {

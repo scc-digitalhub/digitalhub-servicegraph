@@ -74,11 +74,13 @@ test('protocol is case-insensitive', () => {
     ['Protocol must be one of: grpc, rest'])
 })
 
-// A queue that drops events leaves a caller waiting in a graph that replies:
-// refused there, as the application does; allowed with an output.
-test('a dropping queue is refused in a graph that replies', () => {
-  const graph = (overflow, output) => ({
-    input: { kind: 'http', spec: { port: 8080 } },
+// A queue that drops events leaves a caller waiting in a WebSocket graph that
+// replies, whose flow carries a whole connection: refused there, as the
+// application does. Allowed with an output, and in HTTP request/reply mode,
+// where every request has a flow of its own.
+test('a dropping queue is refused in a WebSocket graph that replies', () => {
+  const graph = (overflow, output, kind = 'websocket') => ({
+    input: { kind, spec: { port: 8080 } },
     flow: {
       type: 'service', name: 'slow', queue: { size: 2, overflow },
       config: { kind: 'transform', spec: { expr: 'body' } },
@@ -90,4 +92,5 @@ test('a dropping queue is refused in a graph that replies', () => {
   assert.equal(dropping(graph('drop_newest', false)).length, 1)
   assert.deepEqual(dropping(graph('block', false)), [])
   assert.deepEqual(dropping(graph('drop_oldest', true)), [])
+  assert.deepEqual(dropping(graph('drop_oldest', false, 'http')), [])
 })

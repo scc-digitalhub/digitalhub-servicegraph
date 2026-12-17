@@ -531,7 +531,7 @@ Without a queue, each node hands its event directly to the next one, so the slow
 
 Dropped events are not errors: they are counted in the `servicegraph_queue_dropped_total` metric and summarised in the log at most every 10 seconds per queue. Error events have priority: an arriving error event takes the place of the oldest ordinary event, and ordinary events never displace error events. Only a queue full of error events drops them, according to its policy, so the queue never holds more than its size.
 
-A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. Nor can it be used in a graph that replies to its caller (no `output`): a dropped event would leave its caller waiting for a reply. The application refuses both at start-up. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own.
+A queue that drops cannot be placed inside an ensemble branch, because the ensemble needs a result from every branch for each event; put it on the ensemble node instead. A queue has an effect only in flows that carry many events (stream sources, asynchronous HTTP, WebSocket connections); in HTTP request/reply mode every request has a flow of its own, so a queue there never drops. A WebSocket source that replies to its clients (no `output`) runs one flow per connection, and a dropped message would leave its client waiting for a reply: a queue that drops is refused there. The application refuses both cases at start-up.
 
 ### Service Node
 Applies a specific service transformation (e.g., HTTP call, WebSocket message).

@@ -280,6 +280,9 @@ func validateGraph(graph *model.Graph) error {
 	if graph.Flow == nil {
 		return fmt.Errorf("graph is missing required 'flow' field")
 	}
+	// Errors name a node without a name by its label, as the running graph
+	// does.
+	model.AssignLabels(graph.Flow)
 	// validate input
 	inputValidator, err := sources.RegistrySingleton.GetValidator(graph.Input.Kind)
 	if err != nil {
@@ -357,7 +360,14 @@ func validateGraph(graph *model.Graph) error {
 		return err
 	}
 	replies := graph.Output == nil && len(graph.Outputs) == 0
-	return validateDroppingNodes(graph.Flow, replies, false)
+	return validateDroppingNodes(graph.Flow, dropRules{
+		replies: replies,
+		// Only the WebSocket source runs a graph that replies in a flow
+		// that carries many events (one per connection), where a queue can
+		// fill and drop. In HTTP request/reply mode every request has a
+		// flow of its own, and a queue never drops.
+		longLivedReplies: replies && graph.Input.Kind == "websocket",
+	}, false)
 }
 
 // validateDroppingNodes refuses the nodes that may drop events (see
@@ -365,15 +375,23 @@ func validateGraph(graph *model.Graph) error {
 // replies to its caller, which would be left waiting, and in the branch of
 // an ensemble, which would wait for a result that never comes. The nodes
 // themselves were validated before.
-func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error {
-	// A queue that drops is refused in a branch by validateQueue; in a graph
-	// that replies, a dropped event leaves its caller waiting for a reply
-	// (on a WebSocket connection, whose flow carries many events) until the
-	// caller gives up.
-	if replies && node.Queue != nil {
+// dropRules says where events must not be dropped.
+type dropRules struct {
+	// replies: the graph replies to its caller (it has no output).
+	replies bool
+	// longLivedReplies: the graph replies to its caller in flows that carry
+	// many events, where a queue can fill.
+	longLivedReplies bool
+}
+
+func validateDroppingNodes(node *model.Node, rules dropRules, insideEnsemble bool) error {
+	// A queue that drops is refused in a branch by validateQueue. In a graph
+	// that replies in long-lived flows (the WebSocket source), a dropped
+	// event leaves its caller waiting for a reply until it gives up.
+	if rules.longLivedReplies && node.Queue != nil {
 		if policy, err := flow.ParseOverflowPolicy(node.Queue.Overflow); err == nil && policy != flow.OverflowBlock {
-			return fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a graph that replies to its caller: "+
-				"add an 'output' or 'outputs' section, or use overflow %q", node.Name, policy, flow.OverflowBlock)
+			return fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a WebSocket graph that replies to its caller: "+
+				"add an 'output' or 'outputs' section, or use overflow %q", node.Label(), policy, flow.OverflowBlock)
 		}
 	}
 	if node.Type == model.Service {
@@ -384,14 +402,14 @@ func validateDroppingNodes(node *model.Node, replies, insideEnsemble bool) error
 		if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
 			switch {
 			case insideEnsemble:
-				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Name)
-			case replies:
-				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Name)
+				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Label())
+			case rules.replies:
+				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Label())
 			}
 		}
 	}
 	for i := range node.Nodes {
-		if err := validateDroppingNodes(&node.Nodes[i], replies, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach); err != nil {
+		if err := validateDroppingNodes(&node.Nodes[i], rules, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach); err != nil {
 			return err
 		}
 	}
@@ -491,7 +509,7 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 		// node that starts new events cannot be part of the body.
 		for i := range node.Nodes {
 			if containsWebSocketNode(&node.Nodes[i]) {
-				return fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Name)
+				return fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Label())
 			}
 		}
 		// Like an ensemble, a foreach needs a result for everything it sends:
@@ -510,12 +528,12 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 			branch := &node.Nodes[i]
 			switch {
 			case branch.Condition != "" && branch.When != "":
-				return fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Name, branchName(branch, i))
+				return fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Label(), branchName(branch, i))
 			case branch.Condition == "" && branch.When == "":
 				defaults++
 			case branch.When != "":
 				if _, err := expr.CompileCondition(branch.When); err != nil {
-					return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Name, branchName(branch, i), err)
+					return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Label(), branchName(branch, i), err)
 				}
 			}
 		}
@@ -536,13 +554,9 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 			}
 		}
 	default:
-		// validate node config. The error says which node it is about, when
-		// the node has a name.
+		// validate node config. The error says which node it is about.
 		named := func(err error) error {
-			if node.Name == "" {
-				return err
-			}
-			return fmt.Errorf("node %q: %w", node.Name, err)
+			return fmt.Errorf("node %q: %w", node.Label(), err)
 		}
 		nodeValidator, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {
@@ -569,17 +583,17 @@ func validateQueue(node *model.Node, insideEnsemble bool) error {
 		return nil
 	}
 	if queue.Size < 1 {
-		return fmt.Errorf("node %q: queue size must be at least 1", node.Name)
+		return fmt.Errorf("node %q: queue size must be at least 1", node.Label())
 	}
 	policy, err := flow.ParseOverflowPolicy(queue.Overflow)
 	if err != nil {
-		return fmt.Errorf("node %q: queue: %w", node.Name, err)
+		return fmt.Errorf("node %q: queue: %w", node.Label(), err)
 	}
 	// An ensemble needs one result per branch for every event: a branch that
 	// drops events would leave the ensemble waiting for results that never
 	// come. Dropping belongs in front of the ensemble.
 	if insideEnsemble && policy != flow.OverflowBlock {
-		return fmt.Errorf("node %q: a queue inside an ensemble branch or a foreach cannot drop events (overflow %q); put the queue on the ensemble or foreach node", node.Name, policy)
+		return fmt.Errorf("node %q: a queue inside an ensemble branch or a foreach cannot drop events (overflow %q); put the queue on the ensemble or foreach node", node.Label(), policy)
 	}
 	return nil
 }
