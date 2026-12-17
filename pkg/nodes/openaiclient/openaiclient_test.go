@@ -373,9 +373,11 @@ params:
 	assert.Equal(t, []any{map[string]any{"type": "text", "text": "hi"}}, content(t, r, 0))
 
 	calls := svc.calls()
-	result = n.process(jsonEvent(t, `{"messages": [{"role": "user", "content": "hi"}], "stream": true}`))
-	assert.Equal(t, 400, result.GetStatus())
-	assert.Contains(t, string(result.GetBody()), "streamed answer")
+	for _, stream := range []string{`true`, `"true"`, `"TRUE"`} {
+		result = n.process(jsonEvent(t, `{"messages": [{"role": "user", "content": "hi"}], "stream": `+stream+`}`))
+		assert.Equal(t, 400, result.GetStatus(), stream)
+		assert.Contains(t, string(result.GetBody()), "streamed answer", stream)
+	}
 	result = n.process(jsonEvent(t, `["not", "a", "request"]`))
 	assert.Equal(t, 422, result.GetStatus())
 	assert.Contains(t, string(result.GetBody()), "as a map")
@@ -787,6 +789,12 @@ func TestRedirects(t *testing.T) {
 			http.Redirect(w, r, other.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
 		case "/moved/chat/completions":
 			http.Redirect(w, r, redirector.URL+"/v1/chat/completions", http.StatusPermanentRedirect)
+		case "/choices/chat/completions":
+			// A 3xx Go does not follow, on the same host.
+			w.Header().Set("Location", "/v1/chat/completions")
+			w.WriteHeader(http.StatusMultipleChoices)
+		case "/nowhere/chat/completions":
+			w.WriteHeader(http.StatusFound) // no Location
 		case "/v1/chat/completions":
 			data, _ := io.ReadAll(r.Body)
 			if !strings.Contains(string(data), `"messages"`) || r.Header.Get("Api-Key") != "secret-key" {
@@ -810,6 +818,15 @@ func TestRedirects(t *testing.T) {
 	result := nodeFor(t, "base_url: "+redirector.URL+"/moved"+spec).process(jsonEvent(t, `{}`))
 	require.Equal(t, 200, result.GetStatus(), string(result.GetBody()))
 	assert.Equal(t, "Four dogs sit on the grass in front of a fence.", string(result.GetBody()))
+
+	// Other 3xx that were not followed are not said to go to another host.
+	result = nodeFor(t, "base_url: "+redirector.URL+"/choices"+spec).process(jsonEvent(t, `{}`))
+	assert.Equal(t, 502, result.GetStatus())
+	assert.Contains(t, string(result.GetBody()), "answered with status 300, a redirect that was not followed (location: /v1/chat/completions)")
+	assert.NotContains(t, string(result.GetBody()), "another host")
+	result = nodeFor(t, "base_url: "+redirector.URL+"/nowhere"+spec).process(jsonEvent(t, `{}`))
+	assert.Equal(t, 502, result.GetStatus())
+	assert.Contains(t, string(result.GetBody()), "answered with status 302, a redirect that was not followed (location: not given)")
 }
 
 // An error text is cut at the boundary of a character.

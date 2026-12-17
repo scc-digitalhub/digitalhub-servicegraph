@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,9 +229,9 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 	delete(responseHeaders, "Transfer-Encoding")
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		// A redirect to another host, not followed (see sameHost).
-		return fail(badAnswer("the service redirected the request to %s, another host: not followed (set base_url to the address that answers)",
-			orUnknown(util.GetHeader(responseHeaders, "Location")))), true, false
+		// A 3xx the client did not follow: a redirect to another host (see
+		// sameHost), or one Go does not follow (300, 304, no Location).
+		return fail(n.unfollowed(resp.StatusCode, util.GetHeader(responseHeaders, "Location"))), true, false
 	}
 	if resp.StatusCode >= 400 {
 		// The error of the service, as it gave it: the error object of the
@@ -388,6 +389,19 @@ func (n *node) resultEvent(msg streams.Event, out result, responseHeaders map[st
 	}
 	a.headers(headers)
 	return builder.WithHeaders(headers).WithStatus(status).Build()
+}
+
+// unfollowed is the failure of an answer with a 3xx status that was not
+// followed: 502, naming where it pointed when that is another host.
+func (n *node) unfollowed(status int, location string) error {
+	if location != "" {
+		if base, err := url.Parse(n.conf.endpoint); err == nil {
+			if target, err := base.Parse(location); err == nil && (target.Scheme != base.Scheme || target.Host != base.Host) {
+				return badAnswer("the service redirected the request to %s, another host: not followed (set base_url to the address that answers)", target)
+			}
+		}
+	}
+	return badAnswer("the service answered with status %d, a redirect that was not followed (location: %s)", status, orUnknown(location))
 }
 
 // refuse answers an event the limit of tokens does not let through: 429,

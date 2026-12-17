@@ -131,7 +131,7 @@ func (conf *Configuration) requestFields(ctx context.Context, ev streams.Event) 
 		}
 		// The caller's client expects a stream the graph cannot give: one
 		// event is answered with one document.
-		if stream, _ := request["stream"].(bool); stream {
+		if asksForStream(request["stream"]) {
 			return nil, &statusError{status: http.StatusBadRequest,
 				err: errors.New("the request asks for a streamed answer, which this graph does not give: send it with \"stream\": false")}
 		}
@@ -376,6 +376,9 @@ func (b *requestBuilder) countMedia() error {
 }
 
 func (b *requestBuilder) imagePart(img *payload.Image, parts []any) ([]any, error) {
+	if err := b.textOnly(); err != nil {
+		return nil, err
+	}
 	if err := b.countMedia(); err != nil {
 		return nil, err
 	}
@@ -412,14 +415,41 @@ func (b *requestBuilder) audioBytes(data []byte, parts []any) ([]any, error) {
 }
 
 func (b *requestBuilder) audioPart(data []byte, contentType string, parts []any) ([]any, error) {
+	if err := b.textOnly(); err != nil {
+		return nil, err
+	}
 	if err := b.countMedia(); err != nil {
 		return nil, err
 	}
 	return append(parts, b.conf.op.parts.audio(data, contentType)), nil
 }
 
+// textOnly refuses media in a message that takes only text: an assistant
+// turn of the Responses API, whose input_image and input_audio parts are for
+// the other roles.
+func (b *requestBuilder) textOnly() error {
+	if b.conf.op.parts.textOnlyAssistant && b.role == "assistant" {
+		return errors.New("an assistant message of the Responses API takes only text")
+	}
+	return nil
+}
+
+// asksForStream reports whether the stream field of a caller's request asks
+// for a streamed answer: true, or the text "true".
+func asksForStream(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
+}
+
 // partStyle writes the content parts of the messages of an operation.
 type partStyle struct {
+	// textOnlyAssistant: an assistant message takes text only.
+	textOnlyAssistant bool
 	// anyAudio: audio of every format the node recognises is sent.
 	anyAudio bool
 	// text writes text in a message of the role.
@@ -449,7 +479,8 @@ var chatParts = partStyle{
 // audio_url (as its reference describes it, read on 17 December 2026). The
 // text of an assistant turn is output_text: the API refuses input_text there.
 var responsesParts = partStyle{
-	anyAudio: true,
+	anyAudio:          true,
+	textOnlyAssistant: true,
 	text: func(text, role string) map[string]any {
 		if role == "assistant" {
 			return map[string]any{"type": "output_text", "text": text}

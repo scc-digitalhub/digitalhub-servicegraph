@@ -120,6 +120,20 @@ output: text
 	user := input[3].(map[string]any)["content"].([]any)
 	assert.Equal(t, map[string]any{"type": "input_text", "text": "And now?"}, user[0])
 	assert.Equal(t, "input_image", user[1].(map[string]any)["type"])
+
+	// A picture in an assistant turn has no part type in the API: 422,
+	// before the call.
+	calls := svc.calls()
+	n = nodeFor(t, "base_url: "+svc.URL+"\noperation: responses\nmodel: m\nmessages:\n  - role: assistant\n    content: [{text: 'Here it is:'}, {expr: parts.picture}]\n")
+	result = n.process(ev)
+	assert.Equal(t, 422, result.GetStatus())
+	assert.Contains(t, string(result.GetBody()), "an assistant message of the Responses API takes only text")
+	assert.Equal(t, calls, svc.calls())
+
+	// In a chat request, an assistant turn may hold a picture (the server
+	// decides).
+	chat := nodeFor(t, "base_url: "+svc.URL+"\nmodel: m\nmessages:\n  - role: assistant\n    content: [{text: 'Here it is:'}, {expr: parts.picture}]\n")
+	assert.NotEqual(t, 422, chat.process(ev).GetStatus())
 }
 
 // Why an answer of the Responses API stopped: the reason of an incomplete

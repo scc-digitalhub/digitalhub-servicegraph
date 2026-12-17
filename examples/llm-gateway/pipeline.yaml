@@ -45,7 +45,11 @@ flow:
       nodes:
         - type: "service"
           name: "refuse-stream"
-          when: 'body.?stream.orValue(false) == true'
+          # true, or the text "true", which the OpenAI node also reads as
+          # a request for a stream.
+          when: |
+            cel.bind(s, body.?stream.orValue(false),
+              s == true || (type(s) == string && s.trim().lowerAscii() == "true"))
           config:
             kind: "openai"
             spec:

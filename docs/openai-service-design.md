@@ -619,6 +619,13 @@ The [review](openai-service-review.md) of the four phases found three defects, a
 - [x] **N6.** Kept: refused events are counted only in `servicegraph_openai_limited_total`; the README's metrics table says so.
 - [x] **N7.** `llm-gateway` refuses a request for a stream before the check: a first `switch` sends it to an OpenAI node that refuses it without calling its service. Run against Ollama: 400 in 24 ms, no call of the check; allowed and refused requests as before.
 
+The second pass of the review (at `0233819`) made four remarks, R1 to R4, also done on 17 December 2026:
+
+- [x] **R1.** A 3xx that was not followed is said to go to another host only when its `Location` does; a 300, a 304 or a redirect without `Location` is "a redirect that was not followed", with its status. Tested.
+- [x] **R2.** The README says that a 301, 302 or 303 on the same host is followed by a GET without a body, whose 404 or 405 is what the graph then sees.
+- [x] **R3.** A picture or audio in an `assistant` message of a Responses request fails the event (422) before the call. Tested; a chat request is not affected.
+- [x] **R4.** The node reads the text `"true"` (any case) in a caller's `stream` as a request for a stream, and `llm-gateway`'s `refuse-stream` branch matches it too. Run against Ollama: `true`, `"true"` and `" TRUE "` refused at once without a model call; `false` and `null` answered; `"no"` passed to the model server, which refused it.
+
 What remains of the "done when" criteria is listed in the review's [Open criteria](openai-service-review.md#open-criteria): recordings from vLLM and the OpenAI API, runs against vLLM and a hosted provider, the `audio-chat` run, and the examples' Compose files started as a whole.
 
 ## References
