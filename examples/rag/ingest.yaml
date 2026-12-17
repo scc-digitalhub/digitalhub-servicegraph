@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Index documents for retrieval.
+#
+# The caller posts {"documents": [{"id": 1, "text": "..."}, ...]}. The
+# documents are embedded with one call and stored in Qdrant with their text.
+#
+#   curl --data-binary @examples/rag/documents.json -H 'Content-Type: application/json' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "ingest"
+  nodes:
+    # The embeddings come back in the order of the documents: keep the
+    # documents to pair them.
+    - type: "service"
+      name: "keep-documents"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            documents: 'body.documents'
+
+    - type: "service"
+      name: "embed"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          operation: "embeddings"
+          model: "${EMBEDDING_MODEL:-all-minilm}"
+          param_exprs:
+            input: 'body.documents.map(d, d.text)'
+          output_expr: 'body.data.map(d, d.embedding)'
+
+    - type: "service"
+      name: "store"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${QDRANT_HOST:-localhost}:6333/collections/documents/points?wait=true"
+          method: "PUT"
+          forward_headers: []
+          input_expr: |
+            {"points": zip(parts.documents, body).map(p,
+              {"id": p[0].id, "vector": p[1], "payload": {"text": p[0].text}})}
+          output_expr: '{"stored": size(parts.documents)}'

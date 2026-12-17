@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -256,5 +257,83 @@ func TestDo_RetriesFailuresAndResendsTheBody(t *testing.T) {
 	}, policy, nil)
 	if err != nil || resp.StatusCode != http.StatusNotFound || attempts != 1 {
 		t.Errorf("a 404 must be returned at once: %+v %v attempts=%d", resp, err, attempts)
+	}
+}
+
+// A retried response that says when to try again is retried no sooner.
+func TestDo_HonoursRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var times []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	newRequest := func() (*http.Request, error) { return http.NewRequest(http.MethodGet, server.URL, nil) }
+	policy := RetryPolicy{MaxRetries: 1, Backoff: 10 * time.Millisecond, RetryOn: []int{429}}
+	var waited time.Duration
+	resp, err := Do(context.Background(), server.Client(), newRequest, policy,
+		func(_ int, wait time.Duration, _ error) { waited = wait })
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %v, %v", resp, err)
+	}
+	if waited != time.Second {
+		t.Errorf("waited %v before the retry, want 1s from Retry-After", waited)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gap := times[1].Sub(times[0]); gap < 900*time.Millisecond {
+		t.Errorf("the retry came after %v", gap)
+	}
+}
+
+// A Retry-After that the deadline does not leave time for is not waited for:
+// the response is returned at once.
+func TestDo_RetryAfterBeyondTheDeadline(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	newRequest := func() (*http.Request, error) { return http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil) }
+	started := time.Now()
+	resp, err := Do(ctx, server.Client(), newRequest, RetryPolicy{MaxRetries: 3, RetryOn: []int{429}}, nil)
+	if err != nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("got %v, %v", resp, err)
+	}
+	if calls.Load() != 1 || time.Since(started) > time.Second {
+		t.Errorf("%d calls in %v: the wait was made", calls.Load(), time.Since(started))
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	for value, want := range map[string]time.Duration{
+		"3":                             3 * time.Second,
+		"0":                             0,
+		"Thu, 17 Dec 2026 10:00:20 GMT": 20 * time.Second,
+		"Thu, 17 Dec 2026 09:00:00 GMT": 0,
+	} {
+		got, ok := retryAfter(http.Header{"Retry-After": {value}}, now)
+		if !ok || got != want {
+			t.Errorf("Retry-After %q: got %v, %v; want %v", value, got, ok, want)
+		}
+	}
+	for _, value := range []string{"", "-1", "soon"} {
+		if _, ok := retryAfter(http.Header{"Retry-After": {value}}, now); ok {
+			t.Errorf("Retry-After %q was read", value)
+		}
 	}
 }

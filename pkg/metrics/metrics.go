@@ -69,6 +69,10 @@ var (
 		Name: "servicegraph_queue_dropped_total",
 		Help: "Events dropped by the queue in front of a node because it was full.",
 	}, []string{"node"})
+	modelTokens = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "servicegraph_openai_tokens_total",
+		Help: "Tokens an OpenAI-compatible service reported for the calls of a node, by type (input, output).",
+	}, []string{"node", "type"})
 	ensembleUnanswered = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "servicegraph_ensemble_unanswered_total",
 		Help: "Events an ensemble resolved without a result from a branch matched by arrival order (the branch may be out of step).",
@@ -84,7 +88,7 @@ func newRegistry() *prometheus.Registry {
 func init() {
 	Registry.MustRegister(EventsIn, EventsError, SinkDrops,
 		nodeEvents, nodeDuration, nodeInFlight, breakerState, breakerRejected, queueDepth, queueDropped,
-		ensembleUnanswered)
+		ensembleUnanswered, modelTokens)
 }
 
 // Handler serves the metrics in the Prometheus text format.
@@ -146,6 +150,30 @@ func (n *Node) BreakerRejected() {
 	if n != nil {
 		n.rejected.Inc()
 		n.failed.Inc()
+	}
+}
+
+// Tokens records the tokens a language model reported for the calls of one
+// node.
+type Tokens struct {
+	input, output prometheus.Counter
+}
+
+// ForTokens returns the token counters of the named node.
+func ForTokens(node string) *Tokens {
+	return &Tokens{input: modelTokens.WithLabelValues(node, "input"), output: modelTokens.WithLabelValues(node, "output")}
+}
+
+// Add counts the tokens of one call.
+func (t *Tokens) Add(input, output int64) {
+	if t == nil {
+		return
+	}
+	if input > 0 {
+		t.input.Add(float64(input))
+	}
+	if output > 0 {
+		t.output.Add(float64(output))
 	}
 }
 

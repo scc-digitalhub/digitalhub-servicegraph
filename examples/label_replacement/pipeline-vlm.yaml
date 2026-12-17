@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The detector of this example, then a vision model in place of the breed
+# classifier: every detected object is cut out and the model is asked, once
+# per object, which breed it is. Unlike the classifier, which knows only
+# breeds, the model is allowed to answer that an object is not a dog.
+#
+# Only the detector is needed (docker compose up -d object-detection), and an
+# OpenAI-compatible server with a vision model (Ollama by default). The graph
+# replies to its caller:
+#
+#   curl --data-binary @examples/label_replacement/dogs.jpg -H 'Content-Type: image/jpeg' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 300
+
+flow:
+  type: "sequence"
+  name: "breeds-by-vlm"
+  nodes:
+    # The detector answers with JSON: keep the picture for the crops.
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    - type: "service"
+      name: "object-detection"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${DETECTOR_HOST:-localhost}:8081/detect"
+          headers:
+            Content-Type: "image/jpeg"
+          forward_headers: []
+          output_expr: 'body.detections'
+
+    - type: "service"
+      name: "keep-detections"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            detections: 'body'
+
+    # One picture per detection, no larger than the model uses. A picture
+    # without detections gives an empty list, and the foreach then nothing.
+    - type: "service"
+      name: "crop"
+      config:
+        kind: "media"
+        spec:
+          input: 'parts.image'
+          ops:
+            - crop:
+                boxes: 'body.map(d, d.box)'
+            - resize: {width: 448, height: 448, mode: "fit"}
+          output_part: "crops"
+
+    - type: "foreach"
+      name: "per-object"
+      config:
+        spec:
+          items: 'parts.crops'
+      nodes:
+        - type: "service"
+          name: "breed"
+          config:
+            kind: "openai"
+            spec:
+              base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+              api_key: "${OPENAI_API_KEY:-}"
+              model: "${VISION_MODEL:-gemma3}"
+              timeout: 120
+              num_instances: 2
+              params:
+                max_tokens: 20
+                temperature: 0
+              messages:
+                - role: "user"
+                  content:
+                    - text: "What breed is this dog? Answer with the name of the breed only. If it is not a dog, answer: not a dog."
+                    - expr: 'body'
+              output: "text"
+
+    # The answers come back in the order of the crops: put each on its
+    # detection.
+    - type: "service"
+      name: "relabel"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            {"detections": zip(parts.detections, body).map(p,
+              merge(p[0], {"breed": p[1].trim()}))}

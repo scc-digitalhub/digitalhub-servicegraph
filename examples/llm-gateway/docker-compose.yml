@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ollama serves the model that checks the requests and the one that answers
+# them (the same by default). Not needed when Ollama already runs on this
+# machine.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  # Downloads the model into the Ollama service once, then exits.
+  pull-model:
+    image: ollama/ollama:latest
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${CHAT_MODEL:-gemma3}"]
+    depends_on:
+      - ollama
+    restart: on-failure
+
+volumes:
+  ollama:

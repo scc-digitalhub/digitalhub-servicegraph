@@ -540,7 +540,7 @@ Applies a specific service transformation (e.g., HTTP call, WebSocket message).
 - `type`: "service"
 - `name` (string): Optional node name
 - `config`:
-  - `kind` (string): Service type ("http", "websocket", "openinference", "transform", "media")
+  - `kind` (string): Service type ("http", "websocket", "openinference", "openai", "transform", "media")
   - `spec`: Service-specific configuration
 
 #### HTTP Service
@@ -560,7 +560,7 @@ Makes HTTP requests.
 - `output_expr` (string): Optional [expression](#expressions) over the service's response (its body, headers and status) that produces the body of the resulting event, as an alternative to `output_template`; applied to successful responses only
 - `max_retries` (int): Retries after a connection failure or a retryable status (default: 0)
 - `retry_on` ([]int): Response status codes that are retried (default: `[500, 502, 503, 504]`)
-- `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100)
+- `retry_backoff_ms` (int): Initial back-off between retries in ms; doubles each attempt, capped at 10 s (default: 100). A retried response with a `Retry-After` header (a 429 or a 503, typically) is retried no sooner than it says, within the same cap of 10 s; when that wait would end after the deadline of the event, the response is returned instead of waiting.
 - `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole response (default: 30)
 - `circuit_breaker`: Optional; stops calling a service that keeps failing. See [Circuit breaker](#circuit-breaker).
 
@@ -669,6 +669,114 @@ Failures are reported with a status that tells whose they are: 502 when the serv
           datatype: "FP32"
           shape: [1, 3, 224, 224]
 ```
+
+#### OpenAI Node
+Calls a service that speaks the OpenAI API: chat completion, embeddings and the other operations below, as served by vLLM, KubeAI, Ollama, llama.cpp, LiteLLM or a hosted provider. On DigitalHub, the `vllmserve-text`, `vllmserve-speech`, `vllmserve-pooling`, `kubeai-text` and `kubeai-speech` runtimes serve this API. The node builds the request of its operation from the event, sends pictures and audio in the form the API has for them, and reads the answer as the whole document, as its text, or as the JSON in its text.
+
+```yaml
+- type: "service"
+  name: "describe"
+  config:
+    kind: "openai"
+    spec:
+      base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+      api_key: "${OPENAI_API_KEY:-}"
+      model: "gemma3"
+      params:
+        max_tokens: 200
+        temperature: 0
+      messages:
+        - role: "system"
+          content: "You describe pictures for a search index, in one sentence."
+        - role: "user"
+          content:
+            - text: "What is in this picture?"
+            - expr: 'body'                    # the picture the event carries
+      output: "text"
+```
+
+**Spec Configuration:**
+- `base_url` (string): Address of the API up to and including its version, such as `https://api.openai.com/v1` or `http://vllm:8000/v1` (required). Query parameters in it are kept.
+- `operation` (string): What is called (default: `chat`). See the table below.
+- `path` (string): Path appended to `base_url` in place of that of the operation, for a server that serves it elsewhere.
+- `api_key` (string): Sent as `Authorization: Bearer <key>`; empty: not sent (local servers need none). Write it as an [environment variable](#environment-variable-interpolation), `"${OPENAI_API_KEY:-}"`: a placeholder whose variable is not set is refused at start-up rather than sent as the key. The key is not logged, not recorded in traces, and not part of error messages.
+- `model` (string): The model to call: the `model` field of every request, whatever an `input_expr` gives.
+- `params` (map): Fields of the request, under the names the API gives them (`temperature`, `max_tokens`, `response_format`, `tools`, `dimensions`, ...), sent as they are. The node does not check them: a parameter only one server knows works, and a misspelled one is refused by the server.
+- `param_exprs` (map): Fields of the request computed from the event: a field name and an [expression](#expressions), such as `input: 'body.texts'`.
+- `messages` ([]): The messages of a chat request, written as text and expressions (see below). `chat` only.
+- `input_expr` (string): Expression giving the whole request as a map, such as the request of a caller (`'body'`). The fields above are then added to it (see below).
+- `image_detail` (string): `auto`, `low` or `high`: the `detail` of the image parts the node builds. Omitted: not sent.
+- `max_media_items` (int): Largest number of pictures and audio items in one request (default 16). More makes the event fail (422).
+- `output` (string): What the result is: `response` (default), `text` or `json`. See below.
+- `output_expr` (string): Expression over the result that produces the content of the resulting event.
+- `output_part` (string): Store the result as the [named part](#images-audio-and-tensors) of this name and leave the content of the event as it is (a caption next to the frame it describes).
+- `headers` (map[string]string): Headers of every request (`OpenAI-Organization`, the `api-key` of an Azure deployment). They override the others, `Authorization` included.
+- `query` (map[string]string): Query parameters of every request (`api-version`).
+- `forward_headers` ([]string): Headers of the original request passed to the service. **Omitted: none**, unlike the HTTP node: a model provider should not receive the caller's credentials or cookies.
+- `num_instances` (int): Calls in parallel (default 1).
+- `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole answer (default 60). A model that is scaled to zero, or generates long answers on a CPU, needs more; keep the HTTP source's `process_timeout` above it.
+- `max_retries`, `retry_on`, `retry_backoff_ms`: As for the [HTTP Service](#http-service). `retry_on` defaults to `[429, 500, 502, 503, 504]`: a 429 is retried, after the time its `Retry-After` header asks for.
+- `circuit_breaker`: See [Circuit breaker](#circuit-breaker). A 429 does not count as a failure: the service is working.
+
+| `operation` | Path | Requires | `output: text` is |
+|---|---|---|---|
+| `chat` | `/chat/completions` | `model`, `messages` | `choices[0].message.content` |
+| `completion` | `/completions` | `model`, `prompt` | `choices[0].text` |
+| `embeddings` | `/embeddings` | `model`, `input` | — |
+| `moderation` | `/moderations` | `input` | — |
+| `rerank` | `/rerank` (vLLM, KubeAI; not an operation of OpenAI) | `model`, `query`, `documents` | — |
+| `image_generation` | `/images/generations` | `prompt` | — |
+
+At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` (the node reads the answer as one document), `messages` or `output: text` on an operation without them, and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called. Speech recognition and synthesis (`/audio/...`) are not operations of the node yet: they take uploads in `multipart/form-data`.
+
+**Messages.** An entry of `messages` is a message, or an expression that gives messages:
+
+```yaml
+messages:
+  - role: "system"
+    content: |
+      You answer questions about the documents of a public office.
+  - expr: 'body.history'                  # earlier turns: a message (a map) or a list of them
+  - role: "user"
+    content:
+      - text: "Answer from this page only."
+      - expr: 'parts.page'                # a picture
+      - expr: '"Question: " + body.question'
+```
+
+`content` is a string, or a list of entries with `text` (literal text) or `expr` (an expression). **Text is literal**: a prompt may contain braces, quotes and dollar signs, and is never searched for placeholders. What depends on the event is an expression. When every entry of a message gives text, the content is sent as one string, the entries joined by a line break, as some models take only a string; otherwise it is a list of content parts.
+
+**Pictures and audio.** The node sends what an expression gives by its type. This applies to the content of every message, whether it comes from `messages`, `param_exprs` or `input_expr`:
+
+| Value | Sent as |
+|---|---|
+| A string | A text part |
+| An image (a [part](#images-audio-and-tensors), or bytes that are a JPEG or a PNG) | An `image_url` part with a data URL (`data:image/jpeg;base64,...`), and `detail` when `image_detail` is set. A decoded video frame is encoded once, as a JPEG |
+| An audio buffer | An `input_audio` part, the audio wrapped in a WAV file |
+| Bytes that are a WAV or an MP3 file | An `input_audio` part, as they are |
+| A list (the crops of a picture, say) | Its elements, each converted, in order |
+| A map | Sent as it is: a content part written by hand, for what the node has no rule for (a picture by its address, the `video_url` part of vLLM) |
+| Anything else (a number, a tensor, `null`, other bytes) | An error of the event (422). Write `string(body.count)` for a number |
+
+Elsewhere in a request a picture, an audio buffer or bytes are base64 strings, and a tensor its JSON object, as in the result of any [expression](#results).
+
+**The request** is built in layers; a later one replaces a field an earlier one set: `input_expr`; `params`, for the fields the request does not have yet (so they are defaults under a caller's request); `param_exprs`; `messages`; `model`. Without `input_expr` the body of the event is sent only where an expression names it. A request from `input_expr` that asks for a stream (`"stream": true`) fails with 400: the graph answers an event with one document, which a client expecting a stream could not read.
+
+**The result**, by `output`:
+
+| `output` | Result | Content type |
+|---|---|---|
+| `response` | The response document as the service gave it | `application/json` |
+| `text` | The text of the answer (see the table above) | `text/plain` |
+| `json` | The JSON in the answer: the whole text when it is JSON, otherwise the first Markdown code fence in it that holds JSON (models put JSON in a fence, often with an explanation after it). An answer without JSON is an error with status 502: the service did not give what was asked. Ask for JSON with `response_format` in `params` | `application/json` |
+
+With `text` and `json`, an answer without text (the model called tools, or the content was filtered) is an error with status 502 naming its `finish_reason`; use `response` for a model given tools. `output_expr` is then evaluated over the result: `body` is the document, the text (a string, also when it looks like JSON) or the parsed JSON; `headers` and `status` are those of the response; `parts` and `origin` those of the event. Embeddings, one vector per input in order: `output_expr: 'body.data.map(d, d.embedding)'`. A generated picture: `output_expr: 'image(base64.decode(body.data[0].b64_json))'`.
+
+The result carries the headers of the response, and four of its own, when the document has them: `X-OpenAI-Model` (the model that answered), `X-OpenAI-Finish-Reason` (`stop`, `length`, `tool_calls`, ...), `X-OpenAI-Input-Tokens` and `X-OpenAI-Output-Tokens`. An answer cut at `max_tokens` is not an error; a [switch](#switch-node) can test `headers["x-openai-finish-reason"] == "length"`. The tokens are also counted in the `servicegraph_openai_tokens_total` [metric](#metrics), and calls are traced with the `gen_ai.*` attributes of the OpenTelemetry conventions.
+
+Failures: an expression that fails, or a value with no form in a message, 422; a caller's request that asks for a stream, 400; the service unreachable, 502, or no answer in time, 504; an answer with status ≥ 400, that status with the body of the service (the error object of the API, which the HTTP source returns to its caller unchanged); an answer that is not the JSON of the operation, or not what `output` asks for, 502.
+
+**Model output is data.** Where an answer decides a route, ask for a schema (`response_format` with `json_schema`), read it with `output: json`, and test fields with a closed set of values (`body.category == "billing"`), never free text. A small model answers a schema better when the field it reasons in comes before the one that decides. See the [examples](examples/README.md): `vision-chat`, `rag`, `llm-triage`, `llm-gateway`, and `pipeline-vlm.yaml` of `label_replacement`.
 
 #### WebSocket Service
 Sends WebSocket messages.
@@ -950,6 +1058,9 @@ Service Graph adds functions that return a modified copy of their argument, whic
 | `group_by(list, path)` | Map from the value found at `path` in each element to the list of elements having it |
 | `sum(list)`, `avg(list)` | Sum and average of a list of numbers. The sum of integers is an exact integer, and an error when it overflows; JSON numbers are doubles, so a sum over a JSON body is a double |
 | `zip(a, b)` | List of `[a[i], b[i]]` pairs; the lists must have the same length |
+| `data_url(value)` | `"data:<type>;base64,<data>"` of an image, of an audio buffer (as a WAV file) or of bytes whose type is read from their header (JPEG, PNG, WAV, MP3, FLAC, Ogg, MP4, WebM), for a service that takes media inside JSON. `data_url(bytes, "image/webp")` gives the type |
+| `wav(audio)` | The bytes of the WAV file of an audio buffer, for a service that takes a WAV file inside JSON (`base64.encode(wav(body))`) |
+| `cosine(a, b)` | Cosine similarity of two lists of numbers of the same length (embeddings, say); an error when one is all zeros |
 
 Example: replace the label of each `dog` detection with the breed a classifier found for it, keeping the other fields.
 
@@ -1572,7 +1683,7 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 
 ### Metrics
 
-`GET /metrics` on the health port serves the following metrics in the Prometheus text format, together with the standard Go runtime and process metrics. `node` is the node's `name` (or a generated one such as `http-2` for an unnamed node); `kind` is `http` or `openinference`.
+`GET /metrics` on the health port serves the following metrics in the Prometheus text format, together with the standard Go runtime and process metrics. `node` is the node's `name` (or a generated one such as `http-2` for an unnamed node); `kind` is `http`, `openinference` or `openai`.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -1586,6 +1697,7 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 | `servicegraph_ensemble_unanswered_total{ensemble,branch}` | counter | Events an ensemble resolved without the result of a branch matched by arrival order (see [Ensemble Node](#ensemble-node)): the branch was late, or it lost a result and is out of step. |
 | `servicegraph_circuit_breaker_state{node,kind}` | gauge | State of the node's [circuit breaker](#circuit-breaker): 0 closed, 1 open, 2 half-open. |
 | `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
+| `servicegraph_openai_tokens_total{node,type}` | counter | Tokens an [OpenAI node](#openai-node)'s service reported for its calls, by `type`: `input` or `output`. |
 | `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
 
 In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.
@@ -1597,8 +1709,8 @@ A subset is also available as JSON at `/debug/vars` (`servicegraph_events_in_tot
 Tracing uses [OpenTelemetry](https://opentelemetry.io/) and is configured with the standard environment variables; it is enabled when `OTEL_TRACES_EXPORTER` is set to something other than `none` (for `otlp`, `OTEL_EXPORTER_OTLP_ENDPOINT` must be set too). `OTEL_SERVICE_NAME` sets the service name (default `servicegraph`).
 
 - The HTTP source creates a span per request. In asynchronous mode the span continues the caller's trace (`traceparent` header) and ends when the event leaves the flow, delivered or failed.
-- HTTP and OpenInference nodes create a span per call; outgoing HTTP requests carry the trace context.
-- Request and response bodies are **not** recorded in spans. Set `TRACE_BODIES=true` to record text bodies (truncated to 8 KiB); be aware that they may contain personal or confidential data.
+- HTTP, OpenInference and OpenAI nodes create a span per call; outgoing HTTP requests carry the trace context. The span of an OpenAI node carries the operation, the model asked for and the one that answered, and the token counts (`gen_ai.*` attributes).
+- Request and response bodies are **not** recorded in spans. Set `TRACE_BODIES=true` to record text bodies (truncated to 8 KiB); be aware that they may contain personal or confidential data. For an OpenAI node that means the prompts, the pictures as base64 (as far as the limit goes) and the answers.
 
 ### Multi-output back-pressure
 
@@ -1709,6 +1821,10 @@ The [`examples/`](examples/) directory contains complete scenarios: services sta
 | [object_detection_workflow](examples/object_detection_workflow/) | HTTP request | Detect, crop and classify, with templates between steps |
 | [label_replacement](examples/label_replacement/) | HTTP request | The same, with predictions mapped back onto the boxes |
 | [detections_consensus](examples/detections_consensus/) | HTTP request | Two detectors and a consensus vote |
+| [vision-chat](examples/vision-chat/) | HTTP request; MJPEG stream | A vision model through the OpenAI API: questions about a picture, a stream watched under a JSON schema |
+| [rag](examples/rag/) | HTTP request | Retrieval-augmented generation: embeddings, a vector store and a chat model |
+| [llm-triage](examples/llm-triage/) | HTTP request | Routing on a model's answer under a JSON schema; routing by embedding similarity |
+| [llm-gateway](examples/llm-gateway/) | OpenAI chat request | A graph between an OpenAI client and a model: a check, the operator's instructions, refusals in the API's format |
 
 ## Security Policy
 

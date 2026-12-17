@@ -107,6 +107,7 @@ func environment(s scope) (*cel.Env, error) {
 		}
 		opts = append(opts, functions()...)
 		opts = append(opts, partFunctions()...)
+		opts = append(opts, mediaFunctions()...)
 		base, err := cel.NewEnv(opts...)
 		if err != nil {
 			envErr = err
@@ -191,6 +192,7 @@ func compile(source string, s scope, condition bool) (*Program, error) {
 	}
 	options = append(options, functionCosts()...)
 	options = append(options, cel.CostTrackerOptions(partFunctionCosts()...))
+	options = append(options, cel.CostTrackerOptions(mediaFunctionCosts()...))
 	program, err := env.Program(ast, options...)
 	if err != nil {
 		return nil, fmt.Errorf("invalid expression: %w", err)
@@ -297,6 +299,24 @@ func (p *Program) Eval(ctx context.Context, vars map[string]any) (any, error) {
 		return part, nil
 	}
 	native, err := toNative(out, remaining)
+	if err != nil {
+		return nil, &Error{Source: p.source, Err: err}
+	}
+	return native, nil
+}
+
+// EvalValue evaluates the program and returns its result as Go values, as
+// Eval does, except that typed parts are left as the streams.Part they are,
+// wherever they are in the result: an image inside a map or a list is an
+// image, not the base64 string a JSON result would hold. A list of parts is a
+// []any of parts. This is for a node that decides itself how to send each
+// kind of value.
+func (p *Program) EvalValue(ctx context.Context, vars map[string]any) (any, error) {
+	out, remaining, err := p.eval(ctx, vars)
+	if err != nil {
+		return nil, err
+	}
+	native, err := convertNative(out, remaining, true)
 	if err != nil {
 		return nil, &Error{Source: p.source, Err: err}
 	}

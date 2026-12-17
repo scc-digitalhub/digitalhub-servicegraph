@@ -94,3 +94,57 @@ test('a dropping queue is refused in a WebSocket graph that replies', () => {
   assert.deepEqual(dropping(graph('drop_oldest', true)), [])
   assert.deepEqual(dropping(graph('drop_oldest', false, 'http')), [])
 })
+
+// The OpenAI node: the designer refuses what the application refuses at
+// start-up (pkg/nodes/openaiclient/config.go), and accepts what it accepts.
+const openai = (spec) => ({
+  type: 'service',
+  config: { kind: 'openai', spec: { base_url: 'http://model:8000/v1', model: 'm', ...spec } },
+})
+const ask = [{ role: 'user', content: [{ text: 'What is this?' }, { expr: 'body' }] }]
+
+test('an openai node with messages, or with input_expr, is valid', () => {
+  assert.deepEqual(messages(openai({ messages: ask, output: 'text' })), [])
+  assert.deepEqual(messages(openai({ model: undefined, input_expr: 'body' })), [])
+  assert.deepEqual(messages(openai({ base_url: '${OPENAI_BASE_URL:-http://localhost:11434/v1}', messages: ask })), [])
+  assert.deepEqual(messages(openai({ operation: 'embeddings', param_exprs: { input: 'body.texts' } })), [])
+  assert.deepEqual(messages(openai({ messages: [{ expr: 'body.history' }] })), [])
+})
+
+test('an openai node is refused as the application refuses it', () => {
+  const cases = [
+    [{ base_url: undefined, messages: ask }, 'Base URL is required'],
+    [{ base_url: 'model:8000', messages: ask }, 'Base URL must be an http or https address'],
+    [{ operation: 'transcription', messages: ask }, 'Operation must be one of: chat, completion, embeddings, moderation, rerank, image_generation'],
+    [{}, 'Operation chat needs "messages": set it in messages'],
+    [{ model: undefined, messages: ask }, 'Operation chat needs "model": set it in model'],
+    [{ operation: 'embeddings' }, 'Operation embeddings needs "input": set it in params or param_exprs'],
+    [{ messages: ask, params: { model: 'x' } }, '"model" is set both as model and in params or param_exprs: set it in one'],
+    [{ messages: ask, params: { stream: true } }, '"stream" cannot be set: the node reads the answer as one document'],
+    [{ messages: ask, params: { seed: 1 }, param_exprs: { seed: '1' } }, '"seed" is in both params and param_exprs: set it in one'],
+    [{ operation: 'embeddings', params: { input: 'x' }, messages: ask }, 'Operation embeddings takes no messages'],
+    [{ operation: 'embeddings', params: { input: 'x' }, output: 'text' }, 'The answer of embeddings is not text: use output response'],
+    [{ messages: ask, output: 'yaml' }, 'Output must be one of: response, text, json'],
+    [{ messages: ask, path: 'chat' }, 'Path must start with /'],
+    [{ messages: [{ role: 'user' }] }, 'messages[0]: content is required'],
+    [{ messages: [{ role: 'user', content: 'hi', name: 'x' }] }, 'messages[0]: unknown key "name": a message has role and content, or expr'],
+    [{ messages: [{ role: 'user', content: [{ image: 'body' }] }] }, 'messages[0]: content[0]: unknown key "image": an entry has text or expr'],
+    [{ messages: ask, stream: true }, 'Unknown setting "stream" for a openai node'],
+  ]
+  for (const [spec, message] of cases) {
+    assert.ok(messages(openai(spec)).includes(message), `${JSON.stringify(spec)}: ${JSON.stringify(messages(openai(spec)))}`)
+  }
+})
+
+test('a key written in the graph is a warning, not an error', () => {
+  const graph = (apiKey) => ({
+    input: { kind: 'http', spec: { port: 8080 } },
+    flow: { ...openai({ messages: ask, api_key: apiKey }), name: 'ask' },
+  })
+  const warnings = (g) => validateGraph(g).filter(e => e.severity === 'warning').map(e => e.message)
+  assert.deepEqual(validateGraph(graph('sk-literal')).filter(e => e.severity === 'error'), [])
+  assert.equal(warnings(graph('sk-literal')).length, 1)
+  assert.match(warnings(graph('sk-literal'))[0], /written in the graph/)
+  assert.deepEqual(warnings(graph('${OPENAI_API_KEY}')), [])
+  assert.deepEqual(warnings(graph(undefined)), [])
+})

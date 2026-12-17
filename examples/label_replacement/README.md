@@ -71,6 +71,29 @@ The services receive and return the same data with either file.
 
 The detections, their boxes and the breed labels are the same as with `pipeline.yaml`. The classification scores differ in the third decimal: the crops are cut from the picture as the Go JPEG decoder reads it, which differs from Pillow's reading by less than one level out of 255 per pixel value on average. The `image-cropper` container may be left out (`docker compose up object-detection dog-breed-classifier`).
 
+### A vision model instead of the classifier
+
+`pipeline-vlm.yaml` keeps the detector and replaces the breed classifier with a vision model, asked about every detected object in turn: the graph cuts the objects out with a [media node](../../README.md#media-node) and calls the model once per crop in a [foreach node](../../README.md#foreach-node), through the [OpenAI node](../../README.md#openai-node). It replies to its caller, and needs only the detector and an OpenAI-compatible server with a vision model (by default Ollama on this machine with `gemma3`; see [vision-chat](../vision-chat/) for the variables):
+
+```sh
+docker compose up -d object-detection
+./servicegraph examples/label_replacement/pipeline-vlm.yaml
+curl --data-binary @examples/label_replacement/dogs.jpg -H 'Content-Type: image/jpeg' http://localhost:8080/
+```
+
+Run on 17 December 2026 (Ollama 0.20.4, `gemma3`, Apple M4 Pro), boxes left out; 7.8 seconds for the four objects:
+
+```json
+{"detections": [
+  {"label": "person", "score": 0.89, "breed": "Border Collie", "box": {...}},
+  {"label": "dog",    "score": 0.72, "breed": "Collie",        "box": {...}},
+  {"label": "dog",    "score": 0.55, "breed": "Pomeranian",    "box": {...}},
+  {"label": "cow",    "score": 0.53, "breed": "Border Collie", "box": {...}}
+]}
+```
+
+The prompt allows the model to answer "not a dog", but it does not for the person: the box of the person is large and holds one of the dogs, and the model names that dog. Filter on the detector's `label` before cropping (`boxes: 'body.filter(d, d.label == "dog").map(d, d.box)'`, with the same filter in `keep-detections`) to ask about dogs only.
+
 ## What to expect
 
 `curl` prints `ack`: the pipeline has an `output` section, so the request is acknowledged and the result goes to the terminal where Service Graph runs. A second or two later it prints the classifier's response (shortened here):

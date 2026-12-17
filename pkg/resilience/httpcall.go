@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -40,6 +42,10 @@ type Response struct {
 // attempt, because a request and its body cannot be sent twice. onRetry, if
 // not nil, is told about every retry before the wait.
 //
+// A retried response with a Retry-After header is retried no sooner than
+// the header says, within MaxBackoff; when that wait would end after the
+// deadline of ctx, the response is returned instead.
+//
 // It returns the last response, whatever its status, or the last error when
 // no response was received. Cancelling ctx stops the retries.
 func Do(ctx context.Context, client *http.Client, newRequest func() (*http.Request, error), policy RetryPolicy,
@@ -64,18 +70,48 @@ func Do(ctx context.Context, client *http.Client, newRequest func() (*http.Reque
 			return response, err
 		}
 		cause := err
+		wait := backoff
 		if cause == nil {
 			cause = fmt.Errorf("retryable status code: %d", response.StatusCode)
+			// The service says when to try again (429, 503): not sooner,
+			// within the cap. A wait that would outlast the deadline of the
+			// call is not made: the answer the service gave is returned.
+			if after, ok := retryAfter(response.Header, time.Now()); ok {
+				wait = min(max(wait, after), maxBackoff)
+				if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
+					return response, nil
+				}
+			}
 		}
 		if onRetry != nil {
-			onRetry(attempt, backoff, cause)
+			onRetry(attempt, wait, cause)
 		}
 		select {
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		case <-ctx.Done():
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+}
+
+// retryAfter reads the Retry-After header of a response: a number of
+// seconds, or an HTTP date. ok is false when there is none, or it cannot be
+// read.
+func retryAfter(header http.Header, now time.Time) (time.Duration, bool) {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return 0, false
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds < 0 {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return max(when.Sub(now), 0), true
+	}
+	return 0, false
 }
 
 // doOnce performs a single attempt and reads the whole response body.

@@ -321,28 +321,7 @@ func buildWAV(params map[string]any) (operation, error) {
 		if err != nil {
 			return nil, err
 		}
-		data, _ := audio.Bytes()
-		format := uint16(1) // integer PCM
-		if audio.IsFloat() {
-			format = 3 // IEEE float
-		}
-		sampleBytes := (audio.BitDepth() + 7) / 8
-		blockAlign := audio.Channels() * sampleBytes
-		out := make([]byte, 0, 44+len(data))
-		out = append(out, "RIFF"...)
-		out = binary.LittleEndian.AppendUint32(out, uint32(36+len(data)))
-		out = append(out, "WAVEfmt "...)
-		out = binary.LittleEndian.AppendUint32(out, 16)
-		out = binary.LittleEndian.AppendUint16(out, format)
-		out = binary.LittleEndian.AppendUint16(out, uint16(audio.Channels()))
-		out = binary.LittleEndian.AppendUint32(out, uint32(audio.SampleRate()))
-		out = binary.LittleEndian.AppendUint32(out, uint32(audio.SampleRate()*blockAlign))
-		out = binary.LittleEndian.AppendUint16(out, uint16(blockAlign))
-		out = binary.LittleEndian.AppendUint16(out, uint16(audio.BitDepth()))
-		out = append(out, "data"...)
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(data)))
-		out = append(out, data...)
-		return payload.NewRaw(out, "audio/wav"), nil
+		return payload.NewRaw(payload.WAV(audio), payload.ContentTypeWAV), nil
 	}, nil
 }
 

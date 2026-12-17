@@ -7,11 +7,11 @@ import { Box, Select, MenuItem, FormControl, InputLabel, Typography } from '@mui
 import {
   NumField, TextInput, CodeField, SelectField, Section, Hint, specSetter,
 } from './fields'
-import { HTTPForm, WSForm, OIForm, TransformForm, MediaForm } from './ServiceConfigForms'
+import { HTTPForm, WSForm, OIForm, OpenAIForm, TransformForm, MediaForm } from './ServiceConfigForms'
 import { NODE_KINDS, NODE_KIND_DEFAULTS, NODE_TYPE_DEFAULT_CONFIGS } from '../../store/graphStore'
 
 const NODE_TYPE_OPTIONS = [
-  { value: 'service',  desc: 'Calls a service or processes the event (HTTP, WebSocket, OpenInference, transform, media)' },
+  { value: 'service',  desc: 'Calls a service or processes the event (HTTP, WebSocket, OpenInference, OpenAI, transform, media)' },
   { value: 'sequence', desc: 'Runs child nodes one after another' },
   { value: 'ensemble', desc: 'Runs child nodes in parallel and merges their outputs' },
   { value: 'switch',   desc: 'Routes each event to the first child whose condition matches' },
@@ -22,6 +22,7 @@ const KIND_DESCRIPTIONS = {
   http:          'HTTP call',
   websocket:     'WebSocket session',
   openinference: 'Open Inference Protocol v2 model (Triton, KServe)',
+  openai:        'OpenAI-compatible API (vLLM, Ollama, KubeAI, hosted)',
   transform:     'Rewrite the event with expressions',
   media:         'Image and audio operations',
 }
@@ -207,6 +208,7 @@ function NodeConfigForm({ data, onChange, isNew = false, errors = [], ctx = {} }
         {kind === 'http'          && <HTTPForm      spec={spec} setSpec={setSpec} errors={errors} />}
         {kind === 'websocket'     && <WSForm        spec={spec} setSpec={setSpec} errors={errors} />}
         {kind === 'openinference' && <OIForm        spec={spec} setSpec={setSpec} errors={errors} />}
+        {kind === 'openai'        && <OpenAIForm    spec={spec} setSpec={setSpec} errors={errors} />}
         {kind === 'transform'     && <TransformForm spec={spec} setSpec={setSpec} errors={errors} />}
         {kind === 'media'         && <MediaForm     spec={spec} setSpec={setSpec} errors={errors} />}
       </>)}

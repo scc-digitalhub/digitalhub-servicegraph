@@ -5,7 +5,7 @@
 import { create } from 'zustand'
 
 // Available types based on the Go registries
-export const NODE_KINDS       = ['http', 'websocket', 'openinference', 'transform', 'media']
+export const NODE_KINDS       = ['http', 'websocket', 'openinference', 'openai', 'transform', 'media']
 export const SOURCE_KINDS     = ['http', 'websocket', 'mjpeg', 'rtsp']
 export const SINK_KINDS       = ['stdout', 'file', 'folder', 'ignore', 'webhook', 'websocket', 'mjpeg']
 export const ERROR_SINK_KINDS = ['errorlog', 'stdout', 'file', 'folder', 'ignore', 'webhook', 'websocket']
@@ -59,6 +59,10 @@ export const NODE_KIND_DEFAULTS = {
   http:          { url: '', method: 'POST' },
   websocket:     { url: '', msg_type: 1 },
   openinference: { address: '', model_name: '', input_tensor_spec: [], output_tensor_spec: [] },
+  openai:        {
+    base_url: '${OPENAI_BASE_URL:-http://localhost:11434/v1}', api_key: '${OPENAI_API_KEY:-}', model: '',
+    messages: [{ role: 'user', content: [{ expr: 'body' }] }], output: 'text',
+  },
   transform:     { expr: 'body' },
   media:         { ops: [] },
 }

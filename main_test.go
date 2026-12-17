@@ -30,7 +30,7 @@ func TestDocumentedKindsAreRegistered(t *testing.T) {
 			t.Errorf("sink kind %q is not registered: %v", kind, err)
 		}
 	}
-	for _, kind := range []string{"http", "websocket", "openinference", "transform", "media"} {
+	for _, kind := range []string{"http", "websocket", "openinference", "transform", "media", "openai"} {
 		if _, err := nodes.RegistrySingleton.GetConverter(kind); err != nil {
 			t.Errorf("node kind %q is not registered: %v", kind, err)
 		}

@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Route a message to a help desk queue with a language model.
+#
+# The model classifies the message under a JSON schema: a category from a
+# closed list, whether it is urgent, and a summary. The node parses the
+# answer as JSON (output: json) and fails the event if it is not; a switch
+# then routes on the category. The route depends on a field with a fixed set
+# of values, never on free text the model wrote.
+#
+#   curl -d '{"message": "I was charged twice this month."}' \
+#     -H 'Content-Type: application/json' http://localhost:8080/
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "triage"
+  nodes:
+    - type: "service"
+      name: "keep-message"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            message: 'body.message'
+
+    - type: "service"
+      name: "classify"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OPENAI_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OPENAI_API_KEY:-}"
+          model: "${CHAT_MODEL:-gemma3}"
+          timeout: 110
+          params:
+            temperature: 0
+            response_format:
+              type: "json_schema"
+              json_schema:
+                name: "triage"
+                strict: true
+                schema:
+                  type: "object"
+                  properties:
+                    category: {type: "string", enum: ["billing", "technical", "information"]}
+                    urgent: {type: "boolean"}
+                    summary: {type: "string"}
+                  required: ["category", "urgent", "summary"]
+                  additionalProperties: false
+          messages:
+            - role: "system"
+              content: |
+                You sort the messages a help desk receives.
+                billing: payments, invoices, refunds, prices.
+                technical: something does not work.
+                information: questions about the service, opening hours, how to do something.
+                A message is urgent when someone cannot work or loses money now.
+            - role: "user"
+              content:
+                - expr: 'body.message'
+          output: "json"
+
+    - type: "switch"
+      name: "route"
+      nodes:
+        - type: "service"
+          name: "on-call"
+          when: 'body.urgent'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "on-call", "message": parts.message})'
+        - type: "service"
+          name: "accounts"
+          when: 'body.category == "billing"'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "accounts", "message": parts.message})'
+        - type: "service"
+          name: "support"
+          when: 'body.category == "technical"'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "support", "message": parts.message})'
+        - type: "service"
+          name: "front-desk"            # no condition: the default branch
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "front-desk", "message": parts.message})'

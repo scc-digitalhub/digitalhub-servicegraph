@@ -19,7 +19,7 @@ import {
   NumField, TextInput, CodeField, SelectField, ListField, Section, Hint,
   RetryFields, BreakerFields, MappingField, fieldState,
 } from './fields'
-import { HTTP_METHODS } from '../../validate'
+import { HTTP_METHODS, OPENAI_OPERATIONS, OPENAI_OUTPUTS, isLiteralKey } from '../../validate'
 
 const DATATYPES = ['BOOL', 'INT8', 'UINT8', 'INT16', 'UINT16', 'INT32', 'UINT32',
                    'INT64', 'UINT64', 'FP16', 'FP32', 'FP64', 'BYTES']
@@ -298,6 +298,143 @@ export function OIForm({ spec, setSpec, errors }) {
 
     <Section title="Resilience" />
     <RetryFields spec={spec} setSpec={setSpec} errors={errors} />
+    <BreakerFields spec={spec} setSpec={setSpec} errors={errors} />
+  </>)
+}
+
+// ── OpenAI ──────────────────────────────────────────────────────────────────
+
+/**
+ * A setting edited as YAML: a list (messages) or a map (params). Text that
+ * does not parse, or is not of the expected shape, is kept as text, so that
+ * validation reports it.
+ */
+function YamlField({ label, value, onChange, shape, field, errors, placeholder, hint, rows = 4 }) {
+  const dump = (v) => {
+    if (typeof v === 'string') return v
+    if (v === undefined || v === null) return ''
+    if (shape === 'map' && Object.keys(v).length === 0) return ''
+    if (shape === 'list' && v.length === 0) return ''
+    return yaml.dump(v, { indent: 2, flowLevel: 3, lineWidth: 120 })
+  }
+  const [text, setText] = useState(dump(value))
+  const [parseError, setParseError] = useState(null)
+  const { error, helperText } = fieldState(errors, field)
+  return (
+    <TextField label={label} size="small" fullWidth multiline minRows={rows}
+      value={text} placeholder={placeholder}
+      error={!!parseError || error}
+      helperText={parseError || helperText || hint}
+      InputProps={{ sx: { fontFamily: '"Fira Code","Courier New",monospace', fontSize: '0.8rem' } }}
+      onChange={(e) => {
+        const t = e.target.value
+        setText(t)
+        try {
+          const parsed = yaml.load(t)
+          if (parsed === undefined || parsed === null) { setParseError(null); onChange(undefined); return }
+          const ok = shape === 'list' ? Array.isArray(parsed)
+            : (typeof parsed === 'object' && !Array.isArray(parsed))
+          if (!ok) { setParseError(shape === 'list' ? 'Write a YAML list' : 'Write a YAML map'); onChange(t); return }
+          setParseError(null)
+          onChange(parsed)
+        } catch (err) {
+          setParseError(`Invalid YAML: ${err.reason || err.message}`)
+          onChange(t)
+        }
+      }}
+      sx={{ mb: 2 }} />
+  )
+}
+
+export function OpenAIForm({ spec, setSpec, errors }) {
+  const operationName = spec.operation || 'chat'
+  const operation = OPENAI_OPERATIONS[operationName]
+  const kvError = (field) => errors.find(e => e.field === field)?.message
+  return (<>
+    <TextInput label="Base URL" required value={spec.base_url}
+      placeholder="https://api.openai.com/v1" field="base_url" errors={errors}
+      hint="Address of the API up to its version: http://vllm:8000/v1, http://localhost:11434/v1 (Ollama)"
+      onChange={(v) => setSpec('base_url', v)} />
+    <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 1 }}>
+      <SelectField label="Operation" value={operationName} field="operation" errors={errors}
+        options={Object.keys(OPENAI_OPERATIONS).map(o => ({ value: o }))}
+        onChange={(v) => setSpec('operation', v === 'chat' ? undefined : v)} />
+      <TextInput label="Model" value={spec.model} placeholder="gpt-4.1-mini" field="model" errors={errors}
+        hint="Sets the model of every request" onChange={(v) => setSpec('model', v)} />
+    </Box>
+    <TextInput label="API Key" value={spec.api_key} placeholder="${OPENAI_API_KEY}" field="api_key" errors={errors}
+      hint="Sent as Authorization: Bearer. Take it from the environment: ${OPENAI_API_KEY}. Blank: not sent."
+      onChange={(v) => setSpec('api_key', v)} />
+    {isLiteralKey(spec.api_key) && (
+      <Alert severity="warning" sx={{ mb: 2 }}>
+        The key is written in the graph, and will be in every copy of the file.
+        Write <code>{'${OPENAI_API_KEY}'}</code> and set the variable where the graph runs.
+      </Alert>
+    )}
+
+    {operation?.messages && (<>
+      <Section title="Messages" />
+      <YamlField label="Messages (YAML list)" shape="list" value={spec.messages} field="messages" errors={errors} rows={6}
+        placeholder={'- role: system\n  content: "You describe pictures in one sentence."\n- role: user\n  content:\n    - text: "What is in this picture?"\n    - expr: body'}
+        hint="role and content (literal text, or a list of text and expr entries), or expr giving messages. Pictures and audio an expression gives are sent as image and audio parts."
+        onChange={(v) => setSpec('messages', v)} />
+      <SelectField label="Image Detail" value={spec.image_detail ?? ''} field="image_detail" errors={errors}
+        options={[{ value: '', label: 'Not sent' }, { value: 'auto' }, { value: 'low' }, { value: 'high' }]}
+        onChange={(v) => setSpec('image_detail', v)} />
+    </>)}
+
+    <Section title="Request" />
+    <YamlField label="Params (YAML map)" shape="map" value={spec.params} field="params" errors={errors}
+      placeholder={'temperature: 0\nmax_tokens: 200'}
+      hint="Fields of the request, sent as they are, under the names of the API"
+      onChange={(v) => setSpec('params', v)} />
+    <KVEditor label="Param Expressions" value={spec.param_exprs || {}} keyPlaceholder="input"
+      valuePlaceholder="expression" error={kvError('param_exprs')}
+      hint="Fields of the request computed from the event"
+      onChange={(v) => setSpec('param_exprs', Object.keys(v).length ? v : undefined)} />
+    <CodeField label="Input Expression" value={spec.input_expr} field="input_expr" errors={errors}
+      placeholder="body" hint="Gives the whole request as a map (a caller's request); the settings above are added to it"
+      onChange={(v) => setSpec('input_expr', v)} />
+    <KVEditor label="Headers" value={spec.headers || {}} keyPlaceholder="OpenAI-Organization"
+      hint="Sent with every request; they override the others, Authorization included"
+      onChange={(v) => setSpec('headers', Object.keys(v).length ? v : undefined)} />
+    <KVEditor label="Query Params" value={spec.query || {}} keyPlaceholder="api-version"
+      onChange={(v) => setSpec('query', Object.keys(v).length ? v : undefined)} />
+    <ForwardHeadersField spec={spec} setSpec={setSpec} errors={errors} defaultNone />
+    <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 1 }}>
+      <TextInput label="Path" value={spec.path} placeholder="that of the operation" field="path" errors={errors}
+        hint="Replaces the path of the operation" onChange={(v) => setSpec('path', v)} />
+      <NumField label="Max Media Items" value={spec.max_media_items} placeholder="16"
+        field="max_media_items" errors={errors} hint="Pictures and audio per request"
+        onChange={(v) => setSpec('max_media_items', v)} />
+    </Box>
+
+    <Section title="Result" />
+    <SelectField label="Output" value={spec.output || 'response'} field="output" errors={errors}
+      options={OPENAI_OUTPUTS
+        .filter(o => o === 'response' || operation?.text)
+        .map(o => ({ value: o, label: { response: 'response — the document', text: 'text — the text of the answer', json: 'json — the JSON in the answer' }[o] }))}
+      onChange={(v) => setSpec('output', v === 'response' ? undefined : v)} />
+    <CodeField label="Output Expression" value={spec.output_expr} field="output_expr" errors={errors}
+      placeholder={operationName === 'embeddings' ? 'body.data.map(d, d.embedding)' : '{"answer": body}'}
+      hint="Over the result: body, the headers of the response (x-openai-*), parts and origin of the event"
+      onChange={(v) => setSpec('output_expr', v)} />
+    <TextInput label="Output Part" value={spec.output_part} placeholder="the content of the event"
+      field="output_part" errors={errors}
+      hint="Store the result as this named part and keep the content. Blank: the result becomes the content."
+      onChange={(v) => setSpec('output_part', v)} />
+    <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 1 }}>
+      <NumField label="Num Instances" value={spec.num_instances} placeholder="1"
+        field="num_instances" errors={errors} hint="Parallel calls"
+        onChange={(v) => setSpec('num_instances', v)} />
+      <NumField label="Timeout (s)" value={spec.timeout} placeholder="60"
+        field="timeout" errors={errors} hint="Per attempt. Default: 60 s"
+        onChange={(v) => setSpec('timeout', v)} />
+    </Box>
+
+    <Section title="Resilience" />
+    <RetryFields spec={spec} setSpec={setSpec} errors={errors} statusCodes />
+    <Hint>Default retry statuses: 429, 500, 502, 503, 504. A Retry-After header is honoured.</Hint>
     <BreakerFields spec={spec} setSpec={setSpec} errors={errors} />
   </>)
 }

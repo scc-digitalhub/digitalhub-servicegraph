@@ -15,8 +15,12 @@ Each folder is a complete scenario: one or more services started with Docker Com
 | [pipeline](pipeline/) | MJPEG video stream | Two Open Inference Protocol models chained over gRPC: face anonymization, then captioning; optional MJPEG output | Captions on the terminal, or a live anonymized stream |
 | [asr](asr/) | RTSP audio stream | Speech recognition (Whisper) on an audio stream | A growing transcription on the terminal |
 | [object_detection_workflow](object_detection_workflow/) | HTTP request (an image) | A three-step sequence with templates: detect objects, crop them, classify the crops | Breed predictions for each detected object, on the terminal |
-| [label_replacement](label_replacement/) | HTTP request (an image) | The same three steps, with the predictions mapped back onto the original boxes | Relabelled detections on the terminal and an annotated image |
+| [label_replacement](label_replacement/) | HTTP request (an image) | The same three steps, with the predictions mapped back onto the original boxes; a variant asks a vision model about each object instead | Relabelled detections on the terminal and an annotated image |
 | [detections_consensus](detections_consensus/) | HTTP request (an image) | Two detectors and a consensus step that keeps only the boxes both agree on; query parameters per node | The accepted detections, on the terminal |
+| [vision-chat](vision-chat/) | HTTP request (an image); MJPEG video stream | A vision model behind an OpenAI-compatible API: a question about a picture; a stream watched with answers under a JSON schema | The answer as the reply; one JSON answer per processed frame |
+| [rag](rag/) | HTTP request (JSON documents; a question) | Retrieval-augmented generation: embeddings, a vector store (Qdrant) and a chat model, in two graphs | `{"answer", "sources"}` as the reply |
+| [llm-triage](llm-triage/) | HTTP request (a message) | Classification under a JSON schema and a switch on the answer; the same with embeddings and cosine similarity | The message with its category and queue, as the reply |
+| [llm-gateway](llm-gateway/) | An OpenAI chat request | A graph between an OpenAI client and a model: a check by a small model, the operator's instructions and model imposed, a refusal in the API's format | A chat completion, as the reply |
 
 ## Prerequisites
 
@@ -27,6 +31,8 @@ Each folder is a complete scenario: one or more services started with Docker Com
 - `curl`, for the examples that take an HTTP request.
 
 The images install CPU-only builds of PyTorch, so no GPU is needed; they build on both amd64 and arm64 (Apple Silicon) machines.
+
+The examples with language and vision models (`vision-chat`, `rag`, `llm-triage`, `llm-gateway`) call any server of the OpenAI API. By default they use [Ollama](https://ollama.com) on this machine (`http://localhost:11434/v1`), with `gemma3` (3.3 GB, takes pictures) and, for embeddings, `all-minilm` (46 MB); each has a Compose file that runs Ollama in a container instead. They run on a CPU, slowly: a few seconds per answer on an Apple M4 Pro.
 
 ## Building Service Graph
 

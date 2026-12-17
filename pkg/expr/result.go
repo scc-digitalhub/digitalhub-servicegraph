@@ -96,9 +96,16 @@ func (b *budget) chargePart(part streams.Part) error {
 // toNative converts a CEL value to a Go value: nil, bool, int64, uint64,
 // float64, string, []byte, []any or map[string]any. Map keys become strings
 // (JSON has no other kind), timestamps RFC 3339 text and durations text such
-// as "1.5s"; an optional becomes its value, or nil when it has none. The
+// as "1.5s"; an optional becomes its value, or nil when it has none. A typed
+// part is what it is in a JSON result (see partValue.embedded). The
 // conversion is charged to b.
 func toNative(value ref.Val, b *budget) (any, error) {
+	return convertNative(value, b, false)
+}
+
+// convertNative is toNative; with keepParts, a typed part is returned as the
+// streams.Part it is, instead of its JSON form.
+func convertNative(value ref.Val, b *budget, keepParts bool) (any, error) {
 	switch v := value.(type) {
 	case nil:
 		return nil, b.charge(1)
@@ -124,12 +131,15 @@ func toNative(value ref.Val, b *budget) (any, error) {
 		if !v.HasValue() {
 			return nil, b.charge(1)
 		}
-		return toNative(v.GetValue(), b)
+		return convertNative(v.GetValue(), b, keepParts)
 	case *types.Err:
 		return nil, v
 	case partValue:
 		if err := b.chargePart(v.part); err != nil {
 			return nil, err
+		}
+		if keepParts {
+			return v.part, nil
 		}
 		return v.embedded()
 	case traits.Mapper:
@@ -147,7 +157,7 @@ func toNative(value ref.Val, b *budget) (any, error) {
 			if err := b.chargeBytes(len(name)); err != nil {
 				return nil, err
 			}
-			element, err := toNative(v.Get(key), b)
+			element, err := convertNative(v.Get(key), b, keepParts)
 			if err != nil {
 				return nil, err
 			}
@@ -161,7 +171,7 @@ func toNative(value ref.Val, b *budget) (any, error) {
 		out := make([]any, 0, sizeOf(v))
 		it := v.Iterator()
 		for it.HasNext() == types.True {
-			element, err := toNative(it.Next(), b)
+			element, err := convertNative(it.Next(), b, keepParts)
 			if err != nil {
 				return nil, err
 			}

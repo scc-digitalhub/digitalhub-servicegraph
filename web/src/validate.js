@@ -21,6 +21,17 @@ export const HTTP_METHODS   = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 
 export const MERGE_MODES    = ['concat', 'concat_template', 'expr']
 export const ERROR_POLICIES = ['fail_fast', 'partial']
 export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
+// The operations of the OpenAI node: the fields a request must have, whether
+// the answer has text (output: text or json) and whether it takes messages.
+export const OPENAI_OPERATIONS = {
+  chat:             { required: ['model', 'messages'], text: true, messages: true },
+  completion:       { required: ['model', 'prompt'], text: true },
+  embeddings:       { required: ['model', 'input'] },
+  moderation:       { required: ['input'] },
+  rerank:           { required: ['model', 'query', 'documents'] },
+  image_generation: { required: ['prompt'] },
+}
+export const OPENAI_OUTPUTS = ['response', 'text', 'json']
 export const MEDIA_OPS = [
   'decode', 'encode', 'crop', 'resize', 'color', 'blur', 'pixelate', 'draw_boxes',
   'to_tensor', 'from_tensor',
@@ -56,6 +67,10 @@ const SPEC_FIELDS = {
                     'input_tensor_spec', 'output_tensor_spec', 'timeout', 'protocol', 'max_retries',
                     'retry_backoff_ms', 'circuit_breaker', 'input_templates', 'output_template',
                     'input_exprs', 'output_expr'],
+    openai:        ['base_url', 'operation', 'path', 'api_key', 'model', 'params', 'param_exprs', 'messages',
+                    'input_expr', 'image_detail', 'max_media_items', 'output', 'output_expr', 'output_part',
+                    'headers', 'query', 'forward_headers', 'num_instances', 'timeout', 'max_retries',
+                    'retry_on', 'retry_backoff_ms', 'circuit_breaker'],
     transform:     ['expr', 'headers', 'parts', 'num_instances'],
     media:         ['input', 'ops', 'output_part', 'num_instances'],
     ensemble:      ['merge_mode', 'template', 'expr', 'on_error', 'join_timeout_ms', 'max_pending'],
@@ -324,6 +339,103 @@ function validateOINode(spec, errors) {
     errors.push({ field: 'output_expr', message: 'Set either output_template or output_expr, not both' })
 }
 
+const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/** The problem with one entry of the messages of an OpenAI node, or null. */
+function openAIMessageProblem(entry) {
+  if (!isMap(entry)) return 'a message is a map: role and content, or expr'
+  if ('expr' in entry) {
+    if (Object.keys(entry).length !== 1) return 'a message given by expr has no other key'
+    return isBlank(entry.expr) ? 'expr must be an expression' : null
+  }
+  const unknown = Object.keys(entry).find(k => k !== 'role' && k !== 'content')
+  if (unknown) return `unknown key "${unknown}": a message has role and content, or expr`
+  if (isBlank(entry.role)) return 'role is required'
+  const { content } = entry
+  if (typeof content === 'string') return null
+  if (content === undefined || content === null) return 'content is required'
+  if (!Array.isArray(content)) return 'content is a string or a list of entries with text or expr'
+  if (content.length === 0) return 'content is empty'
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i]
+    if (!isMap(part) || Object.keys(part).length !== 1) return `content[${i}]: an entry is a map with one key: text or expr`
+    const [key] = Object.keys(part)
+    if (key !== 'text' && key !== 'expr') return `content[${i}]: unknown key "${key}": an entry has text or expr`
+    if (typeof part[key] !== 'string') return `content[${i}]: ${key} must be a string`
+  }
+  return null
+}
+
+/** Whether an API key is written in the graph, rather than taken from the environment. */
+export const isLiteralKey = (v) => typeof v === 'string' && v.trim() !== '' && !isPlaceholder(v)
+
+function validateOpenAINode(spec, errors) {
+  checkRequired(errors, spec, 'base_url', 'Base URL')
+  if (isSet(spec.base_url) && !isPlaceholder(spec.base_url) && !/^https?:\/\/[^/]/.test(spec.base_url))
+    errors.push({ field: 'base_url', message: 'Base URL must be an http or https address' })
+  const operationName = spec.operation ?? 'chat'
+  const operation = OPENAI_OPERATIONS[operationName]
+  if (!operation)
+    errors.push({ field: 'operation', message: `Operation must be one of: ${Object.keys(OPENAI_OPERATIONS).join(', ')}` })
+  if (isSet(spec.path) && !String(spec.path).startsWith('/'))
+    errors.push({ field: 'path', message: 'Path must start with /' })
+  checkOneOf(errors, spec, 'output', OPENAI_OUTPUTS, 'Output')
+  if (operation && !operation.text && ['text', 'json'].includes(spec.output))
+    errors.push({ field: 'output', message: `The answer of ${operationName} is not text: use output response` })
+  checkOneOf(errors, spec, 'image_detail', ['auto', 'low', 'high'], 'Image detail')
+  checkInt(errors, spec, 'max_media_items', { min: 0, label: 'Max media items' })
+  checkInt(errors, spec, 'num_instances', { min: 0, label: 'Num instances' })
+  checkInt(errors, spec, 'timeout', { min: 0, label: 'Timeout' })
+  checkInt(errors, spec, 'max_retries', { min: 0, label: 'Max retries' })
+  checkInt(errors, spec, 'retry_backoff_ms', { min: 0, label: 'Retry backoff' })
+  checkStatusList(errors, spec, 'retry_on')
+  checkStringList(errors, spec, 'forward_headers')
+  checkBreaker(errors, spec)
+
+  const params = spec.params ?? {}
+  const exprs = spec.param_exprs ?? {}
+  if (!isMap(params)) errors.push({ field: 'params', message: 'Params must be a map' })
+  if (!isMap(exprs)) errors.push({ field: 'param_exprs', message: 'Param expressions must be a map' })
+  const inParams = (k) => isMap(params) && k in params
+  const inExprs = (k) => isMap(exprs) && k in exprs
+  if (isMap(exprs)) Object.entries(exprs).forEach(([k, v]) => {
+    if (isBlank(v)) errors.push({ field: 'param_exprs', message: `param_exprs.${k}: expression is required` })
+    if (inParams(k)) errors.push({ field: 'param_exprs', message: `"${k}" is in both params and param_exprs: set it in one` })
+  })
+  ;['stream', 'stream_options'].forEach((k) => {
+    if (inParams(k) || inExprs(k))
+      errors.push({ field: inParams(k) ? 'params' : 'param_exprs', message: `"${k}" cannot be set: the node reads the answer as one document` })
+  })
+  if (isSet(spec.model) && (inParams('model') || inExprs('model')))
+    errors.push({ field: 'model', message: '"model" is set both as model and in params or param_exprs: set it in one' })
+
+  const messages = spec.messages
+  const hasMessages = Array.isArray(messages) ? messages.length > 0 : isSet(messages)
+  if (hasMessages) {
+    if (!Array.isArray(messages)) errors.push({ field: 'messages', message: 'The messages must be a YAML list' })
+    else messages.forEach((m, i) => {
+      const problem = openAIMessageProblem(m)
+      if (problem) errors.push({ field: 'messages', message: `messages[${i}]: ${problem}` })
+    })
+    if (operation && !operation.messages)
+      errors.push({ field: 'messages', message: `Operation ${operationName} takes no messages` })
+    if (inParams('messages') || inExprs('messages'))
+      errors.push({ field: 'messages', message: '"messages" is set both as messages and in params or param_exprs: set it in one' })
+  }
+  // With input_expr the request, and its required fields, come with the event.
+  if (operation && isBlank(spec.input_expr)) {
+    operation.required.forEach((field) => {
+      const given = inParams(field) || inExprs(field) ||
+        (field === 'model' && isSet(spec.model)) || (field === 'messages' && hasMessages)
+      if (!given) {
+        const where = field === 'model' || field === 'messages' ? field : 'params or param_exprs'
+        errors.push({ field: field === 'model' || field === 'messages' ? field : 'params',
+          message: `Operation ${operationName} needs "${field}": set it in ${where}` })
+      }
+    })
+  }
+}
+
 function validateTransformNode(spec, errors) {
   const hasHeaders = spec.headers && Object.keys(spec.headers).length > 0
   const hasParts = spec.parts && Object.keys(spec.parts).length > 0
@@ -415,6 +527,7 @@ export function validateNode(data, ctx = {}) {
     if (kind === 'http')          validateHTTPNode(spec, errors)
     if (kind === 'websocket')     validateWSNode(spec, errors)
     if (kind === 'openinference') validateOINode(spec, errors)
+    if (kind === 'openai')        validateOpenAINode(spec, errors)
     if (kind === 'transform')     validateTransformNode(spec, errors)
     if (kind === 'media')         validateMediaNode(spec, errors)
     if (kind === 'media' && insideBranch && mediaDropsEvents(data))
@@ -560,6 +673,8 @@ export function validateGraph(graph) {
       names.add(node.name)
     }
     validateNode(node, { parentType, insideBranch }).forEach(e => err(path, e.message))
+    if (node.type === 'service' && node.config?.kind === 'openai' && isLiteralKey(node.config.spec?.api_key))
+      warn(path, `The API key of ${nodeLabel(node)} is written in the graph: take it from the environment, as "\${OPENAI_API_KEY}"`)
 
     const children = Array.isArray(node.nodes) ? node.nodes : []
     const label = nodeLabel(node)
