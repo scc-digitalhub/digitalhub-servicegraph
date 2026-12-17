@@ -98,6 +98,7 @@ level=WARN msg="Queue is full: events dropped" node=look overflow=drop_oldest dr
 
 - **Another server.** `OPENAI_BASE_URL=http://localhost:8000/v1 VISION_MODEL=Qwen/Qwen2.5-VL-7B-Instruct ./servicegraph examples/vision-chat/pipeline.yaml` for a vLLM server; on DigitalHub, the port-forwarded address of a `vllmserve-text` service and its `model_name`. Or change one node only: `describe.model=moondream`.
 - **A hosted provider.** `OPENAI_BASE_URL=https://api.openai.com/v1 OPENAI_API_KEY=... VISION_MODEL=gpt-4.1-mini`. The pictures then leave your machine.
+- **Stream the answer.** `./servicegraph examples/vision-chat/pipeline.yaml describe.stream=true describe.timeout=30`: the node reads the answer as a stream and assembles it, and `timeout` is then the silence allowed between two pieces, not the whole answer. The reply is the same. Run on 17 December 2026 with the question "Describe each dog in one sentence": a reply of 117 tokens in 3.9 s, the first piece after 2.3 s (`servicegraph_openai_first_token_seconds` on http://localhost:8090/metrics), most of it spent reading the picture.
 - **Less detail.** `image_detail: low` makes the OpenAI API read a picture at 512×512, for a fraction of the tokens. Servers that do not know the setting ignore it.
 
 ## Clean up

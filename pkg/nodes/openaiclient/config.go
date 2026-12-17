@@ -64,14 +64,16 @@ type operation struct {
 	// generated: the text is written by a model, and may hold the JSON a
 	// request asked for (output: json).
 	generated bool
+	// streams: the answer can be streamed (stream: true).
+	streams bool
 	// span is the gen_ai.operation.name of the OpenTelemetry conventions.
 	span string
 }
 
 // operations are the operations of the API this node calls.
 var operations = map[string]operation{
-	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, text: chatText, generated: true, span: "chat"},
-	"completion":       {path: "/completions", required: []string{"model", "prompt"}, text: completionText, generated: true, span: "text_completion"},
+	"chat":             {path: "/chat/completions", required: []string{"model", "messages"}, messages: true, text: chatText, generated: true, streams: true, span: "chat"},
+	"completion":       {path: "/completions", required: []string{"model", "prompt"}, text: completionText, generated: true, streams: true, span: "text_completion"},
 	"embeddings":       {path: "/embeddings", required: []string{"model", "input"}, span: "embeddings"},
 	"moderation":       {path: "/moderations", required: []string{"input"}, span: "moderation"},
 	"rerank":           {path: "/rerank", required: []string{"model", "query", "documents"}, span: "rerank"},
@@ -119,6 +121,10 @@ type Configuration struct {
 	// MaxMediaItems is the largest number of images and audio items in one
 	// request (default 16).
 	MaxMediaItems int `json:"max_media_items,omitempty"`
+	// Stream asks for the answer as a stream, which the node assembles into
+	// the document the service gives without one. Timeout is then the time
+	// allowed between two pieces of the answer. chat and completion only.
+	Stream bool `json:"stream,omitempty"`
 	// Output says what the result is: response (default), text or json.
 	Output string `json:"output,omitempty"`
 	// OutputExpr is an expression over the result that produces the content
@@ -223,6 +229,9 @@ func (conf *Configuration) check() error {
 	default:
 		return fmt.Errorf("output must be %q, %q or %q", outputResponse, outputText, outputJSON)
 	}
+	if conf.Stream && !op.streams {
+		return fmt.Errorf("stream: the answer of operation %q is not streamed; only chat and completion are", conf.Operation)
+	}
 	switch conf.ImageDetail {
 	case "", "auto", "low", "high":
 	default:
@@ -315,7 +324,7 @@ func (conf *Configuration) checkFields() error {
 		_, inParams := conf.Params[name]
 		_, inExprs := conf.ParamExprs[name]
 		if inParams || inExprs {
-			return fmt.Errorf("%q cannot be set: the node reads the answer as one document", name)
+			return fmt.Errorf("%q cannot be set in params or param_exprs: use the stream setting of the node", name)
 		}
 	}
 	for name := range conf.ParamExprs {

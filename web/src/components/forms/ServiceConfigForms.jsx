@@ -423,12 +423,18 @@ export function OpenAIForm({ spec, setSpec, errors }) {
       field="output_part" errors={errors}
       hint="Store the result as this named part and keep the content. Blank: the result becomes the content."
       onChange={(v) => setSpec('output_part', v)} />
+    {operation?.streams && (
+      <SelectField label="Stream" value={spec.stream === true ? 'yes' : 'no'} field="stream" errors={errors}
+        hint="Streamed, the answer is assembled into the same document; the timeout is then the silence allowed between two pieces"
+        options={[{ value: 'no', label: 'No — one document' }, { value: 'yes', label: 'Yes — streamed and assembled' }]}
+        onChange={(v) => setSpec('stream', v === 'yes' ? true : undefined)} />
+    )}
     <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 1 }}>
       <NumField label="Num Instances" value={spec.num_instances} placeholder="1"
         field="num_instances" errors={errors} hint="Parallel calls"
         onChange={(v) => setSpec('num_instances', v)} />
       <NumField label="Timeout (s)" value={spec.timeout} placeholder="60"
-        field="timeout" errors={errors} hint="Per attempt. Default: 60 s"
+        field="timeout" errors={errors} hint={spec.stream ? 'Between two pieces of the answer. Default: 60 s' : 'Per attempt. Default: 60 s'}
         onChange={(v) => setSpec('timeout', v)} />
     </Box>
 

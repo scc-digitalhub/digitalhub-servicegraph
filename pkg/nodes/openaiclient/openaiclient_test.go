@@ -730,7 +730,7 @@ func TestConfigurationErrors(t *testing.T) {
 		base + chat + "image_detail: max\n":                                                                   "image_detail",
 		base + chat + "max_media_items: -1\n":                                                                 "max_media_items",
 		base + chat + "path: chat\n":                                                                          `path must start with "/"`,
-		base + chat + "stream: true\n":                                                                        `unknown field "stream"`,
+		base + "operation: embeddings\nmodel: m\nparams: {input: x}\nstream: true\n":                          "only chat and completion",
 		base + chat + "output_expr: 'body.'\n":                                                                "invalid output_expr",
 		base + chat + "param_exprs: {user: 'body.'}\n":                                                        "invalid param_exprs.user",
 		base + "model: m\nmessages: [hello]\n":                                                                "messages[0]: a message is a map",

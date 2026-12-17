@@ -44,14 +44,17 @@ const Kind = "openai"
 // node calls the service for the events of one node of the graph. It is
 // shared by all the flows of the node.
 type node struct {
-	conf      *Configuration
-	name      string
-	client    *http.Client
-	transport *http.Transport
-	breaker   *resilience.Breaker
-	metrics   *metrics.Node
-	tokens    *metrics.Tokens
-	logger    *slog.Logger
+	conf   *Configuration
+	name   string
+	client *http.Client
+	// streamClient has no timeout of its own: a streamed answer is bounded
+	// by the time between its pieces (see sendStream).
+	streamClient *http.Client
+	transport    *http.Transport
+	breaker      *resilience.Breaker
+	metrics      *metrics.Node
+	tokens       *metrics.Tokens
+	logger       *slog.Logger
 }
 
 func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.Tokens) *node {
@@ -60,7 +63,8 @@ func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.
 	}
 	client, transport := createClient(conf.Timeout)
 	logger := slog.Default().With(slog.Group("node", slog.String("type", Kind), slog.String("name", name)))
-	n := &node{conf: conf, name: name, client: client, transport: transport, metrics: m, tokens: tokens, logger: logger}
+	n := &node{conf: conf, name: name, client: client, transport: transport, metrics: m, tokens: tokens, logger: logger,
+		streamClient: &http.Client{Transport: client.Transport}}
 	n.breaker = resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
 		m.BreakerState(int(state))
 		logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
@@ -177,33 +181,13 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 	}
 	headers := n.requestHeaders(msg, contentType)
 
-	policy := resilience.RetryPolicy{
-		MaxRetries: n.conf.MaxRetries,
-		Backoff:    time.Duration(n.conf.RetryBackoffMs) * time.Millisecond,
-		MaxBackoff: 10 * time.Second,
-		RetryOn:    n.conf.RetryOn,
-	}
-	newRequest := func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.conf.endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		for name, value := range headers {
-			req.Header.Set(name, value)
-		}
-		return req, nil
-	}
-	resp, err := resilience.Do(ctx, n.client, newRequest, policy, func(attempt int, wait time.Duration, cause error) {
-		n.logger.Warn("Call failed, retrying",
-			slog.String("url", n.conf.endpoint), slog.Int("attempt", attempt),
-			slog.Duration("backoff", wait), slog.String("error", redact(cause.Error(), n.conf.APIKey)))
-	})
+	resp, err := n.send(ctx, span, body, headers)
 	if err != nil {
-		// No response: reported as a gateway does (504 on a timeout, 502
-		// otherwise). The message of a transport error names the URL, never
-		// the key; it is redacted all the same.
+		// No answer, or a stream that broke: reported as a gateway does
+		// (see sendError). The message names the URL, never the key; it is
+		// redacted all the same.
 		return streams.NewErrorEventFrom(msg,
-			fmt.Errorf("node %q: %s", n.name, redact(err.Error(), n.conf.APIKey)), transportErrorStatus(err)), true, true
+			fmt.Errorf("node %q: %s", n.name, redact(err.Error(), n.conf.APIKey)), statusOf(err)), true, true
 	}
 
 	responseHeaders := make(map[string]string, len(resp.Header))
@@ -241,6 +225,42 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 		util.AddResponseToSpan(ctx, out.body, out.contentType)
 	}
 	return built, true, false
+}
+
+// send sends the request, with the retries of the node, and returns the
+// response with its body read. With stream, the body is the document
+// assembled from the stream (see sendStream). An error has the status of
+// its error event (see statusOf).
+func (n *node) send(ctx context.Context, span trace.Span, body []byte, headers map[string]string) (*resilience.Response, error) {
+	policy := resilience.RetryPolicy{
+		MaxRetries: n.conf.MaxRetries,
+		Backoff:    time.Duration(n.conf.RetryBackoffMs) * time.Millisecond,
+		MaxBackoff: 10 * time.Second,
+		RetryOn:    n.conf.RetryOn,
+	}
+	onRetry := func(attempt int, wait time.Duration, cause error) {
+		n.logger.Warn("Call failed, retrying",
+			slog.String("url", n.conf.endpoint), slog.Int("attempt", attempt),
+			slog.Duration("backoff", wait), slog.String("error", redact(cause.Error(), n.conf.APIKey)))
+	}
+	if n.conf.Stream {
+		return n.sendStream(ctx, span, body, headers, policy, onRetry)
+	}
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.conf.endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		return req, nil
+	}
+	resp, err := resilience.Do(ctx, n.client, newRequest, policy, onRetry)
+	if err != nil {
+		return nil, &statusError{status: transportErrorStatus(err), err: err}
+	}
+	return resp, nil
 }
 
 // requestHeaders returns the headers of the request for msg, in increasing

@@ -13,6 +13,10 @@ The responses of the servers the node is tested against, in the form each gives 
 | `chat-ollama.json` | Ollama 0.20.4, `gemma3` | Recorded on 17 December 2026 | A chat completion asked for JSON without `response_format`: the JSON is in a Markdown code fence, followed by an explanation |
 | `embeddings.json` | Ollama 0.20.4, `all-minilm` | Recorded on 17 December 2026 | Two embeddings of 384 dimensions; `usage` without output tokens |
 | `transcription-speaches.json` | Speaches (`latest-cpu` image of 17 December 2026), `Systran/faster-whisper-small` | Recorded on 17 December 2026, from `examples/voice-assistant/question.wav` | A transcription as JSON. With `response_format: text` the same server answers `text/plain; charset=utf-8`, and its speech is `audio/mp3` |
+| `chat-ollama-stream.txt`, `chat-ollama-nostream.json` | Ollama 0.20.4, `gemma3` | Recorded on 17 December 2026 | The same chat request (temperature 0, seed 7, 40 tokens), streamed with `include_usage` and not: the stream assembles into the document |
+| `completion-ollama-stream.txt`, `completion-ollama-nostream.json` | Ollama 0.20.4, `gemma3` | Recorded on 17 December 2026 | The same for a completion; every chunk carries a usage of zeros, the last the real one |
+| `chat-vllm-stream.txt`, `chat-vllm-reasoning.json` | vLLM | Written | A streamed answer of a reasoning model (`reasoning_content`), its usage in a chunk of its own, and the document vLLM gives without streaming |
+| `chat-openai-tools-stream.txt` | OpenAI API | Written | A tool call streamed with its arguments in pieces; `chat-openai-tools.json` is the same answer without streaming |
 | `chat-vllm.json` | vLLM | Written | A chat completion with the extra fields vLLM adds (`reasoning_content`, `stop_reason`, `kv_transfer_params`) |
 | `chat-openai-tools.json` | OpenAI API | Written | A chat completion that answers with a tool call and no text |
 | `completion.json` | vLLM | Written | A completion cut at `max_tokens` |

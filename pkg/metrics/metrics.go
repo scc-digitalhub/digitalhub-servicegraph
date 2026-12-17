@@ -73,6 +73,11 @@ var (
 		Name: "servicegraph_openai_tokens_total",
 		Help: "Tokens an OpenAI-compatible service reported for the calls of a node, by type (input, output).",
 	}, []string{"node", "type"})
+	modelFirstToken = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "servicegraph_openai_first_token_seconds",
+		Help:    "Time from sending a streamed request of an OpenAI node to the first piece of the answer.",
+		Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
+	}, []string{"node"})
 	ensembleUnanswered = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "servicegraph_ensemble_unanswered_total",
 		Help: "Events an ensemble resolved without a result from a branch matched by arrival order (the branch may be out of step).",
@@ -88,7 +93,7 @@ func newRegistry() *prometheus.Registry {
 func init() {
 	Registry.MustRegister(EventsIn, EventsError, SinkDrops,
 		nodeEvents, nodeDuration, nodeInFlight, breakerState, breakerRejected, queueDepth, queueDropped,
-		ensembleUnanswered, modelTokens)
+		ensembleUnanswered, modelTokens, modelFirstToken)
 }
 
 // Handler serves the metrics in the Prometheus text format.
@@ -157,11 +162,16 @@ func (n *Node) BreakerRejected() {
 // node.
 type Tokens struct {
 	input, output prometheus.Counter
+	firstToken    prometheus.Observer
 }
 
 // ForTokens returns the token counters of the named node.
 func ForTokens(node string) *Tokens {
-	return &Tokens{input: modelTokens.WithLabelValues(node, "input"), output: modelTokens.WithLabelValues(node, "output")}
+	return &Tokens{
+		input:      modelTokens.WithLabelValues(node, "input"),
+		output:     modelTokens.WithLabelValues(node, "output"),
+		firstToken: modelFirstToken.WithLabelValues(node),
+	}
 }
 
 // Add counts the tokens of one call.
@@ -174,6 +184,13 @@ func (t *Tokens) Add(input, output int64) {
 	}
 	if output > 0 {
 		t.output.Add(float64(output))
+	}
+}
+
+// FirstToken records the time a streamed answer took to begin.
+func (t *Tokens) FirstToken(d time.Duration) {
+	if t != nil {
+		t.firstToken.Observe(d.Seconds())
 	}
 }
 

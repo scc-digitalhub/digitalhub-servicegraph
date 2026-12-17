@@ -25,8 +25,8 @@ export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
 // the answer has text (output: text), whether that text is written by a model
 // and may hold JSON (output: json), and whether it takes messages.
 export const OPENAI_OPERATIONS = {
-  chat:             { required: ['model', 'messages'], text: true, json: true, messages: true },
-  completion:       { required: ['model', 'prompt'], text: true, json: true },
+  chat:             { required: ['model', 'messages'], text: true, json: true, messages: true, streams: true },
+  completion:       { required: ['model', 'prompt'], text: true, json: true, streams: true },
   embeddings:       { required: ['model', 'input'] },
   moderation:       { required: ['input'] },
   rerank:           { required: ['model', 'query', 'documents'] },
@@ -72,7 +72,7 @@ const SPEC_FIELDS = {
                     'retry_backoff_ms', 'circuit_breaker', 'input_templates', 'output_template',
                     'input_exprs', 'output_expr'],
     openai:        ['base_url', 'operation', 'path', 'api_key', 'model', 'params', 'param_exprs', 'messages',
-                    'input_expr', 'image_detail', 'max_media_items', 'output', 'output_expr', 'output_part',
+                    'input_expr', 'image_detail', 'max_media_items', 'stream', 'output', 'output_expr', 'output_part',
                     'headers', 'query', 'forward_headers', 'num_instances', 'timeout', 'max_retries',
                     'retry_on', 'retry_backoff_ms', 'circuit_breaker'],
     transform:     ['expr', 'headers', 'parts', 'num_instances'],
@@ -389,6 +389,10 @@ function validateOpenAINode(spec, errors) {
   else if (operation && !operation.json && spec.output === 'json')
     errors.push({ field: 'output', message: `The answer of ${operationName} is not written by a model: use output response or text` })
   checkOneOf(errors, spec, 'image_detail', ['auto', 'low', 'high'], 'Image detail')
+  if (spec.stream !== undefined && typeof spec.stream !== 'boolean')
+    errors.push({ field: 'stream', message: 'Stream must be true or false' })
+  else if (spec.stream === true && operation && !operation.streams)
+    errors.push({ field: 'stream', message: `The answer of ${operationName} is not streamed: only chat and completion are` })
   checkInt(errors, spec, 'max_media_items', { min: 0, label: 'Max media items' })
   checkInt(errors, spec, 'num_instances', { min: 0, label: 'Num instances' })
   checkInt(errors, spec, 'timeout', { min: 0, label: 'Timeout' })
@@ -410,7 +414,7 @@ function validateOpenAINode(spec, errors) {
   })
   ;['stream', 'stream_options'].forEach((k) => {
     if (inParams(k) || inExprs(k))
-      errors.push({ field: inParams(k) ? 'params' : 'param_exprs', message: `"${k}" cannot be set: the node reads the answer as one document` })
+      errors.push({ field: inParams(k) ? 'params' : 'param_exprs', message: `"${k}" cannot be set in params or param_exprs: use the stream setting of the node` })
   })
   if (isSet(spec.model) && (inParams('model') || inExprs('model')))
     errors.push({ field: 'model', message: '"model" is set both as model and in params or param_exprs: set it in one' })

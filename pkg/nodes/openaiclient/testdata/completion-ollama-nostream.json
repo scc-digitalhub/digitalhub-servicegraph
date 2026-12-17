@@ -1,0 +1,1 @@
+{"id":"cmpl-727","object":"text_completion","created":1797497423,"model":"gemma3","system_fingerprint":"fp_ollama","choices":[{"text":"The three primary colours are **red, yellow, and blue","index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":14,"completion_tokens":12,"total_tokens":26}}

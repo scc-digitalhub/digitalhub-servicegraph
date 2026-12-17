@@ -707,6 +707,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `input_expr` (string): Expression giving the whole request as a map, such as the request of a caller (`'body'`). The fields above are then added to it (see below).
 - `image_detail` (string): `auto`, `low` or `high`: the `detail` of the image parts the node builds. Omitted: not sent.
 - `max_media_items` (int): Largest number of pictures and audio items in one request (default 16). More makes the event fail (422).
+- `stream` (bool): Ask for the answer as a stream, and assemble it into the document the service gives without one (`chat` and `completion` only; default false). See "Streamed answers" below.
 - `output` (string): What the result is: `response` (default), `text` or `json`. See below.
 - `output_expr` (string): Expression over the result that produces the content of the resulting event.
 - `output_part` (string): Store the result as the [named part](#images-audio-and-tensors) of this name and leave the content of the event as it is (a caption next to the frame it describes).
@@ -714,8 +715,8 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `query` (map[string]string): Query parameters of every request (`api-version`).
 - `forward_headers` ([]string): Headers of the original request passed to the service. **Omitted: none**, unlike the HTTP node: a model provider should not receive the caller's credentials or cookies.
 - `num_instances` (int): Calls in parallel (default 1).
-- `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole answer (default 60). A model that is scaled to zero, or generates long answers on a CPU, needs more; keep the HTTP source's `process_timeout` above it.
-- `max_retries`, `retry_on`, `retry_backoff_ms`: As for the [HTTP Service](#http-service). `retry_on` defaults to `[429, 500, 502, 503, 504]`: a 429 is retried, after the time its `Retry-After` header asks for.
+- `timeout` (int): Time allowed for one attempt, in seconds: sending the request and reading the whole answer (default 60). With `stream`, the time allowed for the first piece of the answer and then between two pieces. A model that is scaled to zero, or generates long answers on a CPU, needs more; keep the HTTP source's `process_timeout` above it, as it bounds the whole call.
+- `max_retries`, `retry_on`, `retry_backoff_ms`: As for the [HTTP Service](#http-service). `retry_on` defaults to `[429, 500, 502, 503, 504]`: a 429 is retried, after the time its `Retry-After` header asks for. A stream that has begun is not retried.
 - `circuit_breaker`: See [Circuit breaker](#circuit-breaker). A 429 does not count as a failure: the service is working.
 
 | `operation` | Path | Requires | `output: text` is |
@@ -730,7 +731,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 | `translation` | `/audio/translations`, a multipart form | `model`, `file` | As for `transcription` |
 | `speech` | `/audio/speech` | `model`, `input`, `voice` | — (the answer is audio) |
 
-At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` (the node reads the answer as one document), `messages` or `output: text` on an operation without them, `output: json` on an operation whose text is not written by a model (only `chat` and `completion` have one), and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called.
+At start-up the node refuses a field set in two places (`model` and `params.model`, a name in both `params` and `param_exprs`), `stream` and `stream_options` in `params` or `param_exprs` (the `stream` setting of the node asks for a stream), `messages` or `output: text` on an operation without them, `output: json` on an operation whose text is not written by a model (only `chat` and `completion` have one), and an operation whose required fields are set nowhere. With `input_expr`, the required fields are checked when the event arrives: a request without them fails with 422 before the service is called.
 
 **Uploads.** `transcription` and `translation` send their request as a multipart form (`multipart/form-data`), field by field, in the order of their names:
 
@@ -792,7 +793,16 @@ messages:
 
 Elsewhere in a request a picture, an audio buffer or bytes are base64 strings, and a tensor its JSON object, as in the result of any [expression](#results).
 
-**The request** is built in layers; a later one replaces a field an earlier one set: `input_expr`; `params`, for the fields the request does not have yet (so they are defaults under a caller's request); `param_exprs`; `messages`; `model`. Without `input_expr` the body of the event is sent only where an expression names it. A request from `input_expr` that asks for a stream (`"stream": true`) fails with 400: the graph answers an event with one document, which a client expecting a stream could not read.
+**Streamed answers.** With `stream: true` the node sends `"stream": true` and `"stream_options": {"include_usage": true}`, reads the answer as it arrives (server-sent events), and builds the document the service would have given without streaming: the content, reasoning text and tool calls of every choice joined, the finish reason, the usage. Everything after that (`output`, `output_expr`, the headers, the metrics) is as without a stream. What streaming changes:
+
+- `timeout` bounds the silence of the service, not the whole answer: a long answer that keeps coming is not cut, and a model that stops sending is given up on after `timeout` seconds (504).
+- The time to the first piece of the answer is measured (`servicegraph_openai_first_token_seconds`), and marked on the span.
+- Retries apply until the service answers. A stream that breaks once it has begun is not retried: the event fails with 502, as it does for a stream that ends before its `[DONE]`, or reports an error.
+- A service that answers without a stream all the same (some servers ignore the request for one) is read as it is.
+
+The reply of the graph is still one document: streaming is how the node reads the answer, not how the graph returns it.
+
+**The request** is built in layers; a later one replaces a field an earlier one set: `input_expr`; `params`, for the fields the request does not have yet (so they are defaults under a caller's request); `param_exprs`; `messages`; `model`. Without `input_expr` the body of the event is sent only where an expression names it. A request from `input_expr` that asks for a stream (`"stream": true`) fails with 400, also when the node itself streams: the graph answers an event with one document, which a client expecting a stream could not read.
 
 **The result**, by `output`:
 
@@ -806,7 +816,7 @@ With `text` and `json`, an answer without text (the model called tools, or the c
 
 The result carries the headers of the response, and four of its own, when the document has them: `X-OpenAI-Model` (the model that answered), `X-OpenAI-Finish-Reason` (`stop`, `length`, `tool_calls`, ...), `X-OpenAI-Input-Tokens` and `X-OpenAI-Output-Tokens`. An answer cut at `max_tokens` is not an error; a [switch](#switch-node) can test `headers["x-openai-finish-reason"] == "length"`. The tokens are also counted in the `servicegraph_openai_tokens_total` [metric](#metrics), and calls are traced with the `gen_ai.*` attributes of the OpenTelemetry conventions.
 
-Failures: an expression that fails, or a value with no form in a message, 422; a caller's request that asks for a stream, 400; the service unreachable, 502, or no answer in time, 504; an answer with status ≥ 400, that status with the body of the service (the error object of the API, which the HTTP source returns to its caller unchanged); an answer that is not the JSON of the operation, a `speech` answer that is not audio, or an answer that is not what `output` asks for, 502.
+Failures: an expression that fails, or a value with no form in a message, 422; a streamed answer that breaks, ends early or reports an error, 502, and a service silent for `timeout` while streaming, 504; a caller's request that asks for a stream, 400; the service unreachable, 502, or no answer in time, 504; an answer with status ≥ 400, that status with the body of the service (the error object of the API, which the HTTP source returns to its caller unchanged); an answer that is not the JSON of the operation, a `speech` answer that is not audio, or an answer that is not what `output` asks for, 502.
 
 **Model output is data.** Where an answer decides a route, ask for a schema (`response_format` with `json_schema`), read it with `output: json`, and test fields with a closed set of values (`body.category == "billing"`), never free text. A small model answers a schema better when the field it reasons in comes before the one that decides. See the [examples](examples/README.md): `vision-chat`, `rag`, `llm-triage`, `llm-gateway`, `voice-assistant`, `audio-chat`, `pipeline-vlm.yaml` of `label_replacement` and `pipeline_openai.yaml` of `asr`.
 
@@ -1730,6 +1740,7 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 | `servicegraph_circuit_breaker_state{node,kind}` | gauge | State of the node's [circuit breaker](#circuit-breaker): 0 closed, 1 open, 2 half-open. |
 | `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
 | `servicegraph_openai_tokens_total{node,type}` | counter | Tokens an [OpenAI node](#openai-node)'s service reported for its calls, by `type`: `input` or `output`. |
+| `servicegraph_openai_first_token_seconds{node}` | histogram | Time from sending a streamed request of an OpenAI node to the first piece of the answer. |
 | `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
 
 In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.
@@ -1741,7 +1752,7 @@ A subset is also available as JSON at `/debug/vars` (`servicegraph_events_in_tot
 Tracing uses [OpenTelemetry](https://opentelemetry.io/) and is configured with the standard environment variables; it is enabled when `OTEL_TRACES_EXPORTER` is set to something other than `none` (for `otlp`, `OTEL_EXPORTER_OTLP_ENDPOINT` must be set too). `OTEL_SERVICE_NAME` sets the service name (default `servicegraph`).
 
 - The HTTP source creates a span per request. In asynchronous mode the span continues the caller's trace (`traceparent` header) and ends when the event leaves the flow, delivered or failed.
-- HTTP, OpenInference and OpenAI nodes create a span per call; outgoing HTTP requests carry the trace context. The span of an OpenAI node carries the operation, the model asked for and the one that answered, and the token counts (`gen_ai.*` attributes).
+- HTTP, OpenInference and OpenAI nodes create a span per call; outgoing HTTP requests carry the trace context. The span of an OpenAI node carries the operation, the model asked for and the one that answered, and the token counts (`gen_ai.*` attributes); with `stream`, an event marks the first piece of the answer.
 - Request and response bodies are **not** recorded in spans. Set `TRACE_BODIES=true` to record text bodies (truncated to 8 KiB); be aware that they may contain personal or confidential data. For an OpenAI node that means the prompts, the pictures as base64 (as far as the limit goes) and the answers.
 
 ### Multi-output back-pressure

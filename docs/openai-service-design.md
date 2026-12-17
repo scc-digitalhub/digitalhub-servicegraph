@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # OpenAI-compatible service node: design
 
-- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phases 3 and 4 are not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
+- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phase 3 is implemented too: streamed answers assembled into one document; of the three servers only Ollama's streams are recorded. Phase 4 is not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
 - Scope: a new service type (`type: service`, `kind: openai`) that calls services speaking the OpenAI API (chat completion, embeddings, speech recognition, speech synthesis and the other operations of that API) with text, images and audio taken from the event. The transformation functions it needs, and the examples to add to the repository.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -120,7 +120,7 @@ The resulting event continues the incoming one: same ID, origin and named parts.
 | `input_expr` | string | Expression giving the whole request, as a map: the request of a caller passed on (`'body'`), or one built entirely in the expression. | — |
 | `image_detail` | string | `auto`, `low` or `high`: the `detail` of the image parts the node builds. | Not sent |
 | `max_media_items` | int | Largest number of images and audio items in one request. More is an error of the event (422). | 16 |
-| `stream` | bool | Ask the service to stream its answer, and assemble it. `chat` and `completion` only. See [Streaming](#6-streaming). Phase 3: until then the key is refused as unknown. | `false` |
+| `stream` | bool | Ask the service to stream its answer, and assemble it. `chat` and `completion` only. See [Streaming](#6-streaming). | `false` |
 | `output` | string | What the result is: `response`, `text` or `json`. See [Reading the response](#5-reading-the-response). | `response` |
 | `output_expr` | string | Expression over the result that produces the content of the resulting event. | — |
 | `output_part` | string | Store the result as the named part of this name and leave the content of the event as it is (as on the `media` node). | Result becomes the content |
@@ -281,6 +281,7 @@ With `stream: true` the node sends `"stream": true` and `"stream_options": {"inc
 - `timeout` bounds the wait for the next piece of the answer, not the whole answer: a slow model is told from a stuck one. The whole call is still bounded by the deadline of the event.
 - The time to the first piece is measured ([Observability](#9-observability)).
 - A stream that breaks after its first piece is not retried: the event fails with 502.
+- A caller that goes away ends the request to the service at once (tested: the service sees its request end), so a server that stops generating when its client disconnects does not finish an answer nobody reads. Whether a given server stops is not verified here.
 
 **A caller's request that asks for a stream.** With `input_expr: 'body'` the request is the caller's, and an OpenAI client may have set `stream: true`. The graph answers one event with one document, so the caller would get JSON where it expects a stream. Such an event fails with status 400 and a message that says so. The node never changes it into a request without a stream silently.
 
@@ -553,10 +554,24 @@ Where the implementation differs from the design:
 
 Done when a stream recorded from each of the three servers is assembled into the document the same server gives without streaming, and a stream cut short fails its event with 502.
 
-- [ ] Reader of server-sent events; assembly of content, tool calls, `finish_reason` and `usage`. (M)
-- [ ] `timeout` as the wait for the next piece; cancellation; no retry after the first piece. (S)
-- [ ] `servicegraph_openai_first_token_seconds`. (S)
-- [ ] A caller's request that asks for a stream still fails with 400 when the node itself streams: the reply is one document either way. (S)
+Implemented on 17 December 2026, not yet merged. The criterion is met for Ollama only: its streams are recorded, those of vLLM and the OpenAI API are written from their documentation (`testdata/README.md` says which). `go vet ./...`, the full suite with the race detector and the designer's tests pass.
+
+- [x] Reader of server-sent events (`readEvents`): data lines joined, comments and other fields ignored, `[DONE]` as the end. Assembly (`assembler`) of the content, reasoning text and other text a server streams in the delta, tool calls (id, type and name once, arguments in pieces), `finish_reason`, vLLM's `stop_reason`, logprobs and `usage`. (M)
+- [x] `timeout` as the wait for the response and then for the next piece; cancellation; no retry once the stream began (`resilience.DoStream`: the retries of `Do`, returning the response unread). (S)
+- [x] `servicegraph_openai_first_token_seconds`, and an event on the span. (S)
+- [x] A caller's request that asks for a stream still fails with 400 when the node itself streams. (S)
+- [x] Tests: the four streams of `testdata` against their documents; a stream of two seconds under a timeout of one; a silence longer than the timeout (504); a stream without `[DONE]`, a connection closed in an event, a piece that is not JSON, an error in the stream (502, one call only); a retry before the stream; a server that does not stream; a caller that goes away (the service sees the request end). (M)
+- [x] Designer: the setting, for `chat` and `completion`. README: "Streamed answers". (S)
+- [ ] Streams recorded from vLLM and the OpenAI API, in place of the written ones. (S)
+
+Run against Ollama 0.20.4 (`gemma3`), through the `vision-chat` graph with `describe.stream=true`: an answer of 117 tokens in 3.9 s, the first piece after 2.3 s, the usage reported through `include_usage`. The recorded chat stream (temperature 0, seed 7) assembles into the same text, finish reason and usage as the same request without a stream.
+
+Where the implementation differs from the design:
+
+- **No retry once the stream began**, rather than after its first piece: once the service has answered with a stream, a failure is not retried, even before any piece of the answer has come. Retrying a stream that began could repeat the cost of the prompt for nothing the caller sees.
+- **A service that answers without a stream** (a server that ignores the request for one) is read as a document, rather than refused.
+- **Ollama repeats a usage of zeros in every chunk of a completion**, and gives the real one in the last; the last usage of a stream is kept.
+- The first piece is marked by an event on the span; the design asked for the metric only.
 
 ### Phase 4 — By demand
 

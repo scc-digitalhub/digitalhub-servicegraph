@@ -109,6 +109,7 @@ test('an openai node with messages, or with input_expr, is valid', () => {
   assert.deepEqual(messages(openai({ base_url: '${OPENAI_BASE_URL:-http://localhost:11434/v1}', messages: ask })), [])
   assert.deepEqual(messages(openai({ operation: 'embeddings', param_exprs: { input: 'body.texts' } })), [])
   assert.deepEqual(messages(openai({ messages: [{ expr: 'body.history' }] })), [])
+  assert.deepEqual(messages(openai({ messages: ask, stream: true })), [])
   assert.deepEqual(messages(openai({ operation: 'transcription', param_exprs: { file: 'body' }, output: 'text' })), [])
   assert.deepEqual(messages(openai({ operation: 'speech', params: { voice: 'alloy' }, param_exprs: { input: 'body' } })), [])
 })
@@ -126,7 +127,7 @@ test('an openai node is refused as the application refuses it', () => {
     [{ model: undefined, messages: ask }, 'Operation chat needs "model": set it in model'],
     [{ operation: 'embeddings' }, 'Operation embeddings needs "input": set it in params or param_exprs'],
     [{ messages: ask, params: { model: 'x' } }, '"model" is set both as model and in params or param_exprs: set it in one'],
-    [{ messages: ask, params: { stream: true } }, '"stream" cannot be set: the node reads the answer as one document'],
+    [{ messages: ask, params: { stream: true } }, '"stream" cannot be set in params or param_exprs: use the stream setting of the node'],
     [{ messages: ask, params: { seed: 1 }, param_exprs: { seed: '1' } }, '"seed" is in both params and param_exprs: set it in one'],
     [{ operation: 'embeddings', params: { input: 'x' }, messages: ask }, 'Operation embeddings takes no messages'],
     [{ operation: 'embeddings', params: { input: 'x' }, output: 'text' }, 'The answer of embeddings is not text: use output response'],
@@ -135,7 +136,8 @@ test('an openai node is refused as the application refuses it', () => {
     [{ messages: [{ role: 'user' }] }, 'messages[0]: content is required'],
     [{ messages: [{ role: 'user', content: 'hi', name: 'x' }] }, 'messages[0]: unknown key "name": a message has role and content, or expr'],
     [{ messages: [{ role: 'user', content: [{ image: 'body' }] }] }, 'messages[0]: content[0]: unknown key "image": an entry has text or expr'],
-    [{ messages: ask, stream: true }, 'Unknown setting "stream" for a openai node'],
+    [{ operation: 'embeddings', params: { input: 'x' }, stream: true }, 'The answer of embeddings is not streamed: only chat and completion are'],
+    [{ messages: ask, stream: 'yes' }, 'Stream must be true or false'],
   ]
   for (const [spec, message] of cases) {
     assert.ok(messages(openai(spec)).includes(message), `${JSON.stringify(spec)}: ${JSON.stringify(messages(openai(spec)))}`)

@@ -90,6 +90,12 @@ func (conf *Configuration) buildRequest(ctx context.Context, ev streams.Event) (
 		}
 		return body, contentType, request, nil
 	}
+	if conf.Stream {
+		// The node asks for the stream, and for the usage at its end; the
+		// caller's request, if any, did not ask for one (see requestFields).
+		request["stream"] = true
+		request["stream_options"] = map[string]any{"include_usage": true}
+	}
 	ready, err := jsonReady(request)
 	if err != nil {
 		return nil, "", nil, err

@@ -70,28 +70,85 @@ func Do(ctx context.Context, client *http.Client, newRequest func() (*http.Reque
 			return response, err
 		}
 		cause := err
-		wait := backoff
+		var header http.Header
 		if cause == nil {
 			cause = fmt.Errorf("retryable status code: %d", response.StatusCode)
-			// The service says when to try again (429, 503): not sooner,
-			// within the cap. A wait that would outlast the deadline of the
-			// call is not made: the answer the service gave is returned.
-			if after, ok := retryAfter(response.Header, time.Now()); ok {
-				wait = min(max(wait, after), maxBackoff)
-				if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
-					return response, nil
-				}
-			}
+			header = response.Header
 		}
-		if onRetry != nil {
-			onRetry(attempt, wait, cause)
-		}
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
+		if !pause(ctx, attempt, backoff, maxBackoff, header, cause, onRetry) {
+			return response, nil
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+}
+
+// DoStream is Do for a response that is read as it arrives, such as a stream of
+// server-sent events: it retries as Do does, on failures and on the retried
+// statuses, and returns the first response it does not retry with its body
+// unread. The caller reads and closes it. Once a response is returned
+// nothing is retried: a failure while its body is read is the caller's to
+// report.
+func DoStream(ctx context.Context, client *http.Client, newRequest func() (*http.Request, error), policy RetryPolicy,
+	onRetry func(attempt int, backoff time.Duration, cause error)) (*http.Response, error) {
+	backoff := policy.Backoff
+	if backoff <= 0 {
+		backoff = 100 * time.Millisecond
+	}
+	maxBackoff := policy.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	for attempt := 1; ; attempt++ {
+		req, err := newRequest()
+		if err != nil {
+			return nil, err
+		}
+		response, err := client.Do(req)
+		retryable := err != nil || slices.Contains(policy.RetryOn, response.StatusCode)
+		if !retryable || attempt > policy.MaxRetries || ctx.Err() != nil {
+			return response, err
+		}
+		cause := err
+		var header http.Header
+		if cause == nil {
+			cause = fmt.Errorf("retryable status code: %d", response.StatusCode)
+			header = response.Header
+		}
+		if !pause(ctx, attempt, backoff, maxBackoff, header, cause, onRetry) {
+			return response, nil
+		}
+		// The answer of a retried attempt is not read.
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+		response.Body.Close()
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// pause waits before the next attempt of a call: the backoff, or longer when
+// the retried response says when to try again (Retry-After, on a 429 or a
+// 503), within maxBackoff. It returns false, without waiting, when that wait
+// would end after the deadline of ctx: the answer the service gave is then
+// the result. header is that of the retried response; nil after a failure
+// without one.
+func pause(ctx context.Context, attempt int, backoff, maxBackoff time.Duration, header http.Header, cause error,
+	onRetry func(attempt int, backoff time.Duration, cause error)) bool {
+	wait := backoff
+	if header != nil {
+		if after, ok := retryAfter(header, time.Now()); ok {
+			wait = min(max(wait, after), maxBackoff)
+			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
+				return false
+			}
+		}
+	}
+	if onRetry != nil {
+		onRetry(attempt, wait, cause)
+	}
+	select {
+	case <-time.After(wait):
+	case <-ctx.Done():
+	}
+	return true
 }
 
 // retryAfter reads the Retry-After header of a response: a number of
