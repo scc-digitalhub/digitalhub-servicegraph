@@ -9,14 +9,16 @@ SPDX-License-Identifier: Apache-2.0
 [`pipeline.yaml`](pipeline.yaml) is a graph between an OpenAI client and a model. The client is pointed at the graph as if it were the model; the graph decides what reaches the model, and with which instructions.
 
 ```
-client ──chat request──▶ keep-request ──▶ check (small model, JSON schema) ──▶ switch
-                                                                                 ├─ allow  ──▶ answer (the model) ──▶ client
-                                                                                 └─ refuse ──▶ a refusal, as a chat completion ──▶ client
+client ──chat request──▶ keep-request ──▶ stream? ── yes ──▶ refuse-stream (400, no model call) ──▶ client
+                                            └─ no ──▶ check (small model, JSON schema) ──▶ switch
+                                                        ├─ allow  ──▶ answer (the model) ──▶ client
+                                                        └─ refuse ──▶ a refusal, as a chat completion ──▶ client
 ```
 
 - **check**: a model reads the last user message and decides, under a JSON schema, whether the assistant may answer it (here: questions about a public library).
 - **answer**: the client's request is passed on (`input_expr: 'parts.request'`), with the operator's system message put first and the operator's model in place of the one the client named.
 - **refuse**: the reply is a chat completion written by the graph, so the client shows it like any answer.
+- **refuse-stream**: a request that asks for a stream is refused (400) first, before the check: the graph answers with one document, and a check of it would be paid for nothing. The node refuses such a request without calling its service.
 
 An error of the model reaches the client as the model gave it: the API's error object, with its status.
 
@@ -58,7 +60,7 @@ stream -> 400 node "answer": the request asks for a streamed answer, which this 
 
 - The first answer comes from the operator's system message (loans of four weeks, two renewals), which the client never sent.
 - The refusal names `gateway` as its model: the graph wrote it.
-- **Streaming is not supported.** The graph answers a request with one document, so a client that asks for a stream gets status 400 instead of a reply it cannot read. Clients must call without `stream=True`.
+- **Streaming is not supported.** The graph answers a request with one document, so a client that asks for a stream gets status 400 instead of a reply it cannot read, at once and without a model call (the `refuse-stream` branch; 24 ms when run again after the review of 17 December 2026). Clients must call without `stream=True`.
 - With a model name the server does not have (`./servicegraph examples/llm-gateway/pipeline.yaml answer.model=no-such-model`), the client gets the server's 404 and its error object: `{"error": {"message": "model 'no-such-model' not found", "type": "not_found_error", ...}}`.
 
 ## Writing the check

@@ -84,6 +84,44 @@ output: text
 	assert.Equal(t, "What colour is the sky?", svc.last(t).body["input"])
 }
 
+// A conversation passed to the Responses API: the text of an assistant turn
+// is output_text, that of the other roles input_text.
+func TestResponsesConversation(t *testing.T) {
+	svc := newService(t, 200, testdata(t, "responses-ollama.json"))
+	n := nodeFor(t, `
+base_url: `+svc.URL+`
+operation: responses
+model: m
+messages:
+  - expr: body.history
+  - role: user
+    content:
+      - text: "And now?"
+      - expr: parts.picture
+output: text
+`)
+	ev, err := streams.Derive(jsonEvent(t, `{}`)).WithBody([]byte(`{"history": [
+		{"role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+		{"role": "assistant", "content": ["Hello.", "How can I help?"]},
+		{"role": "assistant", "content": "One string stays one string."}]}`)).
+		WithHeaders(map[string]string{"Content-Type": "application/json"}).
+		AddPart("picture", payload.NewEncodedImage(sampleJPEG(t, 4, 4), "image/jpeg")).Build()
+	require.NoError(t, err)
+	result := n.process(ev)
+	require.Equal(t, 200, result.GetStatus(), string(result.GetBody()))
+	input := svc.last(t).body["input"].([]any)
+	require.Len(t, input, 4)
+	assert.Equal(t, []any{map[string]any{"type": "input_text", "text": "Hi"}}, input[0].(map[string]any)["content"])
+	assert.Equal(t, []any{
+		map[string]any{"type": "output_text", "text": "Hello."},
+		map[string]any{"type": "output_text", "text": "How can I help?"},
+	}, input[1].(map[string]any)["content"])
+	assert.Equal(t, "One string stays one string.", input[2].(map[string]any)["content"])
+	user := input[3].(map[string]any)["content"].([]any)
+	assert.Equal(t, map[string]any{"type": "input_text", "text": "And now?"}, user[0])
+	assert.Equal(t, "input_image", user[1].(map[string]any)["type"])
+}
+
 // Why an answer of the Responses API stopped: the reason of an incomplete
 // one, as the OpenAI API gives it; Ollama says completed for an answer cut
 // at max_output_tokens.
@@ -174,7 +212,11 @@ func TestTokenLimit(t *testing.T) {
 	refused := n.process(jsonEvent(t, `{}`))
 	assert.Equal(t, 429, refused.GetStatus())
 	assert.Equal(t, "30", refused.GetHeader("Retry-After"), "the first call expires 60 s after it ended")
-	assert.Contains(t, string(refused.GetBody()), "limit of 100 tokens per minute")
+	var refusal map[string]map[string]any
+	require.NoError(t, json.Unmarshal(refused.GetBody(), &refusal), "the error format of the API")
+	assert.Contains(t, refusal["error"]["message"], "limit of 100 tokens per minute")
+	assert.Equal(t, "rate_limit_exceeded", refusal["error"]["type"])
+	assert.Equal(t, "rate_limit_exceeded", refusal["error"]["code"])
 	assert.Equal(t, 2, svc.calls(), "a refused event does not call the service")
 	assert.Equal(t, before+1, limited(t, "limited"))
 

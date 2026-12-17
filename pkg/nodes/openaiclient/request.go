@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,8 @@ type requestBuilder struct {
 	vars map[string]any
 	// media counts the images and audio items of the request.
 	media int
+	// role is the role of the message whose content is being converted.
+	role string
 }
 
 // buildRequest returns the request for the event, encoded (as a JSON
@@ -287,6 +290,7 @@ func (b *requestBuilder) convertMessages(value any) ([]any, error) {
 		}
 		if content, ok := message["content"]; ok && content != nil {
 			if _, isText := content.(string); !isText {
+				b.role, _ = message["role"].(string)
 				parts, err := b.contentParts(content, nil)
 				if err != nil {
 					return nil, unprocessable("%s[%d].content: %v", name, i, err)
@@ -313,7 +317,7 @@ func (b *requestBuilder) convertMessages(value any) ([]any, error) {
 func (b *requestBuilder) contentParts(value any, parts []any) ([]any, error) {
 	switch v := value.(type) {
 	case string:
-		return append(parts, b.conf.op.parts.text(v)), nil
+		return append(parts, b.conf.op.parts.text(v, b.role)), nil
 	case map[string]any:
 		return append(parts, v), nil
 	case []any:
@@ -418,14 +422,15 @@ func (b *requestBuilder) audioPart(data []byte, contentType string, parts []any)
 type partStyle struct {
 	// anyAudio: audio of every format the node recognises is sent.
 	anyAudio bool
-	text     func(text string) map[string]any
-	image    func(url, detail string) map[string]any
-	audio    func(data []byte, contentType string) map[string]any
+	// text writes text in a message of the role.
+	text  func(text, role string) map[string]any
+	image func(url, detail string) map[string]any
+	audio func(data []byte, contentType string) map[string]any
 }
 
 // chatParts are the content parts of chat completion.
 var chatParts = partStyle{
-	text: func(text string) map[string]any { return map[string]any{"type": "text", "text": text} },
+	text: func(text, _ string) map[string]any { return map[string]any{"type": "text", "text": text} },
 	image: func(url, detail string) map[string]any {
 		imageURL := map[string]any{"url": url}
 		if detail != "" {
@@ -441,10 +446,16 @@ var chatParts = partStyle{
 
 // responsesParts are the content parts of the Responses API: input_text,
 // input_image with the URL itself, and input_audio with a data URL in
-// audio_url (as its reference describes it, read on 17 December 2026).
+// audio_url (as its reference describes it, read on 17 December 2026). The
+// text of an assistant turn is output_text: the API refuses input_text there.
 var responsesParts = partStyle{
 	anyAudio: true,
-	text:     func(text string) map[string]any { return map[string]any{"type": "input_text", "text": text} },
+	text: func(text, role string) map[string]any {
+		if role == "assistant" {
+			return map[string]any{"type": "output_text", "text": text}
+		}
+		return map[string]any{"type": "input_text", "text": text}
+	},
 	image: func(url, detail string) map[string]any {
 		part := map[string]any{"type": "input_image", "image_url": url}
 		if detail != "" {
@@ -552,6 +563,13 @@ func describe(value any) string {
 //
 // The field "file" of the operation must be a file.
 func (b *requestBuilder) formParts(request map[string]any) ([]util.FormPart, error) {
+	if slices.Contains(b.conf.op.required, "file") {
+		// A list would be sent as file[], with no field file.
+		switch request["file"].(type) {
+		case []any, *payload.List:
+			return nil, unprocessable("file must be one audio file, not a list")
+		}
+	}
 	names := make([]string, 0, len(request))
 	for name := range request {
 		names = append(names, name)

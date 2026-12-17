@@ -907,4 +907,12 @@ func TestAudioOperationsTakeAWAVFile(t *testing.T) {
 	out = run(t, `ops: [{resample: {rate: 16000}}]`, eventOf(t, []byte("RIFF\x00\x00\x00\x00WAVEjunk"), "audio/wav"))
 	assert.Equal(t, 422, out.GetStatus())
 	assert.Contains(t, string(out.GetBody()), "WAV")
+
+	// A WAV file that says 0 bits per sample is refused (422), not a crash
+	// of the node (500).
+	zero := payload.WAV(pcm)
+	binary.LittleEndian.PutUint16(zero[34:36], 0)
+	out = run(t, `ops: [{resample: {rate: 16000}}]`, eventOf(t, zero, "audio/wav"))
+	assert.Equal(t, 422, out.GetStatus())
+	assert.Contains(t, string(out.GetBody()), "0 bits per sample is not supported")
 }

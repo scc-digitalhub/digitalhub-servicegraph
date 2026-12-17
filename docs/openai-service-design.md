@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # OpenAI-compatible service node: design
 
-- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phase 3 is implemented too: streamed answers assembled into one document; of the three servers only Ollama's streams are recorded. Of phase 4, four items are implemented: the Responses API, WAV files in the media node, embeddings as a tensor, and a limit of tokens per minute; the others are not. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
+- Status: phases 1 and 2 are implemented (17 December 2026, not yet merged). Phase 1: the node with the JSON operations, the three functions, `Retry-After` in the retries, the designer, the README and five examples, run against Ollama. Phase 2: speech recognition, translation and synthesis, with multipart uploads; `asr/pipeline_openai.yaml` and `voice-assistant` run against Speaches, `audio-chat` written but not run. Phase 3 is implemented too: streamed answers assembled into one document; of the three servers only Ollama's streams are recorded. Of phase 4, four items are implemented: the Responses API, WAV files in the media node, embeddings as a tensor, and a limit of tokens per minute; the others are not. The findings of the [review](openai-service-review.md) are addressed (see [Review of 17 December 2026](#review-of-17-december-2026)). Still open: recordings from vLLM and the OpenAI API, runs against vLLM and a hosted provider, the `audio-chat` run, and the Compose files of the examples started as a whole. Written 17 December 2026. See [Tasks](#tasks) for what was built, what differs from this design, and what the runs showed.
 - Scope: a new service type (`type: service`, `kind: openai`) that calls services speaking the OpenAI API (chat completion, embeddings, speech recognition, speech synthesis and the other operations of that API) with text, images and audio taken from the event. The transformation functions it needs, and the examples to add to the repository.
 - Tasks: see [Roadmap](#roadmap) and [Tasks](#tasks) at the end.
 
@@ -306,7 +306,7 @@ With `stream: true` the node sends `"stream": true` and `"stream_options": {"inc
 ### 8. Security
 
 - **Nothing of the caller is forwarded by default.** `forward_headers` not specified means none. A model provider is the last place the caller's `Authorization` or cookies should go, and the node has a key of its own.
-- **The key.** `api_key` is written as `${VAR}` and comes from the environment. It is not logged, not recorded in a span, not part of an error message or of the description `--validate` prints. The `Authorization` header is not sent again after a redirect to another host (the Go client already drops it).
+- **The key.** `api_key` is written as `${VAR}` and comes from the environment. It is not logged, not recorded in a span, not part of an error message or of the description `--validate` prints. A redirect is followed only to the same scheme and host as `base_url`: one elsewhere is not followed, and the event fails with 502. Go's client drops `Authorization` on such a redirect, but it would send the other configured headers (an Azure `api-key`) and the body of the request again (found by the [review](openai-service-review.md), F3).
 - **Data leaves the cluster** when `base_url` is a hosted provider: prompts, pictures, audio. The graph is where this is decided, and where it can be reduced before the call (the `blur` of the `media` node on faces, as in `video-anonymization`).
 - **Bodies in traces.** `TRACE_BODIES=true` records prompts and answers, truncated. The existing warning applies with more weight here.
 - **Model output is data.** A graph does not execute what a model returns. Where the output decides a route, ask for a schema (`response_format` with `json_schema`), read it with `output: json`, and test fields with a closed set of values (`body.category == "billing"`). Text that reaches a prompt from outside (a transcript, the text in a picture, a retrieved document) can carry instructions for the model; the node does not and cannot filter it.
@@ -491,7 +491,7 @@ Phase 1 carries the three first-set examples that need no audio endpoint; phase 
 
 ## Tasks
 
-Tick an item when its change and its tests are merged. The checks of the hardening list apply: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...`.
+Tick an item when its change is implemented and its tests pass; the status line says what is merged. The checks of the hardening list apply: `go vet ./...` and `HEALTH_PORT=0 go test -race ./...`.
 
 ### Phase 1 — The node and the JSON operations
 
@@ -600,6 +600,26 @@ Where the implementation differs from the design:
 - **No `decode` operation for WAV.** The audio operations take a WAV file as audio, as the image operations take the bytes of a JPEG as an image: a `decode` before them would add nothing. `decode` stays an image operation; an `audio(bytes)` function, not in the design, gives the audio buffer of a WAV file to expressions.
 - **`tensor_name`** is a new setting: a tensor has a name, and the model input it goes to decides it.
 - **The token limit refuses**, and does not wait for the budget: a wait would hold workers and run into the deadline of the event.
+
+### Review of 17 December 2026
+
+The [review](openai-service-review.md) of the four phases found three defects, a gap in the tests, corrections to the documents and seven minor points. Done on 17 December 2026, not yet merged; `go vet ./...`, the full suite with the race detector and the designer's tests pass.
+
+- [x] **F1.** `DecodeWAV` checks the format before it computes the size of a frame: a WAV file that says 0 (or 12) bits per sample is refused (422 in a media node), not a division by zero recovered as a 500.
+- [x] **F2.** In a Responses request, the text of an `assistant` message is `output_text`; the other roles keep `input_text`. Tested with a user, assistant, user conversation.
+- [x] **F3.** Both clients of the node follow a redirect only to the same scheme and host; a redirect elsewhere is not followed (the configured headers and the body do not go there) and fails the event with 502. Tested with and without `stream`, and with a redirect on the same host, which is followed.
+- [x] **F4.** One table-driven test per conversion table of section 4, every row (`TestMessageContentTable`, for chat and the Responses API; `TestFormFieldTable`), as the JSON or the multipart parts the server receives. `contentParts` is now covered at 94 %, `formValue` at 92 %, `formParts` and `fileOf` fully.
+- [x] **F5.** The README's `output` table is one table again; `messages` is for `chat` and `responses`.
+- [x] **F6.** The tick rule says "implemented"; the agent-generation design says the multipart gap is closed for the OpenAI endpoints. The link to `agent-generation-design.md` resolves once that document is committed: it is untracked, and was not committed with this work.
+- [x] **N1.** Kept: `output: json` accepts any JSON value; the README says so, and that a schema in `response_format` is the way to ask for an object.
+- [x] **N2.** Error texts are cut at a character boundary.
+- [x] **N3.** A list as `file` fails the event (422) before the call, instead of being sent as `file[]`.
+- [x] **N4.** The refusal of the token limit is in the error format of the API (`type` and `code` `rate_limit_exceeded`).
+- [x] **N5.** A key shorter than 8 characters is not looked for in error texts.
+- [x] **N6.** Kept: refused events are counted only in `servicegraph_openai_limited_total`; the README's metrics table says so.
+- [x] **N7.** `llm-gateway` refuses a request for a stream before the check: a first `switch` sends it to an OpenAI node that refuses it without calling its service. Run against Ollama: 400 in 24 ms, no call of the check; allowed and refused requests as before.
+
+What remains of the "done when" criteria is listed in the review's [Open criteria](openai-service-review.md#open-criteria): recordings from vLLM and the OpenAI API, runs against vLLM and a hosted provider, the `audio-chat` run, and the examples' Compose files started as a whole.
 
 ## References
 

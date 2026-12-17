@@ -160,15 +160,19 @@ func DecodeWAV(data []byte) (*Audio, error) {
 			if channels == 0 || rate == 0 {
 				return nil, fmt.Errorf("the WAV file has no valid format (%d Hz, %d channels)", rate, channels)
 			}
-			frame := int(channels) * int((bits+7)/8)
+			// The format is checked before the size of a frame is computed
+			// from it: 0 bits would make it 0.
+			integer := format == wavFormatPCM && (bits == 8 || bits == 16 || bits == 24 || bits == 32)
+			float := format == wavFormatFloat && bits == 32
+			if !integer && !float {
+				return nil, fmt.Errorf("WAV audio of format %d with %d bits per sample is not supported (integer PCM of 8, 16, 24 or 32 bits, or 32-bit floats)", format, bits)
+			}
+			frame := int(channels) * int(bits/8)
 			samples := chunk[:len(chunk)-len(chunk)%frame]
-			switch {
-			case format == wavFormatPCM && (bits == 8 || bits == 16 || bits == 24 || bits == 32):
-				return NewPCM(samples, int(rate), int(bits), int(channels), "wav"), nil
-			case format == wavFormatFloat && bits == 32:
+			if float {
 				return NewFloatPCM(samples, int(rate), int(channels), "wav"), nil
 			}
-			return nil, fmt.Errorf("WAV audio of format %d with %d bits per sample is not supported (integer PCM of 8 to 32 bits, or 32-bit floats)", format, bits)
+			return NewPCM(samples, int(rate), int(bits), int(channels), "wav"), nil
 		}
 		// Chunks are padded to an even size.
 		next := 8 + int(size) + int(size%2)

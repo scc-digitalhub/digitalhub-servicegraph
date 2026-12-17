@@ -146,7 +146,7 @@ func TestTranscriptionOfFiles(t *testing.T) {
 	assert.Contains(t, string(result.GetBody()), "file must be audio")
 	result = nodeFor(t, spec).process(jsonEvent(t, `[[1]]`))
 	assert.Equal(t, 422, result.GetStatus())
-	assert.Contains(t, string(result.GetBody()), "a list inside a list")
+	assert.Contains(t, string(result.GetBody()), "file must be one audio file, not a list")
 }
 
 // Speech: a JSON request, audio as the result, as it is or as a named part.

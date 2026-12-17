@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/expr"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
@@ -391,12 +392,17 @@ func orUnknown(text string) string {
 	return text
 }
 
-// abbreviate shortens a text for an error message.
+// abbreviate shortens a text for an error message, to at most 200 bytes and
+// at the boundary of a character.
 func abbreviate(text string) string {
 	const limit = 200
 	text = strings.Join(strings.Fields(text), " ")
-	if len(text) > limit {
-		return text[:limit] + "..."
+	if len(text) <= limit {
+		return text
 	}
-	return text
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
 }

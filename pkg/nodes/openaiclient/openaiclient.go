@@ -73,7 +73,7 @@ func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.
 	client, transport := createClient(conf.Timeout)
 	logger := slog.Default().With(slog.Group("node", slog.String("type", Kind), slog.String("name", name)))
 	n := &node{conf: conf, name: name, client: client, transport: transport, metrics: m, tokens: tokens, logger: logger,
-		streamClient: &http.Client{Transport: client.Transport}, limit: newTokenLimit(conf.MaxTokensPerMinute)}
+		streamClient: &http.Client{Transport: client.Transport, CheckRedirect: sameHost}, limit: newTokenLimit(conf.MaxTokensPerMinute)}
 	n.breaker = resilience.NewBreaker(conf.CircuitBreaker, func(state resilience.State) {
 		m.BreakerState(int(state))
 		logger.Warn("Circuit breaker changed state", slog.String("state", state.String()))
@@ -88,8 +88,8 @@ func newNode(conf *Configuration, name string, m *metrics.Node, tokens *metrics.
 
 // createClient returns the HTTP client of a node and its transport. The
 // timeout bounds one attempt: sending the request and reading the whole
-// response. On a redirect to another host the client does not send the
-// Authorization header again.
+// response. A redirect is followed only to the same scheme and host (see
+// sameHost).
 func createClient(timeoutSeconds int) (*http.Client, *http.Transport) {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -100,9 +100,26 @@ func createClient(timeoutSeconds int) (*http.Client, *http.Transport) {
 		ExpectContinueTimeout: time.Second,
 	}
 	return &http.Client{
-		Transport: otelhttp.NewTransport(transport),
-		Timeout:   time.Duration(timeoutSeconds) * time.Second,
+		Transport:     otelhttp.NewTransport(transport),
+		Timeout:       time.Duration(timeoutSeconds) * time.Second,
+		CheckRedirect: sameHost,
 	}, transport
+}
+
+// sameHost is the redirect policy of the node: a redirect to another scheme
+// or host is not followed, and its response is the answer (the node reports
+// it as an error). Go's client drops Authorization on such a redirect, but
+// it would send the other headers, an api-key header of Azure among them,
+// and the body of the request (the prompt, the pictures) again.
+func sameHost(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	first := via[0].URL
+	if req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 // newFlow returns a running flow that calls the service for the events it
@@ -210,6 +227,11 @@ func (n *node) call(msg streams.Event) (result streams.Event, called, serviceFai
 	delete(responseHeaders, "Content-Length")
 	delete(responseHeaders, "Transfer-Encoding")
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// A redirect to another host, not followed (see sameHost).
+		return fail(badAnswer("the service redirected the request to %s, another host: not followed (set base_url to the address that answers)",
+			orUnknown(util.GetHeader(responseHeaders, "Location")))), true, false
+	}
 	if resp.StatusCode >= 400 {
 		// The error of the service, as it gave it: the error object of the
 		// API reaches the caller unchanged.
@@ -370,14 +392,20 @@ func (n *node) resultEvent(msg streams.Event, out result, responseHeaders map[st
 
 // refuse answers an event the limit of tokens does not let through: 429,
 // with the time to wait in Retry-After, which the HTTP source passes on to
-// its caller.
+// its caller, and a body in the error format of the API, which an OpenAI
+// client behind the graph reads.
 func (n *node) refuse(msg streams.Event, wait time.Duration) streams.Event {
 	seconds := int64(math.Ceil(wait.Seconds()))
 	if seconds < 1 {
 		seconds = 1
 	}
-	body, _ := json.Marshal(map[string]string{"error": fmt.Sprintf(
-		"node %q: the limit of %d tokens per minute is reached; try again in %d s", n.name, n.conf.MaxTokensPerMinute, seconds)})
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"message": fmt.Sprintf("node %q: the limit of %d tokens per minute is reached; try again in %d s",
+			n.name, n.conf.MaxTokensPerMinute, seconds),
+		"type":  "rate_limit_exceeded",
+		"param": nil,
+		"code":  "rate_limit_exceeded",
+	}})
 	refused, err := streams.Derive(msg).WithBody(body).
 		WithHeaders(map[string]string{"Content-Type": payload.ContentTypeJSON, "Retry-After": strconv.FormatInt(seconds, 10)}).
 		WithStatus(http.StatusTooManyRequests).Build()
@@ -387,9 +415,13 @@ func (n *node) refuse(msg streams.Event, wait time.Duration) streams.Event {
 	return refused
 }
 
+// minRedactedKey is the length below which a key is not looked for in a
+// text: a key of a few characters (a test value) would match ordinary words.
+const minRedactedKey = 8
+
 // redact removes the key from a text, should it appear in it.
 func redact(text, key string) string {
-	if key == "" {
+	if len(key) < minRedactedKey {
 		return text
 	}
 	return strings.ReplaceAll(text, key, "[api key]")

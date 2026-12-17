@@ -77,6 +77,9 @@ func TestDecodeWAV(t *testing.T) {
 		"a-law":         wavFile(6, 1, 8000, 8, false, nil, make([]byte, 4)),
 		"64-bit floats": wavFile(wavFormatFloat, 1, 8000, 64, false, nil, make([]byte, 8)),
 		"no channels":   wavFile(wavFormatPCM, 0, 8000, 16, false, nil, make([]byte, 4)),
+		"0 bits":        wavFile(wavFormatPCM, 1, 8000, 0, false, nil, make([]byte, 4)),
+		"12 bits":       wavFile(wavFormatPCM, 1, 8000, 12, false, nil, make([]byte, 4)),
+		"0-bit floats":  wavFile(wavFormatFloat, 2, 8000, 0, false, nil, make([]byte, 4)),
 	} {
 		if _, err := DecodeWAV(data); err == nil {
 			t.Errorf("%s: no error", name)

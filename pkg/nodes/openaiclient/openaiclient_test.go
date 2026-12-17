@@ -19,8 +19,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/metrics"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
@@ -765,4 +767,64 @@ func TestConfigurationErrors(t *testing.T) {
 	assert.Equal(t, defaultTimeout, conf.Timeout)
 	assert.Equal(t, []int{429, 500, 502, 503, 504}, conf.RetryOn)
 	assert.Equal(t, defaultMaxMediaItems, conf.MaxMediaItems)
+}
+
+// A redirect to another host is not followed: the configured headers (an
+// api-key) and the prompt are not sent there. A redirect on the same host
+// is followed.
+func TestRedirects(t *testing.T) {
+	var elsewhere atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, testdata(t, "chat-vllm.json"))
+	}))
+	defer other.Close()
+	var redirector *httptest.Server
+	redirector = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/away/chat/completions":
+			http.Redirect(w, r, other.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+		case "/moved/chat/completions":
+			http.Redirect(w, r, redirector.URL+"/v1/chat/completions", http.StatusPermanentRedirect)
+		case "/v1/chat/completions":
+			data, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(data), `"messages"`) || r.Header.Get("Api-Key") != "secret-key" {
+				http.Error(w, `{"error": {"message": "the body or the key did not follow"}}`, http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, testdata(t, "chat-vllm.json"))
+		}
+	}))
+	defer redirector.Close()
+	spec := "\nmodel: m\nheaders: {api-key: secret-key}\nmessages: [{role: user, content: hi}]\noutput: text\n"
+
+	for _, stream := range []string{"", "stream: true\n"} {
+		result := nodeFor(t, "base_url: "+redirector.URL+"/away"+spec+stream).process(jsonEvent(t, `{}`))
+		assert.Equal(t, 502, result.GetStatus(), stream)
+		assert.Contains(t, string(result.GetBody()), "redirected the request to "+other.URL)
+		assert.Equal(t, int32(0), elsewhere.Load(), "nothing was sent to the other host")
+	}
+
+	result := nodeFor(t, "base_url: "+redirector.URL+"/moved"+spec).process(jsonEvent(t, `{}`))
+	require.Equal(t, 200, result.GetStatus(), string(result.GetBody()))
+	assert.Equal(t, "Four dogs sit on the grass in front of a fence.", string(result.GetBody()))
+}
+
+// An error text is cut at the boundary of a character.
+func TestAbbreviateKeepsCharactersWhole(t *testing.T) {
+	text := strings.Repeat("a", 199) + "éé" + strings.Repeat("b", 50)
+	short := abbreviate(text)
+	assert.True(t, utf8.ValidString(short), "%q", short[190:])
+	assert.Equal(t, strings.Repeat("a", 199)+"...", short)
+	assert.Equal(t, "short text", abbreviate("short   text"))
+}
+
+// A key of a few characters is not looked for: it would replace ordinary
+// words.
+func TestRedact(t *testing.T) {
+	assert.Equal(t, "dial tcp: connection refused", redact("dial tcp: connection refused", "x"))
+	assert.Equal(t, "Bearer [api key] refused", redact("Bearer sk-0123456789 refused", "sk-0123456789"))
+	assert.Equal(t, "unchanged", redact("unchanged", ""))
 }

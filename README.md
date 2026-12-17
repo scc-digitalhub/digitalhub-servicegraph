@@ -703,7 +703,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `model` (string): The model to call: the `model` field of every request, whatever an `input_expr` gives.
 - `params` (map): Fields of the request, under the names the API gives them (`temperature`, `max_tokens`, `response_format`, `tools`, `dimensions`, ...), sent as they are. The node does not check them: a parameter only one server knows works, and a misspelled one is refused by the server.
 - `param_exprs` (map): Fields of the request computed from the event: a field name and an [expression](#expressions), such as `input: 'body.texts'`.
-- `messages` ([]): The messages of a chat request, written as text and expressions (see below). `chat` only.
+- `messages` ([]): The messages of a chat request, written as text and expressions (see below). `chat` and `responses` (as its `input`).
 - `input_expr` (string): Expression giving the whole request as a map, such as the request of a caller (`'body'`). The fields above are then added to it (see below).
 - `image_detail` (string): `auto`, `low` or `high`: the `detail` of the image parts the node builds. Omitted: not sent.
 - `max_media_items` (int): Largest number of pictures and audio items in one request (default 16). More makes the event fail (422).
@@ -712,7 +712,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `tensor_name` (string): The name of the tensor of `output: tensor` (default `embeddings`): name it like the input of the model that takes it.
 - `output_expr` (string): Expression over the result that produces the content of the resulting event.
 - `output_part` (string): Store the result as the [named part](#images-audio-and-tensors) of this name and leave the content of the event as it is (a caption next to the frame it describes).
-- `headers` (map[string]string): Headers of every request (`OpenAI-Organization`, the `api-key` of an Azure deployment). They override the others, `Authorization` included.
+- `headers` (map[string]string): Headers of every request (`OpenAI-Organization`, the `api-key` of an Azure deployment). They override the others, `Authorization` included. A redirect is followed only to the same scheme and host as `base_url`: a redirect elsewhere is not followed, so that these headers and the request (prompts, pictures, audio) do not go there, and the event fails with 502, naming where the service sent it.
 - `query` (map[string]string): Query parameters of every request (`api-version`).
 - `forward_headers` ([]string): Headers of the original request passed to the service. **Omitted: none**, unlike the HTTP node: a model provider should not receive the caller's credentials or cookies.
 - `num_instances` (int): Calls in parallel (default 1).
@@ -747,7 +747,7 @@ At start-up the node refuses a field set in two places (`model` and `params.mode
 | A list | The field repeated, as `name[]`: `timestamp_granularities: [word, segment]` |
 | A map | A text field holding its JSON |
 
-`file` must be a file: an audio buffer, the bytes of an upload (`param_exprs: {file: 'body'}`), or the WAV file of a [media node](#media-node)'s `wav` operation.
+`file` must be one file: an audio buffer, the bytes of an upload (`param_exprs: {file: 'body'}`), or the WAV file of a [media node](#media-node)'s `wav` operation. Text, or a list, fails the event (422) before the service is called.
 
 ```yaml
 - type: "service"
@@ -782,7 +782,7 @@ messages:
 
 `content` is a string, or a list of entries with `text` (literal text) or `expr` (an expression). **Text is literal**: a prompt may contain braces, quotes and dollar signs, and is never searched for placeholders. What depends on the event is an expression. When every entry of a message gives text, the content is sent as one string, the entries joined by a line break, as some models take only a string; otherwise it is a list of content parts.
 
-**The Responses API.** With `operation: responses` the messages are sent as the `input` of the request, and their content parts have the types of that API: `input_text`, `input_image` (the picture as a data URL in `image_url`) and `input_audio` (the audio as a data URL in `audio_url`; any audio file the node recognises, not only WAV and MP3). A system message can be given as `instructions` in `params`; `previous_response_id` and `store` are passed through as any other field. `input` may also be one string. Answers are not streamed (`stream` is for `chat` and `completion`). The finish reason of an answer is the `reason` of its `incomplete_details`, or else its `status`: Ollama reports an answer cut at `max_output_tokens` as `completed`, where the OpenAI API says `incomplete` with the reason `max_output_tokens`.
+**The Responses API.** With `operation: responses` the messages are sent as the `input` of the request, and their content parts have the types of that API: `input_text`, `input_image` (the picture as a data URL in `image_url`) and `input_audio` (the audio as a data URL in `audio_url`; any audio file the node recognises, not only WAV and MP3). The text of an `assistant` message (an earlier turn of a conversation) is `output_text`, as the API takes only that there; a content that is all text is sent as one string, for every role. A system message can be given as `instructions` in `params`; `previous_response_id` and `store` are passed through as any other field. `input` may also be one string. Answers are not streamed (`stream` is for `chat` and `completion`). The finish reason of an answer is the `reason` of its `incomplete_details`, or else its `status`: Ollama reports an answer cut at `max_output_tokens` as `completed`, where the OpenAI API says `incomplete` with the reason `max_output_tokens`.
 
 **Pictures and audio.** The node sends what an expression gives by its type. This applies to the content of every message, whether it comes from `messages`, `param_exprs` or `input_expr`. For `chat`:
 
@@ -807,7 +807,7 @@ Elsewhere in a request a picture, an audio buffer or bytes are base64 strings, a
 
 The reply of the graph is still one document: streaming is how the node reads the answer, not how the graph returns it.
 
-**Token limit.** With `max_tokens_per_minute`, the node counts the tokens its service reports (`usage`, input and output) for its calls of the last minute, across all its flows. While they reach the limit, an event is refused without calling the service: status 429, with a `Retry-After` header that says when enough tokens will have expired (the HTTP source returns it to its caller). The limit is checked before each call against the calls that ended: calls in flight together can go beyond it by their own tokens. A service that reports no usage cannot be limited; the node logs a warning once. Refused events are counted in `servicegraph_openai_limited_total`. On a stream, refused events are error events: a [queue](#node-queue) that drops, or a larger `frame_interval`, keeps them few.
+**Token limit.** With `max_tokens_per_minute`, the node counts the tokens its service reports (`usage`, input and output) for its calls of the last minute, across all its flows. While they reach the limit, an event is refused without calling the service: status 429, with a `Retry-After` header that says when enough tokens will have expired (the HTTP source returns it to its caller). The limit is checked before each call against the calls that ended: calls in flight together can go beyond it by their own tokens. A service that reports no usage cannot be limited; the node logs a warning once. The body of the refusal is in the error format of the API (`{"error": {"message": ..., "type": "rate_limit_exceeded", "code": "rate_limit_exceeded"}}`), so an OpenAI client behind the graph reads it as a rate limit. Refused events are counted in `servicegraph_openai_limited_total` only: they are not processed by the node, and are not in its `servicegraph_node_events_total`. On a stream, refused events are error events: a [queue](#node-queue) that drops, or a larger `frame_interval`, keeps them few.
 
 **The request** is built in layers; a later one replaces a field an earlier one set: `input_expr`; `params`, for the fields the request does not have yet (so they are defaults under a caller's request); `param_exprs`; `messages`; `model`. Without `input_expr` the body of the event is sent only where an expression names it. A request from `input_expr` that asks for a stream (`"stream": true`) fails with 400, also when the node itself streams: the graph answers an event with one document, which a client expecting a stream could not read.
 
@@ -817,8 +817,7 @@ The reply of the graph is still one document: streaming is how the node reads th
 |---|---|---|
 | `response` | The answer as the service gave it: the response document, the text of a transcription asked as text, the audio of `speech` | That of the answer |
 | `text` | The text of the answer (see the table above) | `text/plain` |
-| `json` | The JSON in the answer: the whole text when it is JSON, otherwise the first Markdown code fence in it that holds JSON (models put JSON in a fence, often with an explanation after it). An answer without JSON is an error with status 502: the service did not give what was asked. Ask for JSON with `response_format` in `params` | `application/json` |
-
+| `json` | The JSON in the answer: the whole text when it is JSON, otherwise the first Markdown code fence in it that holds JSON (models put JSON in a fence, often with an explanation after it). Any JSON value is accepted, not only an object or an array: an answer `42` or `"yes"` is JSON. An answer without JSON is an error with status 502: the service did not give what was asked. Ask for the JSON you want with `response_format` in `params` (a schema), and test its fields after the node | `application/json` |
 | `tensor` | The vectors of `embeddings`, in the order of the inputs, as one `FP32` [tensor](#images-audio-and-tensors) of shape `[inputs, dimensions]` named `tensor_name`. The node asks for them as base64 (`encoding_format: base64`, unless `params` sets another), and reads lists of numbers too | `application/json` (the tensor's JSON object, when serialized) |
 
 With `tensor`, the result goes to an [OpenInference node](#openinference-node) as it is, without passing through JSON: a model that takes embeddings as an input named like the tensor receives their raw floats.
@@ -1753,7 +1752,7 @@ The listening port is controlled by the `HEALTH_PORT` environment variable (defa
 | `servicegraph_circuit_breaker_rejected_total{node,kind}` | counter | Events failed without calling the service because the circuit was open. |
 | `servicegraph_openai_tokens_total{node,type}` | counter | Tokens an [OpenAI node](#openai-node)'s service reported for its calls, by `type`: `input` or `output`. |
 | `servicegraph_openai_first_token_seconds{node}` | histogram | Time from sending a streamed request of an OpenAI node to the first piece of the answer. |
-| `servicegraph_openai_limited_total{node}` | counter | Events an OpenAI node refused because its `max_tokens_per_minute` was reached. |
+| `servicegraph_openai_limited_total{node}` | counter | Events an OpenAI node refused because its `max_tokens_per_minute` was reached. They are counted here only, not in `servicegraph_node_events_total`: the node did not process them. |
 | `servicegraph_multisink_drops_total` | counter | Events dropped by the multi-output fan-out because a sink's buffer was full. A non-zero value indicates a slow or stuck sink. |
 
 In HTTP request/reply mode every request has its own flow, so `servicegraph_queue_depth` is not meaningful there.
