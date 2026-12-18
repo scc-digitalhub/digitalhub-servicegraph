@@ -2,22 +2,29 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# On every release:
+# A release is made by pushing its tag (git tag 0.3.0 && git push origin 0.3.0).
+# On every such tag:
 # - build and publish the multi-arch Docker images to ghcr.io: the default
 #   image, and the media variant (H.264 and libjpeg-turbo, tagged with the
 #   suffix "-media");
-# - build the servicegraph binary for Linux, macOS and Windows and attach the
-#   archives, with their checksums, to the GitHub release (scripts/install.sh
-#   downloads them from there).
+# - build the servicegraph binary for Linux, macOS and Windows, create the
+#   GitHub release as a draft, attach the archives with their checksums, and
+#   only then publish it (scripts/install.sh downloads the archives of the
+#   latest release: a published release without them would make it fail).
+# The notes are generated; to write them, create the release as a draft
+# before pushing the tag. Do not publish it by hand: the workflow does.
 name: Release – images & binaries
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+*']
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/${{ github.repository }}
+  # Passed through the environment, not written into the scripts: a tag name
+  # is text chosen by whoever pushes it.
+  TAG: ${{ github.ref_name }}
 
 jobs:
   build-and-push:
@@ -51,7 +58,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE_NAME }}
 
       - name: Build and push image
         id: build-and-push
@@ -64,9 +71,9 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
-            VERSION=${{ github.event.release.tag_name }}
+            VERSION=${{ env.TAG }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}
+            ${{ env.IMAGE_NAME }}:${{ env.TAG }}
             ${{ env.IMAGE_NAME }}:latest
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -83,9 +90,9 @@ jobs:
           cache-from: type=gha,scope=media
           cache-to: type=gha,mode=max,scope=media
           build-args: |
-            VERSION=${{ github.event.release.tag_name }}
+            VERSION=${{ env.TAG }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}-media
+            ${{ env.IMAGE_NAME }}:${{ env.TAG }}-media
             ${{ env.IMAGE_NAME }}:latest-media
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -99,14 +106,10 @@ jobs:
   # runner), attached to the release. The media variant needs C libraries of
   # the target platform and is distributed as an image only.
   binaries:
-    name: Build & upload binaries
+    name: Build binaries & publish the release
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # required to attach files to the release
-    env:
-      # Passed through the environment, not written into the scripts: a tag
-      # name is text chosen by whoever creates the release.
-      TAG: ${{ github.event.release.tag_name }}
+      contents: write   # required to create the release and attach files
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -119,8 +122,19 @@ jobs:
       - name: Build the archives
         run: make dist VERSION="$TAG"
 
-      # --clobber: running the workflow again for a release replaces its files.
-      - name: Attach the archives to the release
+      # The release is created as a draft, and published once its archives
+      # are attached. A release that exists already (a run of the workflow
+      # that failed, a draft written by hand) is reused, and its archives
+      # replaced (--clobber). A tag with a suffix (0.3.0_b1, 0.3.0-rc1) is a
+      # pre-release, which "latest" never points to.
+      - name: Create the release, attach the archives, publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            prerelease=""
+            case "$TAG" in *[_-]*) prerelease="--prerelease" ;; esac
+            gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" $prerelease --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

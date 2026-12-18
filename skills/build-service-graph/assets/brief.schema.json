@@ -113,8 +113,23 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "sample",
-        "expect"
+        "sample"
+      ],
+      "oneOf": [
+        {
+          "description": "A result, which expect tests.",
+          "type": "object",
+          "required": [
+            "expect"
+          ]
+        },
+        {
+          "description": "No result: the input is dropped.",
+          "type": "object",
+          "required": [
+            "dropped"
+          ]
+        }
       ],
       "properties": {
         "name": {
@@ -139,9 +154,13 @@
           }
         },
         "expect": {
-          "description": "An expression (CEL) over the result of the graph, with the variables of any expression (body, status, headers, parts). It must be true.",
+          "description": "An expression (CEL) over the result of the graph, with the variables of any expression (body, status, headers, parts). It must be true. Every case has expect, or dropped.",
           "type": "string",
           "minLength": 1
+        },
+        "dropped": {
+          "description": "The graph must emit nothing for the input, and call no service on the way: an input it drops (silence, an event a filter refuses). In place of expect.",
+          "const": true
         }
       }
     },

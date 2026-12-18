@@ -35,7 +35,7 @@ servicegraph --version
 servicegraph <version> (jpeg_codec=go h264=false)
 ```
 
-Binaries are attached to the releases after 0.2.0; for 0.2.0 itself use the container image or build from source.
+Binaries are attached to the releases after 0.2.0: until the first of them is out, the command above fails with a 404. For 0.2.0 and earlier, use the container image or build from source.
 
 Settings of the script, as environment variables given to `sh`:
 
@@ -2017,10 +2017,10 @@ npx skills add scc-digitalhub/digitalhub-servicegraph
 
 It finds the skills in the `skills/` folder of the repository, asks which of them to install and for which agents, and puts them where each agent reads: `.agents/skills/` for Codex, Cursor, GitHub Copilot and others (`dhcli init --agent` puts the DigitalHub skills there too), `.claude/skills/` for Claude Code. `npx skills update` brings them up to date later.
 
-That installs the skills of the `main` branch, which may describe more than the release you run. To get those of a release, name its tag:
+That installs the skills of the `main` branch, which may describe more than the release you run. To get those of a release, name its tag after `#` (not `@`, which the tool reads as the name of a skill):
 
 ```bash
-npx skills add scc-digitalhub/digitalhub-servicegraph@<version>
+npx skills add scc-digitalhub/digitalhub-servicegraph#<version>
 ```
 
 Without Node.js, copy the two folders of [`skills/`](skills/) in the repository, at the tag you run, into `.agents/skills/` (or `.claude/skills/`) of your project.

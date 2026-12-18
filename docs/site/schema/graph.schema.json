@@ -364,6 +364,17 @@
       "required": [
         "url",
         "media_type"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "type": "object",
+            "required": [
+              "retry_backoff_ms",
+              "retry_backoff"
+            ]
+          }
+        }
       ]
     },
     "sources.websocket": {
@@ -556,7 +567,7 @@
           "default": 1
         },
         "forward_headers": {
-          "description": "Names of the headers of the original request that are sent with the call. Left out, all are sent; an empty list sends none; \"*\" in the list stands for all.",
+          "description": "Headers of the original request that are sent with the call; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names.",
           "type": "array",
           "items": {
             "type": "string"
@@ -592,7 +603,15 @@
           "description": "Response statuses that are retried; connection failures and timeouts always are.",
           "type": "array",
           "items": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
           },
           "default": [
             500,
@@ -726,30 +745,12 @@
             "type": "string"
           }
         },
-        "forward_params": {
-          "description": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
         "headers": {
           "description": "Headers sent with every request. They override the forwarded headers of the same name, the content type of the event and the one that follows from input_expr.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
           }
-        },
-        "forward_headers": {
-          "description": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [
-            "*"
-          ]
         },
         "num_instances": {
           "description": "Number of events for which the service is called in parallel.",
@@ -779,6 +780,21 @@
         "output_expr": {
           "description": "Expression over the response of the service (its body, headers and status) that produces the content of the resulting event. Applied to responses with a status below 400 only.",
           "type": "string"
+        },
+        "forward_headers": {
+          "description": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forward_params": {
+          "description": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         },
         "timeout": {
           "description": "Seconds allowed for one attempt: sending the request and reading the whole response.",
@@ -832,7 +848,15 @@
           "description": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says.",
           "type": "array",
           "items": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
           },
           "default": [
             500,
@@ -1111,7 +1135,15 @@
                         "description": "Colour of the outlines and labels, as [r, g, b] with values from 0 to 255.",
                         "type": "array",
                         "items": {
-                          "type": "integer"
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
                         },
                         "default": [
                           0,
@@ -1513,7 +1545,15 @@
                         "description": "Colour of the padding of mode letterbox, as [r, g, b] with values from 0 to 255. Refused with another mode.",
                         "type": "array",
                         "items": {
-                          "type": "integer"
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
                         },
                         "default": [
                           0,
@@ -1594,14 +1634,30 @@
                         "description": "Subtracted from the scaled value: one number for all channels, or one per channel. Left out: nothing is subtracted. Refused with dtype UINT8. Images only: with audio the event fails.",
                         "type": "array",
                         "items": {
-                          "type": "number"
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
                         }
                       },
                       "std": {
                         "description": "Divides the result of the subtraction: one number for all channels, or one per channel; never 0. Left out: no division. Refused with dtype UINT8. Images only: with audio the event fails.",
                         "type": "array",
                         "items": {
-                          "type": "number"
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
                         }
                       }
                     },
@@ -1965,7 +2021,15 @@
           "description": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says.",
           "type": "array",
           "items": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
           },
           "default": [
             429,
@@ -2084,7 +2148,15 @@
                 "description": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged.",
                 "type": "array",
                 "items": {
-                  "type": "integer"
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                    }
+                  ]
                 }
               },
               "data_field": {
@@ -2117,7 +2189,15 @@
                 "description": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged.",
                 "type": "array",
                 "items": {
-                  "type": "integer"
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                    }
+                  ]
                 }
               },
               "data_field": {
@@ -2424,8 +2504,32 @@
       },
       "additionalProperties": false,
       "required": [
-        "url",
-        "msg_type"
+        "url"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "type": "object",
+            "required": [
+              "msg_type",
+              "msgType"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "msg_type"
+              ]
+            },
+            {
+              "required": [
+                "msgType"
+              ]
+            }
+          ]
+        }
       ]
     },
     "node_types.ensemble": {

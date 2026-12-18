@@ -72,6 +72,8 @@ test('the schema refuses what the application refuses', () => {
     [base(service('transform', { expr: 'body' }), { colour: 'red' }), 'an unknown top-level key'],
     [{ ...base(service('transform', { expr: 'body' })), output: { kind: 'stdout', spec: { format: 'json' } } }, 'a setting of a sink that has none'],
     [base({ type: 'ensemble', config: { spec: { merge_mode: 'sum' } }, nodes: [] }), 'a merge mode that does not exist'],
+    [{ input: { kind: 'rtsp', spec: { url: 'rtsp://c', media_type: 'audio', retry_backoff: 500, retry_backoff_ms: 500 } }, output: { kind: 'stdout' }, flow: service('transform', { expr: 'body' }) }, 'a setting under both its names'],
+    [base(service('websocket', { url: 'ws://x' })), 'a required setting under neither of its names'],
   ]) assert.notDeepEqual(errorsOf(graph), [], why)
 })
 
@@ -81,6 +83,8 @@ test('the schema accepts what the application accepts', () => {
     [{ input: { kind: 'rtsp', spec: { url: 'rtsp://c', media_type: 'audio', retry_backoff: 500 } }, output: { kind: 'stdout' }, flow: service('transform', { expr: 'body' }) }, 'an older spelling'],
     [base(service('media', { ops: ['decode', { resize: { width: 224, height: 224 } }, { to_tensor: { name: 'x', dtype: 'fp32', layout: 'nchw' } }] })), 'operations, values in either case'],
     [base(service('openai', { base_url: 'http://x/v1', model: 'm', messages: [{ role: 'user', content: [{ text: 'hi' }, { expr: 'body' }] }, { expr: 'body.history' }] })), 'messages'],
+    [base(service('websocket', { url: 'ws://x', msgType: 1 })), 'a required setting under its older name'],
+    [base(service('openinference', { address: 'a:1', model_name: 'm', input_tensor_spec: [{ name: 'x', datatype: 'FP32', shape: [1, '${H}'] }] })), 'a placeholder in a list of numbers'],
     [base({ type: 'switch', nodes: [{ ...service('transform', { expr: 'body' }), when: 'body.ok' }, { ...service('transform', { expr: 'body' }), name: 'm' }] }), 'a switch'],
   ]) assert.deepEqual(errorsOf(graph), [], why)
 })

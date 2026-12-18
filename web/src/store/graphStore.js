@@ -4,28 +4,16 @@
 
 import { create } from 'zustand'
 
+import { SOURCE_KINDS, ALL_SINK_KINDS, describeKind } from '../catalog'
+
 // The kinds and types, from the catalog of the skill (see catalog.js).
 export {
   NODE_KINDS, SOURCE_KINDS, SINK_KINDS, ERROR_SINK_KINDS, NODE_TYPES, CONTAINER_TYPES, STREAM_ONLY_SOURCES,
 } from '../catalog'
 
-export const SOURCE_DESCRIPTIONS = {
-  http:      'HTTP server endpoint',
-  websocket: 'WebSocket server',
-  mjpeg:     'MJPEG stream (stream only)',
-  rtsp:      'RTSP stream, video or audio (stream only)',
-}
-
-export const SINK_DESCRIPTIONS = {
-  stdout:    'Print to console',
-  file:      'Write to a single file',
-  folder:    'Write one file per event',
-  ignore:    'Discard output',
-  webhook:   'HTTP webhook',
-  websocket: 'WebSocket client',
-  mjpeg:     'Serve frames as a live MJPEG stream',
-  errorlog:  'Log errors to the application output',
-}
+// What the panels say of each kind, from the catalog.
+export const SOURCE_DESCRIPTIONS = Object.fromEntries(SOURCE_KINDS.map((k) => [k, describeKind('sources', k)]))
+export const SINK_DESCRIPTIONS = Object.fromEntries(ALL_SINK_KINDS.map((k) => [k, describeKind('sinks', k)]))
 
 // Default specs when a source / sink / service kind is selected
 export const SOURCE_DEFAULTS = {

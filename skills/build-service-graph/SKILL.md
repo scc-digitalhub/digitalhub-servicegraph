@@ -13,9 +13,10 @@ description: >-
 license: Apache-2.0
 compatibility: >-
   Needs the servicegraph binary on the PATH, or its container image
-  (ghcr.io/scc-digitalhub/digitalhub-servicegraph). --validate exists from
-  release 0.2.0; --dry-run from the release after it. A video or a
-  compressed audio file as the input of a dry run needs ffmpeg.
+  (ghcr.io/scc-digitalhub/digitalhub-servicegraph), of the release after
+  0.2.0 or later: --dry-run, --version, and --validate with every error,
+  warnings and --json are not in 0.2.0. A video or a compressed audio file
+  as the input of a dry run needs ffmpeg.
 ---
 
 # Build a service graph
@@ -56,7 +57,7 @@ The settings of each source, sink and node are in `assets/catalog.json`: every k
 ## The tool
 
 ```bash
-servicegraph --version
+servicegraph --version                      # not in 0.2.0
 servicegraph --validate pipeline.yaml       # every setting, the structure, every expression
 servicegraph --dry-run pipeline.yaml --input samples/dogs.jpg \
     --answer detect=samples/detector-four-dogs.json \
@@ -83,7 +84,7 @@ Both start no source or sink of the graph and call no service.
   | `http` | The body of a request. The content type is what the file shows; `--content-type`, `--header <name>=<value>` and `--field <name>=<value>` (a query field) set the rest. |
   | `websocket` | One message. |
   | `mjpeg`, `rtsp` video | A picture stands for a frame, `--frames <n>` times (once by default). A video is delivered as its first frames (10, or `--frames`), one out of `frame_interval`; this needs `ffmpeg` on the PATH. Without it, give a picture. |
-  | `rtsp` audio | A WAV file of integer PCM, in chunks of the source's `audio_chunk_size`, or whole. Other audio, or the sound of a video, needs `ffmpeg`. |
+  | `rtsp` audio | A WAV file of integer PCM, in consecutive chunks of the source's `audio_chunk_size`, or whole. Other audio, or the sound of a video, needs `ffmpeg`. The live source cuts otherwise: at every `audio_processing_interval` it emits the latest `audio_chunk_size` bytes of a rolling buffer, so that events overlap or skip with timing (without a chunk size, the buffer up to `audio_max_size`). |
 
 - **`--answer <node>=<file>`**, once per node that calls a service (`http`, `openai`, `openinference`, `websocket`): the node is pointed at a **stand-in** on a local port, which answers every call of that node with the content of the file. The file is the answer as the service sends it, which is what an example of a descriptor is (for a model over the Open Inference Protocol, the JSON document `{"outputs": [...]}`). `<node>` is the `name` of the node. A node with no answer fails when the input reaches it; a node the input does not reach needs none.
 - **`--expect '<expression>'`** is a condition every result must satisfy, over `body`, `parts`, `status` and the other variables of an event. Without it the run passes when the graph does not fail. An input that is meant to fail is expected by testing `status` (`--expect 'status == 422'`).
@@ -103,7 +104,7 @@ dry run: FAILED at node "crop"
 
 What it does **not** check: **what the graph sends to a service**. A stand-in accepts any request and shows it. Whether the request is one the service takes (the method and the path, the form of the body, the fields it requires, the names, types and shapes of the tensors, what the model can do) is for you to establish, by comparing each `stand-in: received` line with the descriptor (step 6). Nor does it prove that a descriptor is right about its service, or that a model answers well: that takes a run against the real services (step 7).
 
-With release 0.2.0, which has no `--dry-run`, use `--validate` and follow each case through the graph by reading, on the example answers.
+Release 0.2.0 has no `--dry-run` and no `--version`, and its `--validate` stops at the first error, gives no warnings and has no `--json`. With it, run `--validate` again after each fix, check the warnings above by reading, and follow each case through the graph by reading, on the example answers. Say in the report which release you checked with.
 
 ## Procedure
 
@@ -183,10 +184,12 @@ Fix the graph and run again until **every case passes**. Then read each trace, p
 
 A result `expect` does not hold for means that the graph does not do what the case asks, or that the case asks the wrong thing. If the case is wrong, say so to the user before changing it.
 
+**A stand-in always answers with status 200**, whatever the `status` of the example it answers with. A case built on an example that is an error (`status: 400` in the descriptor, and an `expect` on `status`) cannot be met by a dry run: do not run it as one, and do not change the graph to make it pass. List it in the report as to be tried against the service (step 7).
+
 Some cases cannot be run as they are, and that is to report, not to work around:
 
 - **A service with no recorded answer** (a planned service has none). You may write an answer from what the descriptor says the service returns, so that the nodes after it are exercised. Name the file so that it shows (`samples/written-<service>-<case>.json`), name it in the case under `answers` (not `responses`, which names examples of a descriptor), and list it in the report as written, not recorded: the case then proves that the graph handles an answer of that form, not that the service gives it. The same holds for an outcome no recorded answer leads to (the other branch of a switch, the empty result). The file is what the service would send: the body of the response for an `http` service; for an `openai` service the document of the operation (a chat completion with the text in `choices[0].message.content`, `{"text": "..."}` for a transcription; copy a recorded one of the same operation when there is one); for an `openinference` model the JSON document `{"outputs": [{"name", "datatype", "shape", "data"}]}`.
-- **An input the graph must drop** (silence before a speech service): the dry run reports that the graph emitted nothing, as a failure. For such a case that is the expected outcome, provided the trace shows that no service was called: say so in the report.
+- **An input the graph must drop** (silence before a speech service, an event a filter refuses): the case says `dropped: true` in place of `expect`. Run it without `--expect`: the dry run reports that the graph emitted nothing, as a failure. For such a case that is the expected outcome, provided the trace shows that no service was called: say so in the report.
 - **What depends on several inputs at once or on time**: one dry run is one input. A stream is a picture repeated or the first frames of a video, each answered with the same file.
 
 Do not hand over a graph with a case that fails, or that could not be run, for a reason you have not reported.
@@ -206,11 +209,12 @@ Compare what comes back with the `expect` of the case. A failed event is answere
 
 Give the user the graph and a short report:
 
+- the plan of step 4: for every hop, what the event holds, what the next service takes, and the conversion between them;
 - the assumptions you made, and the answers the user gave you (those about a service are in its descriptor: point at them);
 - the tasks the graph does not do, if any, and what would do them;
 - the services that are planned: for each, the model, what serves it and how to deploy it (its descriptor's `deployment`, and the report of the `describe-service` skill), and what to confirm once it runs;
 - what the graph needs to run: the variables to set, the image variant (an H.264 camera needs the `-media` image), the command;
-- which checks ran: the dry run of each case, as the command line that reruns it, with the cases that passed and those that could not be run and why; the answers that were written, not recorded; that you compared the requests with the descriptors, and what you could not establish; and which cases were tried against the real services, or none (none can be, while a service is planned).
+- which checks ran: the dry run of each case, as the command line that reruns it, with the cases that passed and those that could not be run and why; the answers that were written, not recorded; the cases on an error example, to be tried against the service; that you compared the requests with the descriptors, and what you could not establish; and which cases were tried against the real services, or none (none can be, while a service is planned).
 
 ## Do not
 
@@ -220,3 +224,4 @@ Give the user the graph and a short report:
 - Do not declare the graph finished because it reads well, or because the dry runs pass: a dry run does not see a request the service would refuse. Compare the requests with the descriptors.
 - Do not edit a descriptor, a recorded answer or an `expect` to make a case pass. They say what the service is and what was asked.
 - Do not run a graph against real services without the user's agreement.
+- Do not add samples, recordings or recorded answers to a repository without asking: a picture, a recording or an answer may hold personal data. Keep them in the folder of the graph, and ask before they are committed.

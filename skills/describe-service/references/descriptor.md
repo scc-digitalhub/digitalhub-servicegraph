@@ -18,7 +18,7 @@ One file per service, `services/<name>.service.yaml`, reused by every graph that
 |---|---|
 | `name`, `description` | The name cases refer to, and what the service is. Name a service by what it is (`detector`, `speech`), not by its role in one graph (`step-2`): other graphs reuse the descriptor |
 | `protocol` | `http`, `openinference`, `openai` or `websocket`: the kind of node that calls it |
-| `endpoint` | Where it is. Hosts and secrets as `${VAR:-default}`, written exactly as a graph will write them: nodes are matched to descriptors by these |
+| `endpoint` | Where it is. Hosts and secrets as `${VAR:-default}`, written exactly as a graph will write them: the node that calls the service copies them |
 | `request`, `response` | What it takes and returns (not for `openai`) |
 | `operations`, `capabilities` | For `openai`: what the server serves and the model can do |
 | `notes` | What the fields cannot say, and what was learned by calling the service |

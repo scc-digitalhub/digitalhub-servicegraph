@@ -36,8 +36,9 @@ export const STREAM_ONLY_SOURCES = SOURCE_KINDS.filter((k) => catalog.sources[k]
 
 // The designer's choices: errorlog is offered for errors only, and the mjpeg
 // sink, which serves pictures as a stream, is not offered for errors. The
-// application accepts any sink in either place.
-export const SINK_KINDS = ALL_SINK_KINDS.filter((k) => k !== 'errorlog')
+// application accepts any sink in either place. stdout comes first, as the
+// kind offered when an output is added.
+export const SINK_KINDS = ['stdout', ...ALL_SINK_KINDS.filter((k) => k !== 'errorlog' && k !== 'stdout')]
 export const ERROR_SINK_KINDS = ALL_SINK_KINDS.filter((k) => k !== 'mjpeg')
 
 // ── Values of settings ──────────────────────────────────────────────────────
@@ -76,5 +77,5 @@ export const SPEC_FIELDS = {
   },
 }
 
-/** The description of a kind, as the catalog gives it. */
-export const describeKind = (section, kind) => catalog[section]?.[kind]?.doc ?? ''
+/** The description of a kind: the first part of what the catalog says of it, up to a semicolon. */
+export const describeKind = (section, kind) => (catalog[section]?.[kind]?.doc ?? '').split('; ')[0].replace(/\.$/, '')

@@ -483,7 +483,7 @@
         {
           "name": "forward_headers",
           "type": "list of string",
-          "doc": "Names of the headers of the original request that are sent with the call. Left out, all are sent; an empty list sends none; \"*\" in the list stands for all."
+          "doc": "Headers of the original request that are sent with the call; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names."
         },
         {
           "name": "timeout",
@@ -591,21 +591,9 @@
           "doc": "Query parameters appended to the URL of every request."
         },
         {
-          "name": "forward_params",
-          "type": "list of string",
-          "default": "[]",
-          "doc": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name."
-        },
-        {
           "name": "headers",
           "type": "map of string",
           "doc": "Headers sent with every request. They override the forwarded headers of the same name, the content type of the event and the one that follows from input_expr."
-        },
-        {
-          "name": "forward_headers",
-          "type": "list of string",
-          "default": "[\"*\"]",
-          "doc": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names."
         },
         {
           "name": "num_instances",
@@ -650,6 +638,17 @@
             "output_template"
           ],
           "doc": "Expression over the response of the service (its body, headers and status) that produces the content of the resulting event. Applied to responses with a status below 400 only."
+        },
+        {
+          "name": "forward_headers",
+          "type": "list of string",
+          "doc": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names."
+        },
+        {
+          "name": "forward_params",
+          "type": "list of string",
+          "default": "[]",
+          "doc": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name."
         },
         {
           "name": "timeout",

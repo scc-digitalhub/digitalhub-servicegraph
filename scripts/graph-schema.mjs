@@ -71,9 +71,14 @@ function typeSchema(type) {
     case 'object': return { type: 'object' }
     case 'message': return message
   }
-  if (type.startsWith('list of ')) return { type: 'array', items: typeSchema(type.slice(8)) }
-  if (type.startsWith('map of ')) return { type: 'object', additionalProperties: typeSchema(type.slice(7)) }
+  if (type.startsWith('list of ')) return { type: 'array', items: orPlaceholder(typeSchema(type.slice(8))) }
+  if (type.startsWith('map of ')) return { type: 'object', additionalProperties: orPlaceholder(typeSchema(type.slice(7))) }
   return {}
+}
+
+/** A number or a boolean may be written as a placeholder, in a list as alone. */
+function orPlaceholder(schema) {
+  return ['integer', 'number', 'boolean'].includes(schema.type) ? { anyOf: [schema, placeholder] } : schema
 }
 
 /** A pattern that matches any of the values, in either case. */
@@ -124,19 +129,31 @@ function settingSchema(field) {
   return out
 }
 
-/** The schema of an object whose keys are the settings given. */
+/**
+ * The schema of an object whose keys are the settings given.
+ *
+ * A setting with older names (aliases) is required under any one of them, and
+ * refused under two at once. Keys are matched as written: Go's decoding also
+ * takes "URL" for "url", but a schema that did so would need a pattern for
+ * every key, and a graph is written with the names of the catalog.
+ */
 function objectOf(fields, { nullable = false } = {}) {
   const properties = {}
   const required = []
+  const rules = []
   for (const field of fields) {
     properties[field.name] = settingSchema(field)
-    if (field.required) required.push(field.name)
-    for (const alias of field.aliases ?? []) {
+    const aliases = field.aliases ?? []
+    for (const alias of aliases) {
       properties[alias] = { ...settingSchema(field), description: `Older name of ${field.name}, still read: write ${field.name}.`, deprecated: true }
+      rules.push({ not: { type: 'object', required: [field.name, alias] } })
     }
+    if (field.required && aliases.length) rules.push({ anyOf: [field.name, ...aliases].map((name) => ({ required: [name] })) })
+    else if (field.required) required.push(field.name)
   }
   const schema = { type: nullable ? ['object', 'null'] : 'object', properties, additionalProperties: false }
   if (required.length) schema.required = required
+  if (rules.length) schema.allOf = rules
   return schema
 }
 

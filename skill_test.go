@@ -113,31 +113,49 @@ func TestSkills_FollowTheSpecification(t *testing.T) {
 }
 
 // The skill that builds graphs reads service descriptors, which the skill
-// that describes services writes. Its summary of the format must name every
-// key a descriptor has: a key it does not mention is one an agent building a
-// graph would not know how to use.
+// that describes services writes. Its summary of the format must name, as a
+// key (`key`), every key a descriptor has and the keys of each of its
+// objects: a key it does not mention is one an agent building a graph would
+// not know how to use.
 func TestSkills_GraphSkillKnowsTheKeysOfADescriptor(t *testing.T) {
-	schema, err := os.ReadFile(filepath.Join("skills", "describe-service", "assets", "service.schema.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var document struct {
-		Properties map[string]any `json:"properties"`
-	}
-	if err := yaml.Unmarshal(schema, &document); err != nil {
-		t.Fatal(err)
-	}
+	schema := readSchema(t, serviceSchema)
 	summary, err := os.ReadFile(filepath.Join("skills", "build-service-graph", "references", "brief.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(document.Properties) < 8 {
-		t.Fatalf("expected the properties of a service descriptor, found %d", len(document.Properties))
-	}
-	for key := range document.Properties {
-		if !strings.Contains(string(summary), "`"+key+"`") {
-			t.Errorf("skills/build-service-graph/references/brief.md does not mention the key %q of a service descriptor", key)
+	definitions, _ := schema["$defs"].(map[string]any)
+	// resolve returns the object a property holds: its $ref followed, and for
+	// a list, its items.
+	var resolve func(property map[string]any) map[string]any
+	resolve = func(property map[string]any) map[string]any {
+		if ref, ok := property["$ref"].(string); ok {
+			property, _ = definitions[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any)
 		}
+		if items, ok := property["items"].(map[string]any); ok {
+			return resolve(items)
+		}
+		return property
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	if len(properties) < 8 {
+		t.Fatalf("expected the properties of a service descriptor, found %d", len(properties))
+	}
+	keys := 0
+	for key, property := range properties {
+		names := []string{key}
+		inner, _ := resolve(property.(map[string]any))["properties"].(map[string]any)
+		for name := range inner {
+			names = append(names, name)
+		}
+		for _, name := range names {
+			keys++
+			if !strings.Contains(string(summary), "`"+name+"`") {
+				t.Errorf("skills/build-service-graph/references/brief.md does not mention the key %q of a service descriptor (under %s)", name, key)
+			}
+		}
+	}
+	if keys < 30 {
+		t.Fatalf("expected the keys of the objects of a descriptor too, found %d", keys)
 	}
 }
 
@@ -227,10 +245,10 @@ func TestSkill_YAMLBlocksAreValid(t *testing.T) {
 // ─── The documents of the skills, against their schemas ─────────────────────
 //
 // The brief, the service descriptor and the model catalog are defined by the
-// JSON Schemas shipped with the skills: no code of the application reads
-// these documents yet (the dry run will). Until it does, the examples the
-// skills show and the catalog they ship are checked here, with the small
-// part of JSON Schema those schemas use.
+// JSON Schemas shipped with the skills, and no code of the application reads
+// these documents: the dry run takes its answers per node (--answer), not
+// from a descriptor. The examples the skills show and the catalog they ship
+// are checked here, with the small part of JSON Schema those schemas use.
 
 const (
 	briefSchema   = "skills/build-service-graph/assets/brief.schema.json"
@@ -270,9 +288,28 @@ func checkDocument(t *testing.T, schemaPath string, document any, template bool)
 		for keyword := range schema {
 			switch keyword {
 			case "$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties", "required",
-				"additionalProperties", "items", "enum", "pattern", "minItems", "minLength":
+				"additionalProperties", "items", "enum", "const", "oneOf", "pattern", "minItems", "minLength":
 			default:
 				t.Fatalf("%s: the keyword %q is not one this test knows how to check", schemaPath, keyword)
+			}
+		}
+		if want, ok := schema["const"]; ok && want != value {
+			problems = append(problems, fmt.Sprintf("%s: must be %v, is %v", where, want, value))
+		}
+		if branches := asList(schema["oneOf"]); len(branches) > 0 {
+			// Exactly one branch holds: each is checked on its own.
+			held := 0
+			for _, branch := range branches {
+				saved := problems
+				problems = nil
+				check(branch.(map[string]any), value, where)
+				if len(problems) == 0 {
+					held++
+				}
+				problems = saved
+			}
+			if held != 1 {
+				problems = append(problems, fmt.Sprintf("%s: must match exactly one of %d forms, matches %d", where, len(branches), held))
 			}
 		}
 		if allowed, ok := schema["enum"].([]any); ok {
@@ -383,8 +420,8 @@ func asList(value any) []any {
 
 // The catalog shipped with the describe-service skill agrees with its schema:
 // an agent copies service descriptors out of it, and a user copies the file
-// to make their own. What an entry says was run is an example of the
-// repository.
+// to make their own. Every task has a model and every model a way of
+// serving it, and every example of the repository it cites exists.
 func TestSkills_ShippedCatalogIsValid(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("skills", "describe-service", "assets", "model-catalog.yaml"))
 	if err != nil {
@@ -397,27 +434,38 @@ func TestSkills_ShippedCatalogIsValid(t *testing.T) {
 	for _, problem := range checkCatalogDocument(t, catalog) {
 		t.Error(problem)
 	}
-	tasks, servings := asList(catalog["tasks"]), 0
+	tasks := asList(catalog["tasks"])
+	if len(tasks) == 0 {
+		t.Fatal("the basic catalog has no task")
+	}
 	for _, task := range tasks {
-		for _, model := range asList(task.(map[string]any)["models"]) {
-			for _, serving := range asList(model.(map[string]any)["serving"]) {
-				servings++
-				verified, _ := serving.(map[string]any)["verified"].(string)
-				for _, word := range strings.Fields(verified) {
-					word = strings.TrimRight(word, ",")
-					if strings.HasPrefix(word, "examples/") {
-						if _, err := os.Stat(filepath.FromSlash(word)); err != nil {
-							t.Errorf("an entry says it was run in %s, which does not exist", word)
-						}
-					}
-				}
+		task, _ := task.(map[string]any)
+		models := asList(task["models"])
+		if len(models) == 0 {
+			t.Errorf("task %v has no model", task["id"])
+		}
+		for _, model := range models {
+			model, _ := model.(map[string]any)
+			if len(asList(model["serving"])) == 0 {
+				t.Errorf("model %v of task %v has no way of serving it", model["id"], task["id"])
 			}
 		}
 	}
-	if len(tasks) < 10 || servings < len(tasks) {
-		t.Fatalf("expected the tasks of the basic catalog, found %d tasks and %d ways of serving", len(tasks), servings)
+	cited := 0
+	for _, path := range catalogExamplePattern.FindAllString(string(data), -1) {
+		cited++
+		if _, err := os.Stat(filepath.FromSlash(path)); err != nil {
+			t.Errorf("the catalog cites %s, which does not exist", path)
+		}
+	}
+	if cited == 0 {
+		t.Error("the catalog cites no example: the paths are no longer found")
 	}
 }
+
+// catalogExamplePattern finds a folder or a file of examples/, as the model
+// catalog cites them in its text.
+var catalogExamplePattern = regexp.MustCompile(`examples/[A-Za-z0-9_./-]*[A-Za-z0-9_-]`)
 
 // The checker itself refuses what a schema refuses: without this, a test
 // that passes would say nothing.
@@ -449,6 +497,18 @@ examples: [{name: one}]
 	}
 	if problems := checkDocument(t, briefSchema, map[string]any{"name": "x", "data": map[string]any{"media": "image"}}, false); len(problems) != 2 {
 		t.Errorf("expected the missing tasks and source to be reported, got %v", problems)
+	}
+	// A case expects a result or is dropped: one of the two, not both.
+	for name, c := range map[string]map[string]any{
+		"neither": {},
+		"both":    {"expect": "body.n == 1", "dropped": true},
+		"false":   {"dropped": false},
+	} {
+		c["name"], c["sample"] = "x", map[string]any{"file": "x.wav"}
+		brief := map[string]any{"name": "x", "data": map[string]any{"media": "audio", "source": map[string]any{"kind": "rtsp"}}, "tasks": []any{"x"}, "cases": []any{c}}
+		if problems := checkDocument(t, briefSchema, brief, false); len(problems) == 0 {
+			t.Errorf("a case with %s of expect and dropped must be refused", name)
+		}
 	}
 }
 
@@ -625,7 +685,7 @@ func TestSkills_CatalogDescribesTheCode(t *testing.T) {
 
 // compareSettings compares the settings a catalog describes with the
 // members of the type they are read into (by JSON tag, embedded structs
-// included), and the keys of an object where the catalog describes them.
+// included), and the keys of every object, in both directions.
 func compareSettings(structType reflect.Type, fields []catalogField, prefix string) []string {
 	var problems []string
 	members := jsonMembers(structType)
@@ -641,15 +701,20 @@ func compareSettings(structType reflect.Type, fields []catalogField, prefix stri
 			problems = append(problems, fmt.Sprintf("%s is described, and the code has no such setting", name))
 			continue
 		}
-		if len(field.Fields) > 0 {
-			inner := member
-			for inner.Kind() == reflect.Pointer || inner.Kind() == reflect.Slice || inner.Kind() == reflect.Map {
-				inner = inner.Elem()
-			}
-			// spec of a kind is a map of any: its keys are those of the kind.
-			if inner.Kind() == reflect.Struct {
-				problems = append(problems, compareSettings(inner, field.Fields, name+".")...)
-			}
+		// The keys of an object, or of the elements of a list or a map, are
+		// compared whenever the code reads them into a struct, whether the
+		// catalog lists them or not. spec of a kind is a map of any: its
+		// keys are those of the kind, described on their own.
+		inner := member
+		for inner.Kind() == reflect.Pointer || inner.Kind() == reflect.Slice || inner.Kind() == reflect.Array || inner.Kind() == reflect.Map {
+			inner = inner.Elem()
+		}
+		if describedApart[inner] {
+			// graph.node, graph.queue, graph.output: compared on their own.
+		} else if inner.Kind() == reflect.Struct && len(jsonMembers(inner)) > 0 {
+			problems = append(problems, compareSettings(inner, field.Fields, name+".")...)
+		} else if len(field.Fields) > 0 {
+			problems = append(problems, fmt.Sprintf("%s lists keys, and the code reads it into %s, which has none", name, member))
 		}
 	}
 	for name := range members {
@@ -659,6 +724,12 @@ func compareSettings(structType reflect.Type, fields []catalogField, prefix stri
 	}
 	sort.Strings(problems)
 	return problems
+}
+
+// describedApart are the types the catalog describes in a section of their
+// own, which the settings that hold them refer to.
+var describedApart = map[reflect.Type]bool{
+	reflect.TypeOf(model.Node{}): true, reflect.TypeOf(model.QueueSpec{}): true, reflect.TypeOf(model.OutputEntry{}): true,
 }
 
 func jsonMembers(structType reflect.Type) map[string]reflect.Type {

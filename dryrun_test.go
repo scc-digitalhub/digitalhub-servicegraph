@@ -279,3 +279,70 @@ func TestDryRunOptions(t *testing.T) {
 		}
 	}
 }
+
+// A graph that is not valid is reported as --validate reports it: every
+// error, and with --json the document of --validate --json, alone.
+func TestDryRun_ReportsEveryError(t *testing.T) {
+	files := testFiles(t)
+	files["pipeline.yaml"] = `
+input: {kind: http, spec: {port: 8080}}
+flow:
+  type: sequence
+  nodes:
+    - type: service
+      name: relabel
+      config: {kind: transform, spec: {expr: 'body.'}}
+    - type: service
+      name: jump
+      config: {kind: teleport, spec: {}}
+`
+	dir := folder(t, files)
+	graph := filepath.Join(dir, "pipeline.yaml")
+
+	var out strings.Builder
+	err := dryRun(graph, nil, options(dir), &out)
+	if err == nil || strings.Count(err.Error(), graph+": invalid: ") != 2 ||
+		!strings.Contains(err.Error(), `node "relabel"`) || !strings.Contains(err.Error(), "teleport") {
+		t.Fatalf("expected the two errors, one per line, got %v", err)
+	}
+
+	o := options(dir)
+	o.json = true
+	out.Reset()
+	if err := dryRun(graph, nil, o, &out); !errors.Is(err, errInvalid) {
+		t.Fatalf("expected the graph to be reported as not valid, got %v", err)
+	}
+	var document validation
+	if err := json.Unmarshal([]byte(out.String()), &document); err != nil {
+		t.Fatalf("the output is not one JSON document: %v\n%s", err, out.String())
+	}
+	if document.Valid || document.File != graph || len(document.Diagnostics) != 2 ||
+		document.Diagnostics[0].Node != "relabel" || document.Diagnostics[1].Node != "jump" {
+		t.Errorf("unexpected document:\n%s", out.String())
+	}
+}
+
+// The command line: the flags anywhere, and what cannot be meant refused.
+func TestParseFlags(t *testing.T) {
+	validate, dry, o, args, err := parseFlags([]string{"pipeline.yaml", dryRunFlag, inputFlag, "in.jpg", expectFlag + "=body == 1", "a.b=c"})
+	if err != nil || validate || !dry || o.Input.File != "in.jpg" || o.Expect != "body == 1" ||
+		len(args) != 2 || args[0] != "pipeline.yaml" || args[1] != "a.b=c" {
+		t.Fatalf("unexpected: %v %v %+v %v %v", validate, dry, o, args, err)
+	}
+	for _, refused := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{validateFlag, dryRunFlag, "p.yaml", inputFlag, "in.jpg"}, "--validate and --dry-run cannot be given together"},
+		{[]string{validateFlag, "p.yaml", inputFlag, "in.jpg"}, "--input is an option of --dry-run"},
+		{[]string{dryRunFlag, "p.yaml", expectFlag, "a", expectFlag, "b"}, "a dry run has one expectation: --expect is given twice"},
+		{[]string{dryRunFlag, "p.yaml", contentTypeFlag, "image/png", contentTypeFlag + "=image/jpeg"}, "the input has one content type: --content-type is given twice"},
+		{[]string{dryRunFlag, "p.yaml", framesFlag, "2", framesFlag, "3"}, "--frames is given twice"},
+		{[]string{"p.yaml", jsonFlag}, "--json is an option of --validate and of --dry-run"},
+		{[]string{dryRunFlag, "p.yaml", inputFlag}, "--input needs a value"},
+	} {
+		if _, _, _, _, err := parseFlags(refused.args); err == nil || err.Error() != refused.want {
+			t.Errorf("%v: expected %q, got %v", refused.args, refused.want, err)
+		}
+	}
+}

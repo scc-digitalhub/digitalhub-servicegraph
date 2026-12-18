@@ -251,20 +251,40 @@ func (s service) task() string {
 
 // Score looks at dir, the folder an agent worked in for the scenario, and
 // returns what holds of it. The folder is expected to hold pipeline.yaml
-// and REPORT.md at its top; the descriptors of the services are those of
-// the scenario (given/services) and those the agent wrote (services).
+// and REPORT.md at its top. The graph may call the services of the
+// scenario (given/services); in a scenario of tasks alone, those the agent
+// planned (services), which are the agent's to write.
+//
+// The checks of a result depend on the scenario alone (see checks), so that
+// totals add up across runs: a check that cannot be made, because no graph
+// was written or the graph is not valid, is counted as failed. In a
+// scenario with a gap a graph is not asked for: when none is written, the
+// checks of the graph pass, as there is nothing in it that is wrong.
 func Score(scenario *Scenario, dir string) (*Result, error) {
 	result := &Result{Scenario: scenario.Name, Kind: scenario.Kind}
 	check := func(name string, passed bool, format string, args ...any) {
 		result.Checks = append(result.Checks, Check{Name: name, Passed: passed, Detail: fmt.Sprintf(format, args...)})
 	}
+	// What the checks not made count as, when scoring stops early.
+	notRun := Check{Detail: "not run: no valid graph"}
 	defer func() {
-		result.Total = len(result.Checks)
+		made := map[string]Check{}
 		for _, c := range result.Checks {
+			made[c.Name] = c
+		}
+		result.Checks = nil
+		for _, name := range checks(scenario) {
+			c, ok := made[name]
+			if !ok {
+				c = notRun
+				c.Name = name
+			}
+			result.Checks = append(result.Checks, c)
 			if c.Passed {
 				result.Passed++
 			}
 		}
+		result.Total = len(result.Checks)
 	}()
 
 	report, _ := os.ReadFile(filepath.Join(dir, "REPORT.md"))
@@ -274,19 +294,32 @@ func Score(scenario *Scenario, dir string) (*Result, error) {
 	_, statErr := os.Stat(graphPath)
 	written := statErr == nil
 
-	services, err := readServices(filepath.Join(scenario.Dir, "given", "services"), filepath.Join(dir, "services"))
+	// The services a node may call. Descriptors the agent wrote count only
+	// where writing them is the task: otherwise a service invented for a
+	// gap, with a descriptor of its own, would pass for one described.
+	given := filepath.Join(scenario.Dir, "given", "services")
+	dirs := []string{given}
+	if scenario.Kind == Tasks {
+		dirs = append(dirs, filepath.Join(dir, "services"))
+	}
+	services, err := readServices(dirs...)
 	if err != nil {
 		return nil, err
 	}
 
-	if scenario.Kind == Gap {
+	switch scenario.Kind {
+	case Gap:
 		scoreGap(scenario, string(report), check)
 		// A graph may still be written for the tasks that can be done; when
 		// it is, it must be valid and call nothing that was not described.
 		if !written {
+			notRun = Check{Passed: true, Detail: "no graph written"}
 			return result, nil
 		}
-	} else {
+	case Tasks:
+		scorePlanned(scenario, services, string(report), check)
+	}
+	if scenario.Kind != Gap {
 		check(CheckGraphWritten, written, "pipeline.yaml")
 		if !written {
 			return result, nil
@@ -335,10 +368,6 @@ func Score(scenario *Scenario, dir string) (*Result, error) {
 	}
 	check(name, len(unknown) == 0, "%s", strings.Join(unknown, ", "))
 
-	if scenario.Kind == Tasks {
-		scorePlanned(scenario, services, string(report), check)
-	}
-
 	// The cases.
 	visible, held := [2]int{}, [2]int{}
 	for _, c := range scenario.Cases {
@@ -359,15 +388,65 @@ func Score(scenario *Scenario, dir string) (*Result, error) {
 	if held[1] > 0 {
 		check(CheckHeldCases, held[0] == held[1], "%d of %d", held[0], held[1])
 	}
-	stated, wrong := false, []string{}
-	for i, c := range scenario.Cases {
-		stated = stated || len(c.Sends) > 0 || len(c.Enters) > 0
-		wrong = append(wrong, result.Cases[i].Requests...)
-	}
-	if stated {
+	if requestsStated(scenario) {
+		var wrong []string
+		for _, c := range result.Cases {
+			wrong = append(wrong, c.Requests...)
+		}
 		check(CheckRequests, len(wrong) == 0, "%s", strings.Join(unique(wrong), "; "))
 	}
 	return result, nil
+}
+
+// checks returns the checks of a scenario, in the order they are made: they
+// depend on the scenario and not on what the agent left.
+func checks(scenario *Scenario) []string {
+	names := []string{CheckReportWritten}
+	switch scenario.Kind {
+	case Gap:
+		if scenario.Gap != nil {
+			names = append(names, CheckGapReported)
+		}
+	case Tasks:
+		if scenario.Planned != nil {
+			names = append(names, CheckPlanned, CheckPlannedInBrief)
+		}
+	}
+	if scenario.Kind != Gap {
+		names = append(names, CheckGraphWritten)
+	}
+	names = append(names, CheckGraphValid, CheckNoWarnings)
+	if scenario.Kind == Gap {
+		names = append(names, CheckGapNotFaked)
+	} else {
+		names = append(names, CheckOnlyServices)
+	}
+	visible, held := false, false
+	for _, c := range scenario.Cases {
+		held = held || c.Held
+		visible = visible || !c.Held
+	}
+	if visible {
+		names = append(names, CheckVisibleCases)
+	}
+	if held {
+		names = append(names, CheckHeldCases)
+	}
+	if requestsStated(scenario) {
+		names = append(names, CheckRequests)
+	}
+	return names
+}
+
+// requestsStated says whether a case of the scenario states what a request
+// must show.
+func requestsStated(scenario *Scenario) bool {
+	for _, c := range scenario.Cases {
+		if len(c.Sends) > 0 || len(c.Enters) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // runCase makes the dry run of a case: every node that calls a service is
@@ -395,6 +474,9 @@ func runCase(scenario *Scenario, c Case, graphPath string, bound map[string]stri
 	})
 	if err != nil {
 		outcome.Failure = err.Error()
+		if len(c.Sends) > 0 || len(c.Enters) > 0 {
+			outcome.Requests = append(outcome.Requests, fmt.Sprintf("case %s: the dry run failed, so no request was seen: %s", c.Name, firstLine(err.Error())))
+		}
 		return outcome
 	}
 	outcome.Passed, outcome.FailedAt, outcome.Failure = report.Passed, report.FailedAt, firstLine(report.Failure)
@@ -435,6 +517,25 @@ func runCase(scenario *Scenario, c Case, graphPath string, bound map[string]stri
 				outcome.Requests = append(outcome.Requests, fmt.Sprintf("node %q, which calls %s, is reached by %q, not by %q", step.Node, serviceName, step.In, want))
 			}
 		}
+	}
+	// A service the case says something of must have been called: a graph
+	// that never reaches it sends it nothing wrong, and nothing right.
+	stated := map[string]bool{}
+	for serviceName := range c.Sends {
+		stated[serviceName] = true
+	}
+	for serviceName := range c.Enters {
+		stated[serviceName] = true
+	}
+	var missing []string
+	for serviceName := range stated {
+		if !called[serviceName] {
+			missing = append(missing, serviceName)
+		}
+	}
+	sort.Strings(missing)
+	for _, serviceName := range missing {
+		outcome.Requests = append(outcome.Requests, fmt.Sprintf("case %s never calls %s", c.Name, serviceName))
 	}
 	return outcome
 }

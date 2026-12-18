@@ -84,7 +84,7 @@
   },
   "$defs": {
     "endpoint": {
-      "description": "Where the service is. Hosts and secrets as ${VAR} or ${VAR:-default}, written exactly as in the graph: nodes are matched to descriptors by these.",
+      "description": "Where the service is. Hosts and secrets as ${VAR} or ${VAR:-default}, written exactly as in the graph, whose node copies them.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

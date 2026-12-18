@@ -41,7 +41,23 @@ func TestSkillCatalogDescribesTheExpressions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	declaredVariables := []string{VarBody, VarParts, VarHeaders, VarFields, VarStatus, VarContentType, VarID, VarOrigin, VarResults}
+	// The variables are those the environments of the package declare: an
+	// expression over an event, and one that merges the results of the
+	// branches of an ensemble.
+	declaredSet := map[string]bool{}
+	for _, s := range []scope{eventScope, mergeScope} {
+		env, err := environment(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, variable := range env.Variables() {
+			declaredSet[variable.Name()] = true
+		}
+	}
+	var declaredVariables []string
+	for name := range declaredSet {
+		declaredVariables = append(declaredVariables, name)
+	}
 	var variables []string
 	for _, variable := range document.Expressions.Variables {
 		variables = append(variables, variable.Name)

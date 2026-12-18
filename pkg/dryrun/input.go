@@ -276,6 +276,16 @@ func videoFrames(ctx context.Context, input Input, data []byte, interval int) (f
 // chunks of chunkSize bytes when the source sets one (what is left over at
 // the end, less than a chunk, is not delivered, as the source waits for a
 // full one), and whole otherwise.
+//
+// This is how the source cuts audio when the stream is read as fast as it
+// comes, not what it emits in time. The RTSP source keeps a rolling buffer
+// (pkg/sources/rtsp/audio.go, startAudioFlusher): at every
+// audio_processing_interval it emits the latest audio_chunk_size bytes of the
+// buffer, so that its events overlap or skip audio depending on the timing,
+// and without a chunk size a snapshot of the buffer, which audio_max_size
+// bounds. The dry run emits consecutive chunks, or the whole file, and does
+// not apply audio_max_size: a graph that passes it can still see shorter or
+// overlapping audio from a live stream.
 func audioChunks(ctx context.Context, input Input, data []byte, chunkSize int) ([][]byte, *payload.Audio, error) {
 	var audio *payload.Audio
 	if data != nil {

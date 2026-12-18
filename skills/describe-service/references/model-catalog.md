@@ -89,7 +89,7 @@ For the same task, the user's catalog wins: it describes their models and their 
 |---|---|
 | A running service (an address) | Describe it from the service itself (step 2 of the skill). If its model is in a catalog, the entry tells what to look for (the preprocessing, the meaning of an output), to confirm, not to copy. |
 | A model, and no service | Find the model in the catalogs and choose the way of serving it for the user's platform. Not in any catalog: find the task it does and use that entry as the pattern of what a descriptor of such a service must establish; take the facts from the model's own documentation, and ask for what it does not say. |
-| Only a task | Find the task in the catalogs. Propose its models, the first one first, each with what its `notes` say and its licence, and the ways to serve them on the user's platform. The user chooses. If you cannot ask, take the first, and say so in the report. |
+| Only a task | Find the task in the catalogs. Propose its models, the first one first, each with what its `notes` say and its licence, and the ways to serve them on the user's platform. The user chooses. Only when nobody can be asked (you work unattended), take the first model and its first way of serving for the platform: that is the catalog's choice, not one from memory. Say in the report that the choice was made this way, and which other models the user could choose. |
 
 The platform is `digitalhub` when the project is a DigitalHub one (`dhcli` is set up, an `AGENTS.md` of the platform is present, the user says so), `local` when the user runs things on their machine. Entries marked `any` apply to both. Ask when it is not clear: the same model is served differently, and at a different address.
 

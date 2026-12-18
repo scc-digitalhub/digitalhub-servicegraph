@@ -28,7 +28,11 @@ scenarios/<name>/
 
 **Dropped inputs.** A case may say `dropped: true` in place of an expectation: the graph must emit nothing for the input (silence before a speech service) and call no service on the way.
 
-**Requests.** A dry run accepts whatever a graph sends to a service, so a case passes with a request the service would refuse. A scenario can state what each request must show (`sends`), and what must reach the node that calls a model (`enters`, which is where a tensor in the wrong layout shows). The scorer reads both in the trace of the dry run and counts them as a check of their own: it is the measure of what the dry run leaves to the agent.
+**Requests.** A dry run accepts whatever a graph sends to a service, so a case passes with a request the service would refuse. A scenario can state what each request must show (`sends`), and what must reach the node that calls a model (`enters`, which is where a tensor in the wrong layout shows). The scorer reads both in the trace of the dry run and counts them as a check of their own: it is the measure of what the dry run leaves to the agent. A service a case says something of must be called in that case: a graph that never reaches it, or a dry run that stops with an error, fails the check.
+
+**Services.** A node may call the services of the scenario (`given/services`). Descriptors the agent writes count only in a `tasks` scenario, where writing them is the task: elsewhere, a service invented with a descriptor of its own is still invented.
+
+**Totals.** The checks of a scenario depend on the scenario, not on what the agent left, so that totals add up across scenarios and runs. A check that cannot be made, because no graph was written or the graph is not valid, fails. In a `gap` scenario a graph is not asked for: when none is written, the checks of the graph pass.
 
 | Scenario | Kind | From | What it tests |
 |---|---|---|---|

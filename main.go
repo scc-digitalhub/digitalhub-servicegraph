@@ -112,47 +112,9 @@ func main() {
 		fmt.Println(versionLine())
 		return
 	}
-	// The flags may come before or after the configuration file.
-	validate, dry, dryRunOptionGiven := false, false, ""
-	var options dryRunOptions
-	args := make([]string, 0, len(os.Args))
-	for i := 1; i < len(os.Args); i++ {
-		arg := os.Args[i]
-		// A flag with a value is written --flag value or --flag=value.
-		flag, value, joined := strings.Cut(arg, "=")
-		valued := map[string]bool{inputFlag: true, answerFlag: true, expectFlag: true, framesFlag: true,
-			contentTypeFlag: true, headerFlag: true, fieldFlag: true}[flag]
-		switch {
-		case arg == validateFlag:
-			validate = true
-		case arg == dryRunFlag:
-			dry = true
-		case arg == jsonFlag:
-			options.json = true
-		case valued:
-			if !joined {
-				if i+1 >= len(os.Args) {
-					fmt.Fprintf(os.Stderr, "%s needs a value\n", flag)
-					os.Exit(1)
-				}
-				i++
-				value = os.Args[i]
-			}
-			if err := options.set(flag, value); err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				os.Exit(1)
-			}
-			dryRunOptionGiven = flag
-		default:
-			args = append(args, arg)
-		}
-	}
-	if !dry && dryRunOptionGiven != "" {
-		fmt.Fprintf(os.Stderr, "%s is an option of %s\n", dryRunOptionGiven, dryRunFlag)
-		os.Exit(1)
-	}
-	if options.json && !dry && !validate {
-		fmt.Fprintf(os.Stderr, "%s is an option of %s and of %s\n", jsonFlag, validateFlag, dryRunFlag)
+	validate, dry, options, args, err := parseFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 	if len(args) < 1 {
@@ -186,12 +148,65 @@ func main() {
 			slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
 		}
 		if err := dryRun(configPath, params, options, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
+			// With --json, the document of a graph that is not valid says
+			// what is wrong: nothing else is written.
+			if !errors.Is(err, errInvalid) {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+			}
 			os.Exit(1)
 		}
 		return
 	}
 	simpleYaml(configPath, params)
+}
+
+// parseFlags reads the command line, without the name of the program: the
+// mode (--validate or --dry-run), the options of a dry run, and the other
+// arguments (the configuration file and the parameter overrides). The flags
+// may come before or after the configuration file. What cannot be meant is
+// refused: both modes at once, an option of a mode that is not selected, and
+// a flag that takes one value given twice.
+func parseFlags(osArgs []string) (validate, dry bool, options dryRunOptions, args []string, err error) {
+	dryRunOptionGiven := ""
+	args = make([]string, 0, len(osArgs))
+	for i := 0; i < len(osArgs); i++ {
+		arg := osArgs[i]
+		// A flag with a value is written --flag value or --flag=value.
+		flag, value, joined := strings.Cut(arg, "=")
+		valued := map[string]bool{inputFlag: true, answerFlag: true, expectFlag: true, framesFlag: true,
+			contentTypeFlag: true, headerFlag: true, fieldFlag: true}[flag]
+		switch {
+		case arg == validateFlag:
+			validate = true
+		case arg == dryRunFlag:
+			dry = true
+		case arg == jsonFlag:
+			options.json = true
+		case valued:
+			if !joined {
+				if i+1 >= len(osArgs) {
+					return false, false, options, nil, fmt.Errorf("%s needs a value", flag)
+				}
+				i++
+				value = osArgs[i]
+			}
+			if err := options.set(flag, value); err != nil {
+				return false, false, options, nil, err
+			}
+			dryRunOptionGiven = flag
+		default:
+			args = append(args, arg)
+		}
+	}
+	switch {
+	case validate && dry:
+		return false, false, options, nil, fmt.Errorf("%s and %s cannot be given together", validateFlag, dryRunFlag)
+	case !dry && dryRunOptionGiven != "":
+		return false, false, options, nil, fmt.Errorf("%s is an option of %s", dryRunOptionGiven, dryRunFlag)
+	case options.json && !dry && !validate:
+		return false, false, options, nil, fmt.Errorf("%s is an option of %s and of %s", jsonFlag, validateFlag, dryRunFlag)
+	}
+	return validate, dry, options, args, nil
 }
 
 // loadGraph reads the graph of a configuration file and applies the
@@ -267,19 +282,30 @@ func check(path string, params map[string]string) validation {
 func validateConfig(path string, params map[string]string, out io.Writer) error {
 	result := check(path, params)
 	if !result.Valid {
-		messages := make([]string, len(result.Diagnostics))
-		for i, diagnostic := range result.Diagnostics {
-			messages[i] = diagnostic.Message
-		}
-		return errors.New(strings.Join(messages, "\n"+path+": invalid: "))
+		return invalid(result)
 	}
-	fmt.Fprintf(out, "%s: valid\n", path)
+	writeValid(out, result)
+	return nil
+}
+
+// invalid is the error of a graph that is not valid: every error, one per
+// line, each line after the first prefixed as the caller prefixes the first.
+func invalid(result validation) error {
+	messages := make([]string, len(result.Diagnostics))
+	for i, diagnostic := range result.Diagnostics {
+		messages[i] = diagnostic.Message
+	}
+	return errors.New(strings.Join(messages, "\n"+result.File+": invalid: "))
+}
+
+// writeValid describes a valid graph in a few lines, with its warnings.
+func writeValid(out io.Writer, result validation) {
+	fmt.Fprintf(out, "%s: valid\n", result.File)
 	fmt.Fprintf(out, "  source: %s\n", result.Source)
 	fmt.Fprintf(out, "  flow:   %s\n", result.Flow)
 	for _, diagnostic := range result.Diagnostics {
 		fmt.Fprintf(out, "  warning: %s\n", diagnostic.Message)
 	}
-	return nil
 }
 
 // errInvalid is what validateJSON ends with for a graph that is not valid:
@@ -343,14 +369,23 @@ func (o *dryRunOptions) set(flag, value string) error {
 	case answerFlag:
 		return pair(&o.Answers, "node")
 	case expectFlag:
+		if o.Expect != "" {
+			return fmt.Errorf("a dry run has one expectation: %s is given twice", flag)
+		}
 		o.Expect = value
 	case framesFlag:
+		if o.Input.Frames != 0 {
+			return fmt.Errorf("%s is given twice", flag)
+		}
 		frames, err := strconv.Atoi(value)
 		if err != nil || frames < 1 {
 			return fmt.Errorf("%s %q must be a number of frames, 1 or more", flag, value)
 		}
 		o.Input.Frames = frames
 	case contentTypeFlag:
+		if o.Input.ContentType != "" {
+			return fmt.Errorf("the input has one content type: %s is given twice", flag)
+		}
 		o.Input.ContentType = value
 	case headerFlag:
 		return pair(&o.Input.Headers, "name")
@@ -368,11 +403,14 @@ var errDryRunFailed = errors.New("the dry run did not pass")
 // dryRun runs one input through a graph, and writes what happened.
 //
 // The graph is validated first, as --validate does, with the parameter
-// overrides applied. Then the input is delivered as the source of the graph
-// would deliver it, and goes through the nodes. No source and no sink is
-// started, and no service is called: every node that calls one is pointed at
-// a stand-in on a loopback port, which answers with the file named for the
-// node (see package dryrun). The report is the trace of the input through
+// overrides applied: a graph that is not valid is reported with every error,
+// and with --json as the document of --validate --json (the error is then
+// errInvalid, and the document is the only thing written). A valid graph is
+// described with its warnings, as --validate does. Then the input is
+// delivered as the source of the graph would deliver it, and goes through
+// the nodes. No source and no sink is started, and no service is called:
+// every node that calls one is pointed at a stand-in on a loopback port,
+// which answers with the file named for the node (see package dryrun). The report is the trace of the input through
 // the nodes, with what every stand-in received, and the result.
 //
 // An error says that the graph is invalid, that the run could not be made,
@@ -383,21 +421,23 @@ func dryRun(graphPath string, params map[string]string, options dryRunOptions, o
 	if options.json {
 		text = io.Discard
 	}
+	result := check(graphPath, params)
+	if !result.Valid {
+		if options.json {
+			if err := writeJSON(out, result); err != nil {
+				return err
+			}
+			return errInvalid
+		}
+		return fmt.Errorf("%s: invalid: %w", graphPath, invalid(result))
+	}
+	writeValid(text, result)
+	// Validating changes the graph it is given (labels, settings applied to
+	// the process): the graph is read again for the run.
 	graph, err := loadGraph(graphPath, params)
 	if err != nil {
 		return fmt.Errorf("%s: invalid: %w", graphPath, err)
 	}
-	if _, err := app.NewApp(*graph); err != nil {
-		return fmt.Errorf("%s: invalid: %w", graphPath, err)
-	}
-	// The run changes the graph it is given, and an application keeps what
-	// it parsed of one: the graph is read again for the run.
-	if graph, err = loadGraph(graphPath, params); err != nil {
-		return fmt.Errorf("%s: invalid: %w", graphPath, err)
-	}
-	fmt.Fprintf(text, "%s: valid\n", graphPath)
-	fmt.Fprintf(text, "  source: %s\n", describeSource(graph))
-	fmt.Fprintf(text, "  flow:   %s\n", describeFlow(graph.Flow))
 	calls, err := dryrun.Calls(graph, options.Answers)
 	if err != nil {
 		return fmt.Errorf("%s: %w", graphPath, err)
