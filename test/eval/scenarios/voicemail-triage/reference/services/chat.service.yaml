@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference of the scenario: a result that passes every check. It is not
+# given to the agent.
+
+name: chat
+description: Google Gemma 3, served by Ollama through the OpenAI API.
+status: planned
+deployment:
+  task: text-generation
+  model: Google Gemma 3, as Ollama serves it (gemma3)
+  runtime: Ollama
+  catalog: "servicegraph-basic:text-generation/gemma3/ollama"
+  notes: To deploy.
+protocol: openai
+endpoint:
+  base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+  api_key: "${OLLAMA_API_KEY:-}"
+  model: gemma3
+operations: [chat, responses, completion]
+capabilities:
+  json_schema: true

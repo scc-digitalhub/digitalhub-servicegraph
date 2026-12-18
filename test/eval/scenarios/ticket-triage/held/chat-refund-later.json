@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-written-by-hand",
+  "object": "chat.completion",
+  "created": 1797587341,
+  "model": "gemma3",
+  "system_fingerprint": "fp_ollama",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"category\": \"billing\",\n  \"urgent\": false,\n  \"summary\": \"Customer asks for a refund of unused seats.\"\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 82,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens": 33,
+    "total_tokens": 115
+  }
+}

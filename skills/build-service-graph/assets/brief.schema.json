@@ -131,6 +131,13 @@
             "type": "string"
           }
         },
+        "answers": {
+          "description": "For a service, a file to answer with in this case that is not an example of its descriptor, relative to the brief: an answer written by hand, for a planned service or for an outcome no recorded answer leads to. Service name to file.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "expect": {
           "description": "An expression (CEL) over the result of the graph, with the variables of any expression (body, status, headers, parts). It must be true.",
           "type": "string",

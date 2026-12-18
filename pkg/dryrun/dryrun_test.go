@@ -201,6 +201,50 @@ func TestRun_OneInputThroughTheGraph(t *testing.T) {
 	assert.True(t, report.Passed, text_(report))
 }
 
+// The trace names the headers a node sends besides the usual ones, without
+// their values: what it was configured to send, and what it forwards of the
+// caller's. That is how forward_headers is checked.
+func TestRun_TheTraceNamesTheHeadersSent(t *testing.T) {
+	input := Input{File: "picture.jpg", Headers: map[string]string{"Authorization": "Bearer of-the-caller", "X-Tenant": "acme"}}
+	answers := map[string]string{"detect": "two.json"}
+	sent := func(graph string) string {
+		report := run(t, graph, detectorFiles(t), Options{Input: input, Answers: answers})
+		require.True(t, report.Passed, text_(report))
+		return strings.Join(step(t, report, "detect").StandIn, "\n")
+	}
+
+	// forward_headers: [] sends nothing of the caller's.
+	nothing := sent(detectorGraph)
+	assert.NotContains(t, nothing, "headers:")
+
+	// Left out, everything is forwarded, credentials included.
+	everything := sent(strings.Replace(detectorGraph, "          forward_headers: []\n", "", 1))
+	assert.Contains(t, everything, "headers: Authorization, X-Tenant;")
+	assert.NotContains(t, everything, "of-the-caller")
+
+	// A list forwards those names, and the configured headers are sent.
+	chosen := sent(strings.Replace(detectorGraph, "forward_headers: []", "forward_headers: [\"X-Tenant\"]\n          headers: {X-Api-Key: \"k\"}", 1))
+	assert.Contains(t, chosen, "headers: X-Api-Key, X-Tenant;")
+}
+
+// The report keeps the body of a request when it is text: where the value
+// of a field or the text of a prompt is read. The text form leaves it out.
+func TestRun_TheReportKeepsTheBodiesOfTheRequests(t *testing.T) {
+	report := run(t, chatGraph, chatFiles(t), Options{Input: Input{File: "picture.jpg"}, Answers: map[string]string{"inspect": "damaged.json"}})
+	require.True(t, report.Passed, text_(report))
+	require.Len(t, report.Steps[0].Sent, 1)
+	body := report.Steps[0].Sent[0]
+	assert.Contains(t, body, `"model":"gemma3"`)
+	assert.Contains(t, body, `Is the parcel damaged?`)
+	assert.Contains(t, body, `data:image/jpeg;base64,`)
+	assert.LessOrEqual(t, len(body), 2100)
+	assert.NotContains(t, text_(report), "Is the parcel damaged?")
+
+	// A picture sent as it is has no text to keep.
+	report = run(t, detectorGraph, detectorFiles(t), Options{Input: Input{File: "picture.jpg"}, Answers: map[string]string{"detect": "two.json"}})
+	assert.Empty(t, step(t, report, "detect").Sent)
+}
+
 // Without an expectation a run passes when the graph does not fail; with
 // one, the result must satisfy it.
 func TestRun_TheResultIsCheckedWithTheExpectation(t *testing.T) {
@@ -404,12 +448,12 @@ func TestRun_AModelAnswersWithTheTensorsOfItsFile(t *testing.T) {
 	report := run(t, modelGraph, modelFiles(t), options)
 	require.True(t, report.Passed, text_(report))
 	assert.Equal(t, "tensor input__0 FP32 [1 3 32 32]", step(t, report, "to-tensor").Out)
-	assert.Equal(t, []string{`received model "classifier", inputs: input__0 FP32 [1 3 32 32]; answered with cat.json`}, step(t, report, "model").StandIn)
+	assert.Equal(t, []string{`received model "classifier", inputs: input__0 FP32 [1 3 32 32], over gRPC; answered with cat.json`}, step(t, report, "model").StandIn)
 
 	rest := strings.Replace(modelGraph, "model_name: classifier", "model_name: classifier\n          protocol: rest", 1)
 	report = run(t, rest, modelFiles(t), options)
 	require.True(t, report.Passed, text_(report))
-	assert.Equal(t, []string{`received model "classifier", inputs: input__0 FP32 [1 3 32 32]; answered with cat.json`}, step(t, report, "model").StandIn)
+	assert.Equal(t, []string{`received model "classifier", inputs: input__0 FP32 [1 3 32 32], over REST; answered with cat.json`}, step(t, report, "model").StandIn)
 
 	// Without an answer the node fails, on either transport.
 	for _, graph := range []string{modelGraph, rest} {

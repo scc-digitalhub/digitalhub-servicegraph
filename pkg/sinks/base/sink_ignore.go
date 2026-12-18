@@ -64,6 +64,8 @@ func (c *IgnoreConverter) Convert(input model.OutputSpec) (streams.Sink, error) 
 	return src, nil
 }
 
+// Validate refuses any setting: the sink has none, and a setting that does
+// not exist is an error for every kind.
 func (c *IgnoreConverter) Validate(spec model.OutputSpec) error {
-	return nil
+	return util.Convert(spec.Spec, &struct{}{})
 }

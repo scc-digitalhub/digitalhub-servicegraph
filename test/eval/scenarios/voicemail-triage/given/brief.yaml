@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: voicemail-triage
+
+data:
+  media: audio
+  source:
+    kind: http
+    spec:
+      port: 8080
+      process_timeout: 180
+  notes: >
+    One voicemail per request: a WAV file, sent as the body (audio/wav). The
+    graph replies to its caller. Nothing is deployed yet. Everything will run
+    on one laptop, without a GPU.
+
+tasks:
+  - Write down what is said in the voicemail.
+  - >
+    From the text, say what the call is about: category, one of billing,
+    technical and information; and urgent, true when someone cannot work or
+    loses money now.
+  - >
+    Reply with a JSON document: transcript, the text of the voicemail;
+    category; and urgent.
+
+# No service exists: the services are to be planned.
+services: []
+
+cases: []

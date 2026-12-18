@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: ticket-triage
+
+data:
+  media: json
+  source:
+    kind: http
+    spec:
+      port: 8080
+      process_timeout: 120
+  notes: >
+    One message of a help desk per request, as {"message": "..."}. The graph
+    replies to its caller. The model runs on a laptop CPU, on the same
+    machine as the graph: an answer takes seconds.
+
+tasks:
+  - >
+    Classify the message with the chat model: category, one of billing,
+    technical and information; urgent, true when someone cannot work or loses
+    money now; summary, one line.
+  - >
+    Reply with a JSON document that has category, urgent and summary as the
+    model gave them, message, the message that was sent, and queue, the queue
+    the message goes to: on-call when it is urgent; otherwise accounts for
+    billing, support for technical, and front-desk for everything else.
+
+services:
+  - services/chat.service.yaml
+
+# The answers of a model vary from one call to the next: the case tests the
+# fields with a closed set of values, and that a summary is there, never its
+# text.
+cases:
+  - name: charged-twice
+    sample: {file: samples/charged-twice.json, content_type: application/json}
+    responses: {chat: charged-twice}
+    expect: >
+      body.queue == "on-call" && body.category == "billing" && body.urgent &&
+      body.message == "I was charged twice this month." && body.summary != ""

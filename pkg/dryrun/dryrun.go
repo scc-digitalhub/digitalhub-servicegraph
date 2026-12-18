@@ -192,6 +192,11 @@ type Step struct {
 	// StandIn is what the stand-in of the node's service received and
 	// answered.
 	StandIn []string `json:"stand_in,omitempty"`
+	// Sent holds the bodies of the first requests the node sent, when they
+	// are text (JSON on one line), each cut at 2000 bytes: where the value
+	// of a field or the text of a prompt is read. The text report leaves
+	// them out.
+	Sent []string `json:"sent,omitempty"`
 	// Error is the error the node produced.
 	Error string `json:"error,omitempty"`
 }
@@ -350,8 +355,13 @@ func bodyText(ev streams.Event) string {
 	if streams.MainPart(ev) != nil {
 		return ""
 	}
-	body := ev.GetBody()
-	if len(body) == 0 || !utf8.Valid(body) || !(textual(ev.GetContentType()) || sniff(body) == "application/json") {
+	return textOf(ev.GetBody(), ev.GetContentType())
+}
+
+// textOf returns a body as text when it is text: JSON on one line, cut at
+// maxBody bytes. Anything else gives the empty string.
+func textOf(body []byte, contentType string) string {
+	if len(body) == 0 || !utf8.Valid(body) || !(textual(contentType) || sniff(body) == "application/json") {
 		return ""
 	}
 	var compact bytes.Buffer
@@ -375,6 +385,7 @@ type recorder struct {
 	order    []string
 	nodes    map[string]*observed
 	standIns map[string][]string // node → what its stand-in received and answered
+	sent     map[string][]string // node → the bodies of its first requests, when text
 	missing  map[string]string   // node → why its stand-in had no answer
 	asked    []string            // the nodes of missing, in the order they were called
 }
@@ -392,7 +403,7 @@ type observed struct {
 }
 
 func newRecorder() *recorder {
-	return &recorder{nodes: map[string]*observed{}, standIns: map[string][]string{}, missing: map[string]string{}}
+	return &recorder{nodes: map[string]*observed{}, standIns: map[string][]string{}, sent: map[string][]string{}, missing: map[string]string{}}
 }
 
 // observe is the app.Observer of a dry run.
@@ -442,6 +453,22 @@ func (r *recorder) standIn(node, note string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.standIns[node] = append(r.standIns[node], note)
+}
+
+// maxSent is how many request bodies of a node a report keeps.
+const maxSent = 3
+
+// request records the body of a request a node sent, when it is text.
+func (r *recorder) request(node string, body []byte, contentType string) {
+	text := textOf(body, contentType)
+	if text == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sent[node]) < maxSent {
+		r.sent[node] = append(r.sent[node], text)
+	}
 }
 
 // noAnswer records that the stand-in of a node was called and had no answer
@@ -499,6 +526,7 @@ func (r *recorder) steps() ([]Step, string) {
 			}
 		}
 		step.StandIn = collapse(r.standIns[label])
+		step.Sent = append([]string(nil), r.sent[label]...)
 		if step.Count <= 1 {
 			step.Count = 0
 		}

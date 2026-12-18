@@ -4,7 +4,7 @@
 
 // Package errorlog provides the built-in "errorlog" sink kind.
 // It logs every received event as a structured slog warning, making it the
-// default error sink when no explicit error_sink is declared in the graph.
+// default error sink when the graph has no error section.
 package errorlog
 
 import (
@@ -14,6 +14,7 @@ import (
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/util"
 )
 
 // LogSink logs each event it receives as an slog.Warn entry.
@@ -74,7 +75,8 @@ func (c *LogSinkProcessor) Convert(spec model.OutputSpec) (streams.Sink, error) 
 	return NewLogSink(), nil
 }
 
-// Validate always succeeds — the log sink has no required configuration.
+// Validate refuses any setting: the sink has none, and a setting that does
+// not exist is an error for every kind.
 func (c *LogSinkProcessor) Validate(spec model.OutputSpec) error {
-	return nil
+	return util.Convert(spec.Spec, &struct{}{})
 }

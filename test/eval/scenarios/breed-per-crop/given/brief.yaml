@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: breed-per-crop
+
+data:
+  media: image
+  source:
+    kind: http
+    spec:
+      port: 8080
+  notes: >
+    One photograph per request, JPEG, sent as the body. The graph replies to
+    its caller with the result. The services run on the same machine as the
+    graph.
+
+tasks:
+  - Find the objects in the picture.
+  - >
+    For every object the detector labels dog, and only for those, find the
+    breed with the classifier, which takes one picture per request.
+  - >
+    Reply with a JSON document: count, the number of dogs, and dogs, a list
+    with one entry per dog, in the order of the detector, each with box and
+    score as the detector gave them, breed, and breed_score, the score of the
+    classifier.
+  - >
+    A picture without a dog is not an error: the reply is then count 0 and an
+    empty dogs.
+
+services:
+  - services/detector.service.yaml
+  - services/breed.service.yaml
+
+cases:
+  # dogs.jpg: two dogs, a person, and a third dog the detector takes for a
+  # cow. The classifier is asked twice, and answers the same both times.
+  - name: two-dogs
+    sample:
+      file: samples/dogs.jpg
+      content_type: image/jpeg
+    responses:
+      detector: four-objects
+      breed: one-dog
+    expect: >
+      body.count == 2 && size(body.dogs) == 2 &&
+      body.dogs.all(d, d.breed == "shetland_sheepdog" && d.breed_score > 0.9) &&
+      body.dogs[0].box.xmin == 267 && body.dogs[1].box.xmin == 899

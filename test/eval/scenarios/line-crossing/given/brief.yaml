@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: line-crossing
+
+data:
+  media: video
+  source:
+    kind: mjpeg
+    spec:
+      url: "http://${CAMERA_HOST:-localhost}:8090/stream"
+      frame_interval: 5
+  outputs:
+    - kind: stdout
+  notes: >
+    A fixed camera over the entrance of a shop, 1280 x 853, 25 frames per
+    second. The detector runs on the same machine as the graph.
+
+tasks:
+  - Find the people in each frame.
+  - >
+    Count the people who have walked in: a person is counted once, when they
+    cross the vertical line at x = 640 from left to right. Print, for each
+    frame, people (the number of people in the frame) and entered (the number
+    of people who have walked in since the graph started).
+
+services:
+  - services/detector.service.yaml
+
+cases:
+  # frame.jpg: one person, right of the line, and three animals.
+  - name: one-person
+    sample:
+      file: samples/frame.jpg
+    responses:
+      detector: four-objects
+    expect: 'body.people == 1'

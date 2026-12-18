@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: chat
+description: gemma3, a small chat model that also takes pictures, served by Ollama.
+protocol: openai
+endpoint:
+  base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+  api_key: "${OLLAMA_API_KEY:-}"
+  model: gemma3
+operations: [chat, responses, completion]
+capabilities:
+  images: true
+  json_schema: true
+  tools: false
+notes: >
+  Follows a JSON schema given as response_format, with the JSON on several
+  lines. Has no function calling in Ollama. Whether it takes audio was not
+  tried. An answer takes 2 to 10 seconds on a laptop CPU.
+examples:
+  # The chat completion for the message of samples/charged-twice.json, asked
+  # at temperature 0 for a JSON object with the fields category (billing,
+  # technical or information), urgent (a boolean) and summary (a string).
+  # Ollama 0.40.23.
+  - name: charged-twice
+    response: ../samples/chat-charged-twice.json
+    recorded: "2026-12-18"

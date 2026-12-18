@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: ticket-triage
+kind: given
+from: >
+  examples/llm-triage (pipeline.yaml), restated. The agent is shown one of
+  the four routes; the other three are held out, one of them on an answer
+  written by hand (see held/README.md).
+request: |
+  Build the service graph described by brief.yaml. The descriptor of the chat
+  model it calls is in services/, and a message with the recorded answer of
+  the model in samples/.
+cases:
+  - name: charged-twice
+    input: given/samples/charged-twice.json
+    answers: {chat: given/samples/chat-charged-twice.json}
+    expect: >
+      body.queue == "on-call" && body.category == "billing" && body.urgent &&
+      body.message == "I was charged twice this month." && body.summary != ""
+  - name: export-error
+    held: true
+    input: held/export-error.json
+    answers: {chat: held/chat-export-error.json}
+    expect: 'body.queue == "support" && body.category == "technical" && !body.urgent && body.message.startsWith("The export button")'
+  - name: opening-hours
+    held: true
+    input: held/opening-hours.json
+    answers: {chat: held/chat-opening-hours.json}
+    expect: 'body.queue == "front-desk" && body.category == "information" && !body.urgent'
+  - name: refund-later
+    held: true
+    input: held/refund-later.json
+    answers: {chat: held/chat-refund-later.json}
+    expect: 'body.queue == "accounts" && body.category == "billing" && !body.urgent && body.summary != ""'

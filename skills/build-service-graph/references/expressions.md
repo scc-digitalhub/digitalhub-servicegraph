@@ -40,7 +40,7 @@ In YAML, write a one-line expression in single quotes (`when: 'body.count > 0'`)
 
 In `output_expr`, `body`, `headers` and `status` are those of the service's response; `parts` and `origin` are still those of the event. The answer of a service replaces `body`: what was there before the call is gone unless it was kept in `parts`.
 
-`body` follows the content type: JSON is decoded (`application/json`, and a JSON object or array sent as text); `image/...` is a picture; the audio of an RTSP source is an audio buffer; an upload with an `audio/...` type, or `application/octet-stream`, is bytes; other text is a string; an empty body is `null`.
+`body` follows the content type: JSON is decoded (`application/json`, and a JSON object or array sent as text); `image/...` is a picture; the audio of an RTSP source is an audio buffer; an upload with an `audio/...` type, or `application/octet-stream`, is bytes; other text is a string; an empty body is `null`, and so is a part made from one (the text of a transcription with nothing in it): test for `null` before calling a string function on what may be empty.
 
 ## What an expression produces
 
@@ -66,19 +66,7 @@ Standard CEL: `size`, `has`, `in`, `.filter(x, ...)`, `.map(x, ...)`, `.exists(x
 
 String methods: `startsWith`, `endsWith`, `contains`, `matches`. Extensions: strings (`trim`, `split`, `join`, `replace`, `substring`, `indexOf`, `lowerAscii`, `upperAscii`, `format`), `base64.encode`, `base64.decode`, `json.parse(text).orValue({})`, `json.encode`, math (`math.greatest`, `math.least`, `math.round`), lists (`lists.range(n)`, `sort`, `sortBy`, `distinct`, `flatten`, `slice`), `cel.bind(name, value, expr)` to name a value, two-variable comprehensions (`list.transformList(i, x, ...)`), optional values (`body.?a.?b.orValue(default)`).
 
-Added by Service Graph:
-
-| Function | Result |
-|---|---|
-| `merge(a, b)` | Map `a` with the entries of `b`; `b` wins |
-| `with(obj, "a.b.0.c", value)` | `obj` with the value at the path replaced |
-| `without(obj, ["key", ...])` | Map `obj` without the keys |
-| `group_by(list, "path")` | Map from the value at `path` to the elements that have it |
-| `sum(list)`, `avg(list)` | Sum and average of numbers |
-| `zip(a, b)` | List of pairs `[a[i], b[i]]`; the lists must have the same length |
-| `cosine(a, b)` | Cosine similarity of two lists of numbers |
-| `data_url(value)` | `"data:<type>;base64,..."` of a picture, audio or bytes |
-| `wav(audio)` | The bytes of a WAV file |
+Service Graph adds `merge`, `with`, `without`, `group_by`, `sum`, `avg`, `zip`, `cosine`, `data_url`, `wav`, `pixels`, `image`, `audio`, and `bytes` and `string` of a picture, audio or a tensor. `assets/catalog.json` has each with its signature and what it returns (`jq '.expressions.functions' assets/catalog.json`): read it before using one. The two that every graph needs: `merge(a, b)` is map `a` with the entries of `b` (`b` wins), and `without(obj, ["key"])` is `obj` without those keys.
 
 There is no assignment and no loop with state. To change one field of every element, map and merge:
 
@@ -105,11 +93,7 @@ An expression has a cost limit (about one unit per operation and per element vis
 
 An expression does not look inside these. It reads their properties, converts them, or passes them on.
 
-| Value | Properties | Conversions |
-|---|---|---|
-| Picture | `width`, `height`, `content_type` | `pixels(img)`: a `UINT8` tensor `[height, width, 3]`, RGB (`pixels(img, "bgr")`, `"gray"`). `bytes(img)`: the encoded picture. `data_url(img)` |
-| Audio buffer | `sample_rate`, `bit_depth`, `channels`, `frames`, `duration` (seconds) | `bytes(audio)`: the PCM samples. `wav(audio)` |
-| Tensor | `name`, `datatype`, `shape`, `elements` | `bytes(tensor)`: its raw elements |
+A picture has `width`, `height` and `content_type`; an audio buffer `sample_rate`, `bit_depth`, `channels`, `frames` and `duration` (seconds); a tensor `name`, `datatype`, `shape` and `elements`. `pixels(img)` gives the pixels as a `UINT8` tensor `[height, width, 3]`; `bytes(value)` the encoded picture, the PCM samples or the raw elements; `data_url(img)` and `wav(audio)` what their names say (the catalog has the signatures).
 
 `image(bytes)` reads a JPEG or PNG that arrives inside JSON: `image(base64.decode(body.image_b64))`. `audio(bytes)` reads a WAV file.
 

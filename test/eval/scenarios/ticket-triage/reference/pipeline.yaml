@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent. It is the graph of
+# examples/llm-triage, with the addresses of the scenario's descriptor.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "triage"
+  nodes:
+    - type: "service"
+      name: "keep-message"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            message: 'body.message'
+
+    - type: "service"
+      name: "classify"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OLLAMA_API_KEY:-}"
+          model: "gemma3"
+          timeout: 110
+          params:
+            temperature: 0
+            response_format:
+              type: "json_schema"
+              json_schema:
+                name: "triage"
+                strict: true
+                schema:
+                  type: "object"
+                  properties:
+                    category: {type: "string", enum: ["billing", "technical", "information"]}
+                    urgent: {type: "boolean"}
+                    summary: {type: "string"}
+                  required: ["category", "urgent", "summary"]
+                  additionalProperties: false
+          messages:
+            - role: "system"
+              content: |
+                You sort the messages a help desk receives.
+                billing: payments, invoices, refunds, prices.
+                technical: something does not work.
+                information: questions about the service, opening hours, how to do something.
+                A message is urgent when someone cannot work or loses money now.
+            - role: "user"
+              content:
+                - expr: 'body.message'
+          output: "json"
+
+    - type: "switch"
+      name: "route"
+      nodes:
+        - type: "service"
+          name: "on-call"
+          when: 'body.urgent'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "on-call", "message": parts.message})'
+        - type: "service"
+          name: "accounts"
+          when: 'body.category == "billing"'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "accounts", "message": parts.message})'
+        - type: "service"
+          name: "support"
+          when: 'body.category == "technical"'
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "support", "message": parts.message})'
+        - type: "service"
+          name: "front-desk"            # no condition: the default branch
+          config:
+            kind: "transform"
+            spec:
+              expr: 'merge(body, {"queue": "front-desk", "message": parts.message})'

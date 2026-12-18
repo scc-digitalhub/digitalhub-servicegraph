@@ -273,14 +273,66 @@ func NewApp(graph model.Graph) (*App, error) {
 	}, nil
 }
 
-// Enhanced validateGraph to validate nodes recursively
+// validateGraph returns the first thing that is wrong with the graph: what
+// stops it from starting.
 func validateGraph(graph *model.Graph) error {
+	if found := diagnose(graph); len(found) > 0 {
+		return found[0].err
+	}
+	return nil
+}
+
+// Diagnostic is one thing found in a graph: an error, which stops the graph
+// from starting, or a warning, which does not.
+type Diagnostic struct {
+	// Severity is "error" or "warning".
+	Severity string `json:"severity"`
+	// Node is the node it is about (its name, or its label when it has
+	// none); empty for what is not about a node.
+	Node string `json:"node,omitempty"`
+	// Path is where in the graph it is: "input", "outputs[1]",
+	// "flow.nodes[2].nodes[0]".
+	Path string `json:"path,omitempty"`
+	// Message says what is wrong.
+	Message string `json:"message"`
+
+	err error
+}
+
+const (
+	SeverityError   = "error"
+	SeverityWarning = "warning"
+)
+
+// Diagnose returns everything that stops the graph from starting, not only
+// the first: the errors that do not depend on one another, in the order the
+// graph is checked at start-up. NewApp fails with the first of them. Like
+// NewApp, it applies the expression and media settings of the graph to the
+// process.
+func Diagnose(graph model.Graph) []Diagnostic {
+	return diagnose(&graph)
+}
+
+// collector gathers the errors of a graph.
+type collector struct {
+	found []Diagnostic
+}
+
+func (c *collector) add(node, path string, err error) {
+	c.found = append(c.found, Diagnostic{Severity: SeverityError, Node: node, Path: path, Message: err.Error(), err: err})
+}
+
+func diagnose(graph *model.Graph) []Diagnostic {
+	c := &collector{}
 	// Guard against missing required fields to avoid nil-pointer panics.
 	if graph.Input == nil {
-		return fmt.Errorf("graph is missing required 'input' field")
+		c.add("", "input", fmt.Errorf("graph is missing required 'input' field"))
 	}
 	if graph.Flow == nil {
-		return fmt.Errorf("graph is missing required 'flow' field")
+		c.add("", "flow", fmt.Errorf("graph is missing required 'flow' field"))
+	}
+	if graph.Input == nil || graph.Flow == nil {
+		return c.found
 	}
 	// Errors name a node without a name by its label, as the running graph
 	// does.
@@ -288,25 +340,25 @@ func validateGraph(graph *model.Graph) error {
 	// validate input
 	inputValidator, err := sources.RegistrySingleton.GetValidator(graph.Input.Kind)
 	if err != nil {
-		return err
-	}
-	if err := inputValidator.Validate(*graph.Input); err != nil {
-		return err
-	}
-	// Sources that only produce a stream (no request/reply mode) need somewhere
-	// to send the results.
-	if req, ok := inputValidator.(sources.OutputRequirer); ok && req.RequiresOutput() &&
-		graph.Output == nil && len(graph.Outputs) == 0 {
-		return fmt.Errorf("source kind %q has no request/reply mode and requires an 'output' or 'outputs' section", graph.Input.Kind)
+		c.add("", "input", err)
+	} else {
+		if err := inputValidator.Validate(*graph.Input); err != nil {
+			c.add("", "input", err)
+		}
+		// Sources that only produce a stream (no request/reply mode) need
+		// somewhere to send the results.
+		if req, ok := inputValidator.(sources.OutputRequirer); ok && req.RequiresOutput() &&
+			graph.Output == nil && len(graph.Outputs) == 0 {
+			c.add("", "input", fmt.Errorf("source kind %q has no request/reply mode and requires an 'output' or 'outputs' section", graph.Input.Kind))
+		}
 	}
 	// validate output
 	if graph.Output != nil {
 		outputValidator, err := sinks.RegistrySingleton.GetValidator(graph.Output.Kind)
 		if err != nil {
-			return err
-		}
-		if err := outputValidator.Validate(*graph.Output); err != nil {
-			return err
+			c.add("", "output", err)
+		} else if err := outputValidator.Validate(*graph.Output); err != nil {
+			c.add("", "output", err)
 		}
 	}
 	// validate outputs list
@@ -314,18 +366,21 @@ func validateGraph(graph *model.Graph) error {
 		seenKinds := make(map[string]int, len(graph.Outputs))
 		for i := range graph.Outputs {
 			entry := &graph.Outputs[i]
+			path := fmt.Sprintf("outputs[%d]", i)
 			// Outputs are addressed by kind in run-time params; duplicate
 			// kinds make that addressing ambiguous.
 			if prev, dup := seenKinds[entry.Kind]; dup {
-				return fmt.Errorf("duplicate outputs entry for kind %q (indices %d and %d); each kind must appear at most once", entry.Kind, prev, i)
+				c.add("", path, fmt.Errorf("duplicate outputs entry for kind %q (indices %d and %d); each kind must appear at most once", entry.Kind, prev, i))
+				continue
 			}
 			seenKinds[entry.Kind] = i
 			outputValidator, err := sinks.RegistrySingleton.GetValidator(entry.Kind)
 			if err != nil {
-				return fmt.Errorf("unknown outputs[%d] sink kind %q: %w", i, entry.Kind, err)
+				c.add("", path, fmt.Errorf("unknown outputs[%d] sink kind %q: %w", i, entry.Kind, err))
+				continue
 			}
 			if err := outputValidator.Validate(entry.OutputSpec); err != nil {
-				return fmt.Errorf("invalid outputs[%d] (%s) configuration: %w", i, entry.Kind, err)
+				c.add("", path, fmt.Errorf("invalid outputs[%d] (%s) configuration: %w", i, entry.Kind, err))
 			}
 		}
 		// At least one enabled output must exist when using the outputs list.
@@ -337,32 +392,32 @@ func validateGraph(graph *model.Graph) error {
 			}
 		}
 		if !hasEnabled {
-			return fmt.Errorf("outputs list is present but no entry has 'enabled: true'")
+			c.add("", "outputs", fmt.Errorf("outputs list is present but no entry has 'enabled: true'"))
 		}
 	}
 	// validate error_sink (optional)
 	if graph.Error != nil {
 		errSinkValidator, err := sinks.RegistrySingleton.GetValidator(graph.Error.Kind)
 		if err != nil {
-			return fmt.Errorf("unknown error sink kind %q: %w", graph.Error.Kind, err)
-		}
-		if err := errSinkValidator.Validate(*graph.Error); err != nil {
-			return fmt.Errorf("invalid error_sink configuration: %w", err)
+			c.add("", "error", fmt.Errorf("unknown error sink kind %q: %w", graph.Error.Kind, err))
+		} else if err := errSinkValidator.Validate(*graph.Error); err != nil {
+			c.add("", "error", fmt.Errorf("invalid error_sink configuration: %w", err))
 		}
 	}
-	if err := validateNodeNamesUnique(graph.Flow); err != nil {
-		return err
-	}
+	c.nodeNamesUnique(graph.Flow)
 	// The cost limit must be in place before the expressions of the graph
 	// are compiled, which validating the nodes does.
 	if err := applyExpressionSettings(graph); err != nil {
-		return err
+		c.add("", "", err)
 	}
-	if err := validateNode(graph.Flow); err != nil {
-		return err
+	before := len(c.found)
+	c.node(graph.Flow, "flow", false)
+	if len(c.found) > before {
+		// What may drop events is asked of nodes that are valid.
+		return c.found
 	}
 	replies := graph.Output == nil && len(graph.Outputs) == 0
-	return validateDroppingNodes(graph.Flow, dropRules{
+	c.droppingNodes(graph.Flow, "flow", dropRules{
 		replies: replies,
 		// Only the WebSocket source runs a graph that replies in a flow
 		// that carries many events (one per connection), where a queue can
@@ -370,9 +425,10 @@ func validateGraph(graph *model.Graph) error {
 		// flow of its own, and a queue never drops.
 		longLivedReplies: replies && graph.Input.Kind == "websocket",
 	}, false)
+	return c.found
 }
 
-// validateDroppingNodes refuses the nodes that may drop events (see
+// droppingNodes refuses the nodes that may drop events (see
 // nodes.EventDropper) where every event must be answered: in a graph that
 // replies to its caller, which would be left waiting, and in the branch of
 // an ensemble, which would wait for a result that never comes. The nodes
@@ -386,36 +442,32 @@ type dropRules struct {
 	longLivedReplies bool
 }
 
-func validateDroppingNodes(node *model.Node, rules dropRules, insideEnsemble bool) error {
+func (c *collector) droppingNodes(node *model.Node, path string, rules dropRules, insideEnsemble bool) {
 	// A queue that drops is refused in a branch by validateQueue. In a graph
 	// that replies in long-lived flows (the WebSocket source), a dropped
 	// event leaves its caller waiting for a reply until it gives up.
 	if rules.longLivedReplies && node.Queue != nil {
 		if policy, err := flow.ParseOverflowPolicy(node.Queue.Overflow); err == nil && policy != flow.OverflowBlock {
-			return fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a WebSocket graph that replies to its caller: "+
-				"add an 'output' or 'outputs' section, or use overflow %q", node.Label(), policy, flow.OverflowBlock)
+			c.add(node.Label(), path, fmt.Errorf("node %q has a queue that drops events (overflow %q), so it cannot be used in a WebSocket graph that replies to its caller: "+
+				"add an 'output' or 'outputs' section, or use overflow %q", node.Label(), policy, flow.OverflowBlock))
 		}
 	}
 	if node.Type == model.Service {
 		plugin, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {
-			return err
-		}
-		if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
+			c.add(node.Label(), path, err)
+		} else if dropper, ok := plugin.(nodes.EventDropper); ok && dropper.DropsEvents(&node.Config) {
 			switch {
 			case insideEnsemble:
-				return fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Label())
+				c.add(node.Label(), path, fmt.Errorf("node %q may drop events, so it cannot be in the branch of an ensemble or in a foreach, which need a result for every event", node.Label()))
 			case rules.replies:
-				return fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Label())
+				c.add(node.Label(), path, fmt.Errorf("node %q may drop events, so it cannot be used in a graph that replies to its caller: add an 'output' or 'outputs' section", node.Label()))
 			}
 		}
 	}
 	for i := range node.Nodes {
-		if err := validateDroppingNodes(&node.Nodes[i], rules, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach); err != nil {
-			return err
-		}
+		c.droppingNodes(&node.Nodes[i], fmt.Sprintf("%s.nodes[%d]", path, i), rules, insideEnsemble || node.Type == model.Ensemble || node.Type == model.ForEach)
 	}
-	return nil
 }
 
 // applyExpressionSettings validates the graph's expression and media settings
@@ -442,119 +494,118 @@ func applyExpressionSettings(graph *model.Graph) error {
 	return nil
 }
 
-// validateNodeNamesUnique checks that every named node in the flow tree has a
+// nodeNamesUnique checks that every named node in the flow tree has a
 // unique name, which is required for unambiguous parameter resolution.
-func validateNodeNamesUnique(flow *model.Node) error {
+func (c *collector) nodeNamesUnique(flow *model.Node) {
 	seen := map[string]bool{}
-	var check func(*model.Node) error
-	check = func(node *model.Node) error {
+	var check func(node *model.Node, path string)
+	check = func(node *model.Node, path string) {
 		if node.Name != "" {
 			if seen[node.Name] {
-				return fmt.Errorf("duplicate node name %q in graph", node.Name)
+				c.add(node.Name, path, fmt.Errorf("duplicate node name %q in graph", node.Name))
 			}
 			seen[node.Name] = true
 		}
 		for i := range node.Nodes {
-			if err := check(&node.Nodes[i]); err != nil {
-				return err
-			}
+			check(&node.Nodes[i], fmt.Sprintf("%s.nodes[%d]", path, i))
 		}
-		return nil
 	}
-	return check(flow)
+	check(flow, "flow")
 }
 
+// validateNode returns the first thing that is wrong with node or with a
+// node inside it.
 func validateNode(node *model.Node) error {
-	return validateNodeIn(node, false)
+	c := &collector{}
+	c.node(node, "flow", false)
+	if len(c.found) > 0 {
+		return c.found[0].err
+	}
+	return nil
 }
 
-// validateNodeIn validates node and its children. insideEnsemble says whether
-// node is (part of) a branch of an ensemble.
-func validateNodeIn(node *model.Node, insideEnsemble bool) error {
+// node checks node and its children, which are at path in the graph.
+// insideEnsemble says whether node is (part of) a branch of an ensemble. The
+// checks are made in the order in which a graph that starts makes them: the
+// first error found is the one that stops it.
+func (c *collector) node(node *model.Node, path string, insideEnsemble bool) {
+	fail := func(err error) { c.add(node.Label(), path, err) }
+	children := func(inside bool) {
+		for i := range node.Nodes {
+			c.node(&node.Nodes[i], fmt.Sprintf("%s.nodes[%d]", path, i), inside)
+		}
+	}
 	if !validNodeTypes[node.Type] {
-		return fmt.Errorf("invalid node type: %s", node.Type)
+		// Nothing says what the nodes inside such a node are for.
+		fail(fmt.Errorf("invalid node type: %s", node.Type))
+		return
 	}
 	if err := validateQueue(node, insideEnsemble); err != nil {
-		return err
+		fail(err)
 	}
 
 	switch node.Type {
 	case model.Sequence:
 		if len(node.Nodes) == 0 {
-			return fmt.Errorf("%s node must have child nodes", node.Type)
+			fail(fmt.Errorf("%s node must have child nodes", node.Type))
 		}
-		for i := range node.Nodes {
-			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
-				return err
-			}
-		}
+		children(insideEnsemble)
 	case model.Ensemble:
 		if len(node.Nodes) < 2 {
-			return fmt.Errorf("ensemble node must have at least two child nodes")
+			fail(fmt.Errorf("ensemble node must have at least two child nodes"))
 		}
 		if _, err := flow.ParseEnsembleSpec(node.Config.Spec); err != nil {
-			return err
+			fail(err)
 		}
-		for i := range node.Nodes {
-			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
-				return err
-			}
-		}
+		children(true)
 	case model.ForEach:
 		if len(node.Nodes) == 0 {
-			return fmt.Errorf("foreach node must have child nodes")
+			fail(fmt.Errorf("foreach node must have child nodes"))
 		}
 		if _, err := flow.ParseForEachSpec(node.Config.Spec); err != nil {
-			return err
+			fail(err)
 		}
 		// The results of the elements are matched to them by event ID: a
 		// node that starts new events cannot be part of the body.
 		for i := range node.Nodes {
 			if containsWebSocketNode(&node.Nodes[i]) {
-				return fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Label())
+				fail(fmt.Errorf("foreach node %q contains a WebSocket node, whose results do not say which element they answer", node.Label()))
+				break
 			}
 		}
 		// Like an ensemble, a foreach needs a result for everything it sends:
 		// nothing inside it may drop events.
-		for i := range node.Nodes {
-			if err := validateNodeIn(&node.Nodes[i], true); err != nil {
-				return err
-			}
-		}
+		children(true)
 	case model.Switch:
 		if len(node.Nodes) < 2 {
-			return fmt.Errorf("switch node must have at least two child nodes")
+			fail(fmt.Errorf("switch node must have at least two child nodes"))
 		}
 		defaults := 0
 		for i := range node.Nodes {
 			branch := &node.Nodes[i]
 			switch {
 			case branch.Condition != "" && branch.When != "":
-				return fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Label(), branchName(branch, i))
+				fail(fmt.Errorf("switch node %q: branch %q has both a condition and a when: set one", node.Label(), branchName(branch, i)))
 			case branch.Condition == "" && branch.When == "":
 				defaults++
 			case branch.When != "":
 				if _, err := expr.CompileCondition(branch.When); err != nil {
-					return fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Label(), branchName(branch, i), err)
+					fail(fmt.Errorf("switch node %q: branch %q has an invalid when: %w", node.Label(), branchName(branch, i), err))
 				}
 			}
 		}
 		if defaults > 1 {
-			return fmt.Errorf("switch node can have at most one branch without a condition (the default branch), found %d", defaults)
+			fail(fmt.Errorf("switch node can have at most one branch without a condition (the default branch), found %d", defaults))
 		}
 		for i := range node.Nodes {
 			if node.Nodes[i].Condition != "" {
 				node.Nodes[i].Condition = util.NormalizeJSONPath(node.Nodes[i].Condition)
 				if err := util.ValidateJSONPath(node.Nodes[i].Condition); err != nil {
-					return fmt.Errorf("invalid JSONPath condition in switch node: %s", err.Error())
+					fail(fmt.Errorf("invalid JSONPath condition in switch node: %s", err.Error()))
 				}
 			}
 		}
-		for i := range node.Nodes {
-			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
-				return err
-			}
-		}
+		children(insideEnsemble)
 	default:
 		// validate node config. The error says which node it is about.
 		named := func(err error) error {
@@ -562,20 +613,12 @@ func validateNodeIn(node *model.Node, insideEnsemble bool) error {
 		}
 		nodeValidator, err := nodes.RegistrySingleton.GetValidator(node.Config.Kind)
 		if err != nil {
-			return named(err)
+			fail(named(err))
+		} else if err := nodeValidator.Validate(&node.Config); err != nil {
+			fail(named(err))
 		}
-		if err := nodeValidator.Validate(&node.Config); err != nil {
-			return named(err)
-		}
-
-		for i := range node.Nodes {
-			if err := validateNodeIn(&node.Nodes[i], insideEnsemble); err != nil {
-				return err
-			}
-		}
+		children(insideEnsemble)
 	}
-
-	return nil
 }
 
 // validateQueue checks the queue configured in front of a node.

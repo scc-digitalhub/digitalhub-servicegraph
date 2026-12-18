@@ -1,6 +1,6 @@
 # The structure of a graph
 
-Read this when writing `pipeline.yaml`. It gives the shape of the file, what each kind of node is for, and what may not be combined. For the settings of a kind, read its page: <https://scc-digitalhub.github.io/digitalhub-servicegraph/reference/sources/>, `.../reference/sinks/`, `.../reference/nodes/` (one page per kind, such as `.../reference/nodes/service/openai/`). Settings are checked strictly: an unknown key stops the graph at start-up.
+Read this when writing `pipeline.yaml`. It gives the shape of the file, what each kind of node is for, and what may not be combined. For the settings of a kind, read its entry in `assets/catalog.json` (`jq '.sources.rtsp, .nodes.openai' assets/catalog.json`; the sections are `graph`, `sources`, `sinks`, `nodes`, `node_types` and `expressions`). It has every setting with its type and default, what may not be combined, and the operations of the `media` and `openai` nodes. Settings are checked strictly: an unknown key stops the graph at start-up.
 
 ## Contents
 

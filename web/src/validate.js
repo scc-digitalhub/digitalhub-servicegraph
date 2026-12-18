@@ -52,7 +52,8 @@ const SPEC_FIELDS = {
     websocket: ['host', 'port', 'capacity', 'max_message_size'],
     mjpeg:     ['url', 'frame_interval', 'read_timeout', 'max_retries', 'retry_backoff_ms'],
     rtsp:      ['url', 'media_type', 'frame_interval', 'jpeg_quality', 'audio_max_size',
-                'audio_processing_interval', 'audio_chunk_size', 'max_retries', 'retry_backoff'],
+                'audio_processing_interval', 'audio_chunk_size', 'max_retries', 'retry_backoff_ms',
+                'retry_backoff'],  // its older name, still read
   },
   sink: {
     file:      ['file_name'],
@@ -61,6 +62,10 @@ const SPEC_FIELDS = {
                 'max_retries', 'retry_on', 'retry_backoff_ms'],
     websocket: ['url', 'msg_type', 'params', 'headers', 'max_retries', 'retry_backoff_ms'],
     mjpeg:     ['host', 'port', 'path'],
+    // No settings: any key is refused.
+    stdout:    [],
+    ignore:    [],
+    errorlog:  [],
   },
   node: {
     http:          ['url', 'method', 'params', 'headers', 'num_instances', 'input_template', 'output_template',
@@ -208,12 +213,15 @@ export function validateInput(data) {
     if (!['video', 'audio'].includes(spec.media_type))
       errors.push({ field: 'media_type', message: 'Media type must be "video" or "audio"' })
     checkInt(errors, spec, 'frame_interval', { min: 0, label: 'Frame interval' })
-    checkInt(errors, spec, 'jpeg_quality', { min: 1, max: 100, label: 'JPEG quality' })
+    checkInt(errors, spec, 'jpeg_quality', { min: 0, max: 100, label: 'JPEG quality' })  // 0: the default
     checkInt(errors, spec, 'audio_max_size', { min: 0, label: 'Audio max size' })
     checkInt(errors, spec, 'audio_processing_interval', { min: 0, label: 'Audio processing interval' })
     checkInt(errors, spec, 'audio_chunk_size', { min: 0, label: 'Audio chunk size' })
     checkInt(errors, spec, 'max_retries', { min: 0, label: 'Max retries' })
+    checkInt(errors, spec, 'retry_backoff_ms', { min: 0, label: 'Retry backoff' })
     checkInt(errors, spec, 'retry_backoff', { min: 0, label: 'Retry backoff' })
+    if (spec.retry_backoff_ms !== undefined && spec.retry_backoff !== undefined)
+      errors.push({ field: 'retry_backoff', message: 'Set retry_backoff_ms only: retry_backoff is its older name' })
     const maxSize = Number.isInteger(spec.audio_max_size) && spec.audio_max_size > 0 ? spec.audio_max_size : 1048576
     if (Number.isInteger(spec.audio_chunk_size) && spec.audio_chunk_size > maxSize)
       errors.push({ field: 'audio_chunk_size', message: `Audio chunk size must not exceed the audio max size (${maxSize})` })
@@ -288,10 +296,10 @@ function validateWSNode(spec, errors) {
   checkTemplateXorExpr(errors, spec, 'output')
 }
 
-function validateTensors(errors, spec, field, label, { nonEmpty }) {
+function validateTensors(errors, spec, field, label, { nonEmpty, required = true }) {
   const tensors = spec[field]
   if (tensors === undefined || tensors === null) {
-    errors.push({ field, message: `${label} are required` })
+    if (required) errors.push({ field, message: `${label} are required` })
     return
   }
   if (!Array.isArray(tensors)) {
@@ -315,7 +323,8 @@ function validateOINode(spec, errors) {
   checkInt(errors, spec, 'retry_backoff_ms', { min: 0, label: 'Retry backoff' })
   checkBreaker(errors, spec)
   validateTensors(errors, spec, 'input_tensor_spec', 'Input tensors', { nonEmpty: true })
-  validateTensors(errors, spec, 'output_tensor_spec', 'Output tensors', { nonEmpty: false })
+  // Optional, and not used by the node: every output of the response is returned.
+  validateTensors(errors, spec, 'output_tensor_spec', 'Output tensors', { nonEmpty: false, required: false })
 
   const params = spec.params
   if (params && typeof params === 'object') {

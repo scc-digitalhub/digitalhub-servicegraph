@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent. (Written by an agent
+# in the first generation run of 18 December 2026, from the same brief.)
+
+# brief.yaml, data.source: one JPEG per request, as the body.
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    read_timeout: 10
+
+flow:
+  type: "sequence"
+  name: "label-replacement"
+  nodes:
+    # The detector's answer replaces the picture, and the crops are cut from
+    # it afterwards: keep it as a named part (transformations.md, row 7).
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    # detector.service.yaml, request: the picture itself is the body, whatever
+    # the content type says (row 1: nothing to convert).
+    # detector.service.yaml, response notes: image_b64 is the picture that was
+    # sent, and a graph that kept the picture as a named part does not need
+    # it; it is taken out of the answer here.
+    - type: "service"
+      name: "detect"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${DETECTOR_HOST:-localhost}:8081/detect"
+          method: "POST"
+          forward_headers: []
+          output_expr: 'without(body, ["image_b64"])'
+
+    # breeds.service.yaml, request notes: images_b64 must not be empty (an
+    # empty list is refused with status 400), and detector.service.yaml,
+    # response notes: a picture with no object gives an empty list with
+    # status 200. Such a picture goes around the classifier (row 12).
+    - type: "switch"
+      name: "any-object"
+      nodes:
+        - type: "sequence"
+          name: "classify-objects"
+          when: 'size(body.detections) > 0'
+          nodes:
+            # detector.service.yaml, response notes: box is a map with the
+            # keys xmin, ymin, xmax, ymax, in whole pixels of the picture that
+            # was sent: the crop takes it as it is, one crop per detection, in
+            # the order of the detections (row 8, crops as a list).
+            - type: "service"
+              name: "crop-objects"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - crop:
+                        boxes: 'body.detections.map(d, d.box)'
+                  output_part: "crops"
+
+            # breeds.service.yaml, request: JSON with images_b64 (the
+            # pictures in base64, one per detection, in the same order),
+            # detections (the detector's detections, in the order of the
+            # pictures) and original_image_b64 (the whole picture). In the
+            # result of an expression a picture becomes a base64 string, and
+            # a list of pictures a list of them (row 2).
+            # breeds.service.yaml, response: count and replaced_detections
+            # (label replaced by the best breed, the detector's label as
+            # original_label, its score and box kept) are what the third task
+            # prints; results, top_k and annotated_image are left out.
+            - type: "service"
+              name: "classify"
+              config:
+                kind: "http"
+                spec:
+                  url: "http://${BREEDS_HOST:-localhost}:8083/predict"
+                  method: "POST"
+                  forward_headers: []
+                  input_expr: |
+                    {
+                      "images_b64": parts.crops,
+                      "detections": body.detections,
+                      "original_image_b64": parts.image
+                    }
+                  output_expr: |
+                    {
+                      "count": body.count,
+                      "replaced_detections": body.replaced_detections
+                    }
+
+        # Default branch: nothing was found, the classifier is not called. The
+        # result has the shape of the other branch.
+        - type: "service"
+          name: "nothing-found"
+          config:
+            kind: "transform"
+            spec:
+              expr: '{"count": 0, "replaced_detections": []}'
+
+# brief.yaml, data.outputs: the caller is acknowledged at once and the result
+# is printed where the graph runs.
+outputs:
+  - kind: "stdout"
+    enabled: true
+
+# Failed events (a service that answers with an error or cannot be reached, an
+# expression that fails) are written to the log of the graph.
+error:
+  kind: "errorlog"

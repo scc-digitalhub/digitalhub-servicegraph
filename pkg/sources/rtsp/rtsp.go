@@ -5,7 +5,8 @@
 // Package rtsp provides an RTSP source that connects to an RTSP server and
 // emits events into the service-graph processing pipeline.
 //
-// Set media_type to "video" to receive MJPEG frames as RTSPVideoEvents.
+// Set media_type to "video" to receive frames as RTSPVideoEvents: MJPEG, or
+// H.264 when the binary is built with the openh264 tag.
 // Set media_type to "audio" to receive rolling LPCM snapshots as RTSPAudioEvents.
 // The codec is auto-detected from the stream; an error is returned when no
 // supported format is found.
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -301,6 +303,16 @@ func (p *RTSPSourceProcessor) Validate(input model.InputSpec) error {
 // Configuration: decode (strict), validate, apply defaults. Both Validate and
 // Convert use it so they always agree.
 func parseConfiguration(spec map[string]any) (*Configuration, error) {
+	// retry_backoff is the older name of retry_backoff_ms.
+	if old, set := spec["retry_backoff"]; set {
+		if _, both := spec["retry_backoff_ms"]; both {
+			return nil, fmt.Errorf("rtsp source: set retry_backoff_ms only: retry_backoff is its older name")
+		}
+		renamed := maps.Clone(spec)
+		delete(renamed, "retry_backoff")
+		renamed["retry_backoff_ms"] = old
+		spec = renamed
+	}
 	conf := &Configuration{}
 	if err := util.Convert(spec, conf); err != nil {
 		return nil, err
@@ -331,7 +343,7 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 		return nil, fmt.Errorf("rtsp source: max_retries must be >= 0")
 	}
 	if conf.RetryBackoff < 0 {
-		return nil, fmt.Errorf("rtsp source: retry_backoff must be >= 0")
+		return nil, fmt.Errorf("rtsp source: retry_backoff_ms must be >= 0")
 	}
 	parsed := NewConfiguration(
 		conf.URL,

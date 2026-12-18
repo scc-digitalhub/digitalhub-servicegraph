@@ -5,14 +5,37 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/httpclient"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/media"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/openaiclient"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/openinferenceclient"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/transform"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/nodes/wsclient"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/base"
+	sinkmjpeg "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/mjpeg"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/webhook"
+	sinkws "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sinks/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources"
+	srchttp "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/http"
+	srcmjpeg "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/mjpeg"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp"
+	srcws "github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/websocket"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/flow"
 )
 
 // ─── The skills folder ───────────────────────────────────────────────────────
@@ -479,4 +502,183 @@ func TestSkill_ExamplesItNamesExist(t *testing.T) {
 	if len(seen) < 15 {
 		t.Fatalf("expected the index of examples of the skill, found %d paths", len(seen))
 	}
+}
+
+// catalogField is a setting as the catalog of the build-service-graph skill
+// describes it.
+type catalogField struct {
+	Name   string         `json:"name"`
+	Type   string         `json:"type"`
+	Doc    string         `json:"doc"`
+	Fields []catalogField `json:"fields"`
+}
+
+type catalogKind struct {
+	Doc    string         `json:"doc"`
+	Fields []catalogField `json:"fields"`
+}
+
+// The catalog of the build-service-graph skill (assets/catalog.json)
+// describes the code (see AGENTS.md): every kind registered in the binary
+// and no other, and for each kind every setting of its configuration type
+// and no other, the keys of objects included; and the same for the keys of
+// a graph file and the settings of the composite nodes. A kind or a setting
+// added, removed or renamed without updating the catalog fails this test.
+// (The operations of the media and openai nodes, and the functions of
+// expressions, are checked by tests of their packages.)
+func TestSkills_CatalogDescribesTheCode(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("skills", "build-service-graph", "assets", "catalog.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Updated string `json:"updated"`
+		Graph   struct {
+			File   []catalogField `json:"file"`
+			Node   []catalogField `json:"node"`
+			Queue  []catalogField `json:"queue"`
+			Output []catalogField `json:"output"`
+		} `json:"graph"`
+		Sources   map[string]catalogKind `json:"sources"`
+		Sinks     map[string]catalogKind `json:"sinks"`
+		Nodes     map[string]catalogKind `json:"nodes"`
+		NodeTypes map[string]catalogKind `json:"node_types"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatalf("assets/catalog.json is not JSON: %v", err)
+	}
+	if document.Updated == "" {
+		t.Error("assets/catalog.json does not say when it was updated")
+	}
+
+	// The kinds, against the registries.
+	for section, compare := range map[string]struct {
+		described  map[string]catalogKind
+		registered []string
+	}{
+		"sources": {document.Sources, sources.RegistrySingleton.GetKinds()},
+		"sinks":   {document.Sinks, sinks.RegistrySingleton.GetKinds()},
+		"nodes":   {document.Nodes, nodes.RegistrySingleton.GetKinds()},
+	} {
+		var described []string
+		for kind := range compare.described {
+			described = append(described, kind)
+		}
+		sort.Strings(described)
+		registered := append([]string(nil), compare.registered...)
+		sort.Strings(registered)
+		if strings.Join(described, " ") != strings.Join(registered, " ") {
+			t.Errorf("%s: the catalog describes %v, the binary registers %v", section, described, registered)
+		}
+		for kind, k := range compare.described {
+			if k.Doc == "" {
+				t.Errorf("%s.%s has no description", section, kind)
+			}
+		}
+	}
+
+	// The settings, against the configuration types; nil for a kind that
+	// reads no settings.
+	configurations := map[string]any{
+		"sources.http": srchttp.Configuration{}, "sources.websocket": srcws.Configuration{},
+		"sources.mjpeg": srcmjpeg.Configuration{}, "sources.rtsp": rtsp.Configuration{},
+		"sinks.webhook": webhook.Configuration{}, "sinks.websocket": sinkws.Configuration{},
+		"sinks.mjpeg": sinkmjpeg.Configuration{}, "sinks.file": base.Configuration{},
+		"sinks.folder": base.FolderConfiguration{}, "sinks.stdout": nil, "sinks.ignore": nil, "sinks.errorlog": nil,
+		"nodes.http": httpclient.Configuration{}, "nodes.websocket": wsclient.Configuration{},
+		"nodes.transform": transform.Configuration{}, "nodes.media": media.Configuration{},
+		"nodes.openinference": openinferenceclient.Configuration{}, "nodes.openai": openaiclient.Configuration{},
+		"node_types.ensemble": flow.EnsembleSpec{}, "node_types.foreach": flow.ForEachSpec{},
+		"node_types.sequence": nil, "node_types.switch": nil, "node_types.service": nil,
+	}
+	for section, kinds := range map[string]map[string]catalogKind{"sources": document.Sources, "sinks": document.Sinks, "nodes": document.Nodes, "node_types": document.NodeTypes} {
+		for kind, k := range kinds {
+			name := section + "." + kind
+			configuration, known := configurations[name]
+			if !known {
+				t.Errorf("%s: this test does not know its configuration type: add it to the map above", name)
+				continue
+			}
+			if configuration == nil {
+				if len(k.Fields) > 0 {
+					t.Errorf("%s reads no settings, and the catalog describes %d", name, len(k.Fields))
+				}
+				continue
+			}
+			for _, problem := range compareSettings(reflect.TypeOf(configuration), k.Fields, name+".") {
+				t.Error(problem)
+			}
+		}
+	}
+	for name, compare := range map[string]struct {
+		configuration any
+		fields        []catalogField
+	}{
+		"graph.file": {model.Graph{}, document.Graph.File}, "graph.node": {model.Node{}, document.Graph.Node},
+		"graph.queue": {model.QueueSpec{}, document.Graph.Queue}, "graph.output": {model.OutputEntry{}, document.Graph.Output},
+	} {
+		for _, problem := range compareSettings(reflect.TypeOf(compare.configuration), compare.fields, name+".") {
+			t.Error(problem)
+		}
+	}
+}
+
+// compareSettings compares the settings a catalog describes with the
+// members of the type they are read into (by JSON tag, embedded structs
+// included), and the keys of an object where the catalog describes them.
+func compareSettings(structType reflect.Type, fields []catalogField, prefix string) []string {
+	var problems []string
+	members := jsonMembers(structType)
+	described := map[string]bool{}
+	for _, field := range fields {
+		name := prefix + field.Name
+		described[field.Name] = true
+		if field.Type == "" || field.Doc == "" {
+			problems = append(problems, fmt.Sprintf("%s has no type or no description", name))
+		}
+		member, ok := members[field.Name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s is described, and the code has no such setting", name))
+			continue
+		}
+		if len(field.Fields) > 0 {
+			inner := member
+			for inner.Kind() == reflect.Pointer || inner.Kind() == reflect.Slice || inner.Kind() == reflect.Map {
+				inner = inner.Elem()
+			}
+			// spec of a kind is a map of any: its keys are those of the kind.
+			if inner.Kind() == reflect.Struct {
+				problems = append(problems, compareSettings(inner, field.Fields, name+".")...)
+			}
+		}
+	}
+	for name := range members {
+		if !described[name] {
+			problems = append(problems, fmt.Sprintf("%s%s is a setting of the code, and the catalog does not describe it", prefix, name))
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+func jsonMembers(structType reflect.Type) map[string]reflect.Type {
+	for structType.Kind() == reflect.Pointer {
+		structType = structType.Elem()
+	}
+	members := map[string]reflect.Type{}
+	for i := 0; i < structType.NumField(); i++ {
+		member := structType.Field(i)
+		name := strings.Split(member.Tag.Get("json"), ",")[0]
+		if member.Anonymous && name == "" {
+			for inner, innerType := range jsonMembers(member.Type) {
+				members[inner] = innerType
+			}
+			continue
+		}
+		if !member.IsExported() || name == "" || name == "-" {
+			continue
+		}
+		members[name] = member.Type
+	}
+	return members
 }

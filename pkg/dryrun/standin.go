@@ -187,12 +187,38 @@ func (s *httpStandIn) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request := fmt.Sprintf("%s %s, %s", r.Method, r.URL.RequestURI(), describeRequest(body, r.Header.Get("Content-Type")))
+	if names := headerNames(r.Header); len(names) > 0 {
+		request += ", headers: " + strings.Join(names, ", ")
+	}
+	s.rec.request(s.node, body, r.Header.Get("Content-Type"))
 	if !s.received(request) {
 		refuse(w, http.StatusNotImplemented, s.noAnswer())
 		return
 	}
 	w.Header().Set("Content-Type", sniff(s.body))
 	_, _ = w.Write(s.body)
+}
+
+// usualHeaders are the headers every request has, or that say nothing of
+// the graph: they are left out of the trace.
+var usualHeaders = map[string]bool{
+	"Accept": true, "Accept-Encoding": true, "Connection": true, "Content-Length": true, "Content-Type": true,
+	"Host": true, "User-Agent": true, "Traceparent": true, "Tracestate": true, "X-Event-Id": true,
+}
+
+// headerNames returns the names of the headers of a request besides the
+// usual ones, sorted: what the node was configured to send, and what it
+// forwards of the caller's. The values are left out: they may be
+// credentials.
+func headerNames(header http.Header) []string {
+	var names []string
+	for name := range header {
+		if !usualHeaders[http.CanonicalHeaderKey(name)] {
+			names = append(names, http.CanonicalHeaderKey(name))
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // describeRequest describes the body of a request as an event is described;

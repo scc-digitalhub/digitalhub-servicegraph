@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "breed-per-crop"
+  nodes:
+    - type: "service"
+      name: "keep-image"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    # Only the dogs are kept of what the detector answers.
+    - type: "service"
+      name: "detect"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${DETECTOR_HOST:-localhost}:8081/detect"
+          forward_headers: []
+          output_expr: 'body.detections.filter(d, d.label == "dog")'
+
+    - type: "switch"
+      name: "any-dog"
+      nodes:
+        - type: "sequence"
+          name: "classify-dogs"
+          when: 'size(body) > 0'
+          nodes:
+            - type: "service"
+              name: "keep-dogs"
+              config:
+                kind: "transform"
+                spec:
+                  parts:
+                    dogs: 'body'
+            - type: "service"
+              name: "crop-dogs"
+              config:
+                kind: "media"
+                spec:
+                  input: 'parts.image'
+                  ops:
+                    - crop:
+                        boxes: 'body.map(d, d.box)'
+                    - encode: {format: "jpeg"}
+                  output_part: "crops"
+            # One call per crop: the crop is the body of the request.
+            - type: "foreach"
+              name: "per-dog"
+              config:
+                spec:
+                  items: 'parts.crops'
+              nodes:
+                - type: "service"
+                  name: "classify"
+                  config:
+                    kind: "http"
+                    spec:
+                      url: "http://${BREED_HOST:-localhost}:8084/classify"
+                      forward_headers: []
+            # The results of the foreach are in the order of the crops, which
+            # is the order of the dogs.
+            - type: "service"
+              name: "reply"
+              config:
+                kind: "transform"
+                spec:
+                  expr: |
+                    {
+                      "count": size(body),
+                      "dogs": zip(parts.dogs, body).map(p, {
+                        "box": p[0].box,
+                        "score": p[0].score,
+                        "breed": p[1].breed,
+                        "breed_score": p[1].score
+                      })
+                    }
+        - type: "service"
+          name: "no-dog"
+          config:
+            kind: "transform"
+            spec:
+              expr: '{"count": 0, "dogs": []}'

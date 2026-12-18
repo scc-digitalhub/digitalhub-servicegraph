@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: voicemail-triage
+kind: tasks
+from: >
+  examples/voicemail-triage, as tasks alone: no service is described, and the
+  agent must plan them from the basic model catalog of the describe-service
+  skill (speech recognition, then a language model), mark them as planned,
+  and say what to deploy.
+request: |
+  Build the service graph described by brief.yaml. No service exists yet and
+  I have no model in mind: choose what is needed, and tell me what I have to
+  deploy. A two-second recording to try things with is in samples/.
+planned:
+  tasks: [speech-recognition, text-generation]
+cases:
+  # Held out, and the only case: a planned service has no recorded answer to
+  # show. The answers are named by the task of the catalog the planned
+  # service comes from.
+  - name: card-reader
+    held: true
+    input: given/samples/voicemail.wav
+    content_type: audio/wav
+    answers:
+      task:speech-recognition: held/transcription.json
+      task:text-generation: held/chat.json
+    expect: 'body.transcript.contains("card reader") && body.category == "technical" && body.urgent'
+    sends:
+      task:speech-recognition: ["POST /v1/audio/transcriptions", "file (a file)"]
+      task:text-generation: ["POST /v1/chat/completions", "response_format"]

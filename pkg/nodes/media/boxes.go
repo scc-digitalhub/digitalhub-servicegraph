@@ -123,7 +123,7 @@ func readBox(value any, format string) (box, error) {
 				return box{x, y, x + w, y + h}, nil
 			}
 		}
-		return box{}, errors.New("a box given as a map has the keys xmin, ymin, xmax, ymax; x1, y1, x2, y2; or x, y, width, height")
+		return box{}, errors.New("a box given as a map has the keys xmin, ymin, xmax, ymax; x1, y1, x2, y2; or x, y, width, height (or w, h)")
 	}
 	return box{}, fmt.Errorf("a box is a list of 4 numbers or a map, got %T", value)
 }

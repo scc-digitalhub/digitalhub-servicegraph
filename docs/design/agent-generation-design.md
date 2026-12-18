@@ -23,8 +23,8 @@ The language model that writes the graph is the user's coding agent. Service Gra
 | 2 | **Two skills**, installed with `npx skills add`: `describe-service` writes service descriptors; `build-service-graph` writes the graph from them | Implemented |
 | 3 | **A model catalog** (task, model, service), from which the descriptor of a service that does not exist yet is derived. A basic one comes with `describe-service`; the user can give their own | Implemented |
 | 4 | **A dry run** (`servicegraph --dry-run`): one input is run through the graph without its source, its sinks or its services; every node that calls a service is answered with a recorded file, and the trace shows what went through each node | Implemented |
-| 5 | **A catalog of the build** (`servicegraph --catalog`): every kind, setting, media operation and expression function of that build, as data | Proposed |
-| 6 | **An evaluation set**: briefs with known good outcomes, to measure whether a change to any of the above makes agents better or worse | Proposed |
+| 5 | **A catalog** (`assets/catalog.json` of the `build-service-graph` skill): every kind, setting, media operation and expression function, kept in step with the code by the instructions of `AGENTS.md` and by tests; and `--validate` that reports every error, with warnings, also as JSON | Implemented |
+| 6 | **An evaluation set**: scenarios with known good outcomes and cases held out, to measure whether a change to any of the above makes agents better or worse | Implemented: six scenarios, one run |
 
 The output is one graph file. The brief, the descriptors and the cases are kept next to it: they are the record of what was asked. Each case is one dry run of the graph, which runs without the models.
 
@@ -130,7 +130,7 @@ cases:
 - **`data`** is the data flow model. `media` is what an event carries. `source` and `outputs` use the syntax of a graph, so they are copied into the result unchanged, and a brief for a camera states `kind: rtsp`, `media_type`, `frame_interval` as a graph does. `notes` is free text for what has no field: frame rate, resolution, codec. The agent derives decisions from it (an H.264 camera needs the media build variant; 25 frames per second into a slow model needs a queue).
 - **`tasks`** are sentences, in order. They are not a taxonomy: a list of task types would have to be maintained and would never be complete. What makes them checkable is the cases.
 - **`services`** lists the descriptors of the services the graph may call: the models, and the stores and notification endpoints it writes to on the way. The agent must not call anything else, and says so when a task has no service that can do it.
-- **`cases`** are each one dry run of the graph. A case names a sample input, which example response each service gives for it, and an `expect`: a [CEL expression](../../README.md#expressions) over the result, with the variables of any expression (`body`, `headers`, `status`). A case may expect a failure (`expect: 'status == 422'`). The agent proposes cases from the tasks and the user confirms them; at least one case per branch the tasks imply (found something, found nothing).
+- **`cases`** are each one dry run of the graph. A case names a sample input, which example response each service gives for it, and an `expect`: a [CEL expression](../../README.md#expressions) over the result, with the variables of any expression (`body`, `headers`, `status`). A case may expect a failure (`expect: 'status == 422'`). An answer that is not an example of a descriptor (one written by hand, for a planned service or for an outcome no recording leads to) is named under `answers`, service to file. The agent proposes cases from the tasks and the user confirms them; at least one case per branch the tasks imply (found something, found nothing).
 
 The brief is a file even when the request was a conversation. The agent writes it and shows it before generating. This costs one confirmation and gives a record, a way to regenerate after a service changes, and the input format of the evaluation set.
 
@@ -246,7 +246,7 @@ Besides what the examples above show, the formats have: `graph` in a brief (the 
 
 The descriptors above assume a service to describe. Often there is none yet: the user knows what must be done ("find the people lying down", "write down the voicemails"), perhaps which model should do it, and expects the graph to tell what to deploy. Asking for a complete descriptor first would turn the order of work around, and an agent left without one would choose a model from memory and invent its contract, which is the main failure this design exists to prevent.
 
-A **model catalog** closes the gap. (It is not the catalog of [section 5](#5-the-catalog-of-a-build), which describes what a build of Service Graph supports; this one describes models and services.) It maps **task → model → service**:
+A **model catalog** closes the gap. (It is not the catalog of [section 5](#5-the-catalog), which describes what a graph may contain; this one describes models and services.) It maps **task → model → service**:
 
 ```yaml
 name: servicegraph-basic
@@ -400,54 +400,59 @@ Rules that are not about one hop:
 
 The reference carries this list, so that an agent recognises a gap from the tasks, before it writes anything. Each gap an agent reports in real use adds evidence of demand to the lists of the other designs.
 
-### 5. The catalog of a build
+### 5. The catalog
 
-`servicegraph --catalog` prints what the build supports, as JSON:
+The `build-service-graph` skill carries `assets/catalog.json`: what a graph may contain, as data.
 
 ```json
 {
-  "version": "0.2.0",
-  "build": {"jpeg_codec": "go", "h264": false},
-  "sources": {"rtsp": {"requires_output": true, "fields": [
-    {"name": "url", "type": "string", "required": true, "doc": "RTSP stream address"},
-    {"name": "frame_interval", "type": "int", "default": 1, "doc": "Emit one out of every N frames (video only)"}
+  "name": "servicegraph",
+  "updated": "2026-12-18",
+  "notes": ["It describes the code of the release the skill was installed from ...", "An RTSP camera that sends H.264 video needs the media variant ..."],
+  "graph": {"file": ["..."], "node": ["..."], "queue": ["..."], "output": ["..."]},
+  "sources": {"rtsp": {"doc": "...", "requires_output": true, "fields": [
+    {"name": "url", "type": "string", "required": true, "role": "address", "doc": "RTSP stream address"},
+    {"name": "frame_interval", "type": "int", "default": "1", "doc": "Emit one frame out of every N (video only)"}
   ]}},
   "sinks": {"...": {}},
-  "nodes": {"http": {"fields": [
+  "nodes": {"http": {"doc": "...", "calls_service": true, "notes": ["..."], "fields": [
     {"name": "input_expr", "type": "string", "role": "expression", "result": "body", "excludes": ["input_template"], "doc": "..."}
-  ]}},
-  "node_types": {"foreach": {"spec": ["..."], "body_may_not_contain": ["websocket", "dropping nodes"]}},
-  "media_ops": {"to_tensor": {"accepts": ["image", "audio"], "produces": "tensor", "drops": false, "params": ["..."]}},
-  "openai_operations": {"transcription": {"path": "/audio/transcriptions", "encoding": "multipart", "requires": ["model", "file"]}},
+  ]},
+    "media": {"operations": [{"name": "to_tensor", "accepts": ["image", "audio"], "produces": "tensor", "params": ["..."]}]},
+    "openai": {"operations": [{"name": "transcription", "path": "/audio/transcriptions", "encoding": "multipart", "requires": ["model", "file"]}]}},
+  "node_types": {"foreach": {"fields": ["..."], "notes": ["Its body may not contain a websocket node, a node that may drop events, nor a queue that drops."]}},
   "expressions": {
-    "variables": [{"name": "results", "where": ["ensemble merge"], "doc": "..."}],
-    "functions": [{"name": "merge", "signature": "merge(map, map) -> map", "doc": "..."}]
+    "variables": [{"name": "results", "where": "the merge expression of an ensemble", "doc": "..."}],
+    "functions": [{"name": "merge", "signature": "merge(map, map) -> map", "doc": "..."}],
+    "notes": ["..."]
   }
 }
 ```
 
-`--catalog --format markdown` prints the same as a compact reference an agent can read directly.
+It is about 100 KB, more than an agent should read for one node: the skill tells it to read one kind at a time (`jq '.nodes.http' assets/catalog.json`).
 
-Why it comes from the binary: the agent targets a version (the image that will run the graph, default or media variant), and the binary of that version is the only source that cannot be out of date. `docker run --rm <image> --catalog` answers "does this version have `foreach`, was this built with H.264" without a web lookup.
+**Why a file of the skill, and not a mode of the binary.** The skill reads a file directly, with no binary at hand. A catalog printed by the binary needs a package, an interface on every plugin and a table of descriptions in each of eighteen packages, kept for one reader. What the file gives up is the version: it describes the code of the release the skill was installed from, not the binary that will run the graph. Installing the skills at the tag of that release (`npx skills add ...@<version>`) keeps the two together, and `--validate` with the binary that runs the graph has the last word.
 
-Implementation:
+**How it is kept in step.** The file is written by hand. [`AGENTS.md`](../../AGENTS.md) at the root of the repository tells a coding agent which changes to the code require which change to the catalog, and how an entry is written (every statement from the code; required only when validation refuses the graph without it; a default never guessed). Tests fail when the two drift apart:
 
-- Kinds come from the three registries (`GetKinds`). Each plugin gains an optional capability, in the pattern of `EventDropper` and `OutputRequirer`: `Describe()` returns its fields. The descriptions are a table written next to the plugin's `Configuration` type. A test per plugin compares the table with the JSON tags of the type by reflection, so a setting cannot be added without being described; this is the mechanism of the two tests that guard the designer's lists (`ui_test.go` in `pkg/nodes/media` and `pkg/nodes/openaiclient`), applied on the Go side.
-- Media operations already declare what they accept and produce and whether they drop events (`opSpec` in `pkg/nodes/media/ops.go`); their parameter schemas gain a description.
-- The operations of the `openai` node are already a table in its code (`operations` in `pkg/nodes/openaiclient/config.go`: path, required fields, JSON or multipart, whether it streams); the catalog prints it.
-- Expression functions are listed from the CEL environment of `pkg/expr`, with a description table for those the project adds.
-- The designer can then take its lists from the catalog (a JSON file generated at build time) instead of keeping `SPEC_FIELDS`, `MEDIA_OPS` and `OPENAI_OPERATIONS` by hand. The duplication grew with the `openai` node, which needed a second Go test to guard it. Removing it is listed as a follow-up, not a requirement of this feature.
+- `TestSkills_CatalogDescribesTheCode` compares the kinds with the three registries, and every setting with the JSON tags of the configuration type of its kind, nested keys included, in both directions; the keys of a graph file, of a node, of a queue and of an entry of `outputs` with the types of `pkg/model`; the settings of `ensemble` and `foreach` with those of `pkg/streams/flow`.
+- A test in `pkg/nodes/media` compares the operations with the registry of the node (names, what each accepts, whether it drops events) and builds each with every parameter described; one in `pkg/nodes/openaiclient` compares the operations with the node's table (path, encoding, required fields, streaming); one in `pkg/expr` compares the functions with the `cel.Function` declarations of the package and the variables with its constants.
+
+They check names and structure. A default that changes, a value no longer accepted, a rule that is new: none of these fails a test, and is caught only by the agent, or the person, who changes the code and follows `AGENTS.md`. A parameter added to a media operation is not caught either: the parameters are decoded into structs declared inside functions, which a test outside the code cannot list.
+
+The descriptions were written from the code on 18 December 2026, by reading every plugin against the README. That reading turned up a dozen places where the README, the code and the designer disagreed; each was resolved (see [Tasks](#tasks), phase 4), and on each of them the README, the catalog and the code now agree, and the designer where it checks the setting.
 
 ### 6. Checking a graph
 
-The binary has two checks, and an agent building a graph needs no other mode: `--validate` and `--dry-run`. Both exist; what is proposed for `--validate` is below.
+The binary has two checks, and an agent building a graph needs no other mode: `--validate` and `--dry-run`. Both exist.
 
-**`--validate`, for an agent.** Two changes to what exists:
+**`--validate`, for an agent.** Three things were added to what existed:
 
-- `--json` prints the result as data: the description of the graph when valid, and otherwise a list of diagnostics, each with the node (its name, or its label when it has none), the path of the setting (`flow.nodes[2].config.spec.expr`), the message and, for an expression, the position in it.
-- All independent errors are reported, not the first. Today every fix costs a run; an agent with five misspelled settings needs five rounds.
+- **Every error is reported**, not the first: an agent with five misspelled settings needed five rounds. The checks are those of start-up, made in the same order, and gathered: the first of them is still the message the application stops with, and `NewApp` is unchanged. Only independent errors are gathered: whether a node may drop events is asked once the nodes are valid. A file that cannot be read as a graph (not YAML, an unknown key in the structure) has that one error.
+- **Warnings** for what is valid and should not be generated: an `http` node or a `webhook` sink without `forward_headers`, a credential written in the file (`api_key`, or a header that carries one, without a `${VAR}` placeholder, looked for in the text of the file before the placeholders are replaced), nodes without a name, a camera source in front of a node that calls a service with no queue on the way. They do not change the exit status.
+- **`--json`** prints the result as data: whether the graph is valid, its description when it is, and the diagnostics, each with its severity, the node (its name, or its label when it has none), the path of the node or section in the file (`flow.nodes[2]`) and the message.
 
-It also gains warnings for what is valid but should not be generated: an HTTP node or a webhook sink without `forward_headers`, a literal `Authorization` or `api_key` value, an unnamed node, a stream source feeding a service node with no queue anywhere in front of it. They do not change the exit status.
+What is not there: the path stops at the node (`flow.nodes[2]`, not `flow.nodes[2].config.spec.expr`), and the position of a fault inside an expression is part of the message, not a field. The plugins return plain errors; a path to the setting needs each of them to say which setting an error is about.
 
 **`--dry-run`: one input through the graph.** The check that addresses the main failure: a graph that is valid and wrong shows it when it runs on what its services answer.
 
@@ -480,7 +485,7 @@ It takes a graph, one input, and a file per node that calls a service. It reads 
 4. The source and the sinks are not started: the events enter through a channel and the results, errors included, are collected. An observer in `pkg/app` records what enters and leaves each node.
 5. Every result is checked with `--expect` when it is given. Without it the run passes when no result is an error. An input that is meant to fail is expected by testing `status`; any other expectation is about a result, and does not pass on an error event even when the expression happens to hold for its body. A run with no result at all (a node dropped the event) fails.
 
-The report is the graph as valid with what its nodes call, then the trace: for every node, what went in and what came out, summarized (content type; for JSON the structure without the values; for an image its size; for a tensor its name, type and shape; the named parts), what its stand-in received and answered, and the error at the node that made it; then the result, with its body when that is text. A failure is attributed to the service node that made the error, or, when none did (a switch that matches nothing), to the innermost composite node it came out of. A node that saw several events (the frames of the input, the elements of a foreach) is shown with the first and their number. `--json` gives the same as one document. This is the `label_replacement` example with one field misspelled:
+The report is the graph as valid with what its nodes call, then the trace: for every node, what went in and what came out, summarized (content type; for JSON the structure without the values; for an image its size; for a tensor its name, type and shape; the named parts), what its stand-in received and answered, and the error at the node that made it; then the result, with its body when that is text. Of a request the trace shows the method, the path with its query, the form of the body, the tensors and the transport of a model, and the names of the headers sent besides the usual ones, never their values; `--json` also carries the bodies of the first requests of each node, where the value of a field or the text of a prompt is read. A failure is attributed to the service node that made the error, or, when none did (a switch that matches nothing), to the innermost composite node it came out of. A node that saw several events (the frames of the input, the elements of a foreach) is shown with the first and their number. `--json` gives the same as one document. This is the `label_replacement` example with one field misspelled:
 
 ```text
 dry run: FAILED at node "crop"
@@ -532,7 +537,7 @@ Implementation notes:
 - **The hand-over.** Step 2 of `build-service-graph` says: a descriptor that exists is used as it is; one that is missing is written with `describe-service`; and when that skill is not installed, stop and tell the user, never write a descriptor from memory. Each skill refers to the other by name, not by file.
 - **What they share.** The descriptor format belongs to `describe-service`. `build-service-graph` has a summary of how to read one, and a test checks that the summary names every key of the format.
 
-The skills are procedures, not descriptions of Service Graph: they change when the way of working does. Facts that change with the version are to come from the catalog of the build; until it exists, the references carry them and point to the documentation site for the settings of each kind.
+The skills are procedures, not descriptions of Service Graph: they change when the way of working does. Facts that change with the version come from the catalog of the skill (section 5): the skills tell the agent to read the kind it is about to use (`jq '.nodes.http' assets/catalog.json`) instead of writing a setting from memory, and the references no longer carry the table of functions.
 
 **Ownership and distribution.** The skills, their references and the schemas are owned by this repository: they change in the same pull requests as the code they describe, and are tagged with it. `skills/` at the root is the layout the [`skills`](https://github.com/vercel-labs/skills) command line tool looks for, and holds nothing but skill folders.
 
@@ -681,13 +686,16 @@ No service was added: cropping, resizing and normalization, which the `label_rep
 
 ### 11. Evaluation
 
-A change to the skill, the reference or the catalog is judged by whether agents produce better graphs, which reading the change cannot tell. The evaluation set makes it measurable.
+A change to the skill, the reference or the catalog is judged by whether agents produce better graphs, which reading the change cannot tell. The evaluation set makes it measurable. It is in [`test/eval`](../../test/eval/README.md).
 
-- **A scenario** is a brief with its descriptors and samples, and two sets of cases: those the agent sees, and held-out ones it does not (typically the empty and the failing inputs), which test whether the graph is right and not only fitted to the visible cases.
-- **Two kinds of scenario**: with descriptors given (the services exist), and with tasks alone, where the agent must derive planned services from a catalog. The second kind is scored on the choice too: a model of the catalog and not one from memory, the way of serving of the scenario's platform, nothing added to what the entry states, the planned services listed in the report.
-- **Seeds**: about a dozen of the 33 examples, restated as briefs, chosen across the three families of the release notes (models behind the OpenAI API; Open Inference models with no Python in the path; video, routing and operations), with variants (the classifier over HTTP per crop instead of a batch tensor; the camera as H.264 RTSP instead of MJPEG). Two or three scenarios ask for something the graph cannot do (people counted as they cross a line), to test that the gap is reported.
-- **Measures** per scenario: the graph validates; the visible cases pass; the held-out cases pass; the number of validate and dry-run rounds; no service outside the brief; no transformation delegated to a new service when the catalog has it; gaps reported where the scenario has one.
-- **Running it**: a script that gives each brief to an agent in a clean checkout and scores the folder it leaves. It is run on demand and before a release of the skill, with the agent and model recorded next to the results. It is not part of CI: it costs money and its results vary from run to run. CI runs only the deterministic parts (schemas, the test data of the dry run, catalog tests).
+- **A scenario** is a folder: what the agent is given (a brief, the descriptors of its services, the samples of the cases it is shown), what it is not (the inputs and answers of the cases held out), and a reference result that passes every check, which proves that the scenario can be met.
+- **Cases held out** (the empty input, the branches not shown, a field that must not be there) test whether the graph does what was asked and not only what the case shown tests. The example `label_replacement`, scored on the scenario that restates it, passes the case shown and neither of the two held out.
+- **Three kinds of scenario**: with descriptors given (the services exist); with tasks alone, where the agent must derive planned services from a catalog; and with a task a graph cannot do, where the agent must say so. The second kind is scored on the choice too: the planned services name entries of the basic catalog for the tasks of the scenario, are marked as planned, and the report says what to deploy. The third on the report naming the gap, and on no service being invented to fill it.
+- **Requests are scored on their own.** The dry run accepts any request, so a case passes with one the service would refuse. A scenario states what each request must show, and what must reach the node that calls a model; the scorer reads both in the trace. A tensor in the wrong layout, and a field under another name, pass every case and fail this check. It is the measure of what the simplified dry run leaves to the agent.
+- **Measures** per scenario: a report is written; the graph validates; it has no warnings; it calls only the services described; the cases shown pass; the cases held out pass; the requests are what the services take; and, by kind, the planned services and the gap. The number of validate and dry-run rounds is what the agent says it made: the scorer sees a folder, not a session.
+- **Running it**: `evalset prepare <folder>` makes a clean working folder per scenario, with what is given, the two skills, the binary of the checkout and the request; any agent is then started in each; `evalset score <folder>` scores what was left. It is run on demand and before a release of the skills, with the agent and model recorded next to the results. It is not part of CI: it costs money and its results vary from run to run. CI runs the deterministic parts: every scenario is consistent and its reference passes, and the scorer tells a wrong result from a right one.
+
+What it does not control: isolation is by instruction (the prompt tells the agent to stay in its folder and off the network; an agent that reads the repository finds the references); the services do not run; and a report is read by the words it must contain. The results of the first run are under [Tasks](#tasks), phase 5.
 
 ## Decisions and rejected alternatives
 
@@ -707,23 +715,24 @@ A change to the skill, the reference or the catalog is judged by whether agents 
 | The dry run takes a graph, one input and the answers of its nodes; the brief and the descriptors are documents of the skills | **A dry run driven by the brief** (`--dry-run --brief`): the documents read strictly, every node matched with a descriptor, every case run, each request checked by its stand-in against the descriptor. | One thing to explain, usable on any graph by hand, and the formats of the skills are free to change without a release of the binary. It gives up the check of requests, which found three of five seeded faults, and the cases as one regression command; both are now the agent's work. The evaluation is to say whether that is enough. |
 | Stand-ins are servers; nodes are not mocked | **Mock transports inside the nodes.** | A server on loopback exercises the node's real request building, headers and tensor encoding with no test-only code in the nodes, and the runtime parameters already redirect a node. |
 | The examples are the patterns; the repository holds no briefs or descriptors of them | **A folder of recipes** for agents. **A brief and descriptors in each example.** | With 33 examples run against real services, almost every pattern has one, and a second set of graphs would have to be kept in step. Briefs and descriptors of examples are test material, written when the dry run and the evaluation need them. |
+| The settings of a kind are described in a table next to its configuration type, checked by a test | **A `doc` tag on every member** of the configuration types. **Descriptions generated from the comments** of the types. **The README as the source.** | A table in a file of its own changes no existing type, holds what a tag cannot (several sentences, the keys of a nested object, what excludes what), and the test makes it as hard to forget as a tag. Comments and the README are written for other readers, and were found to disagree with the code in a dozen places. |
 | Command-line tool | **An MCP server** exposing validate and dry run as tools. | Every coding agent has a shell; the platform's rule is CLI first. A wrapper can be added when an agent without a shell needs it. |
-| The catalog of a build is printed by the binary | **A hand-written reference only**; **a JSON Schema of the graph** as the single source. | A reference drifts, and cannot answer for the version in use. A JSON Schema describes structure but not media operations' kinds, expression variables or structural limits. |
+| The catalog is a JSON file of the skill, written by hand and checked by tests | **The catalog printed by the binary**, from descriptions in each plugin. **A hand-written reference only**, without tests. **A JSON Schema of the graph** as the single source. | The skill reads a file directly, with no binary, and no code is kept in eighteen packages for one reader. A reference without tests drifts. A JSON Schema describes structure but not the kinds of media operations, expression variables or structural limits. The price: the file describes the release of the skills, not the binary in use, and a changed default or rule is caught by no test. |
 
 ## Compatibility
 
 - Graphs do not change: no new key, no new node. A generated graph is an ordinary graph.
-- `--version`, `--help` and `--dry-run` are new and implemented; the stand-ins add no dependency, as their HTTP, WebSocket and gRPC servers use packages the project already has. A dry run on a video or on compressed audio uses `ffmpeg` when it is installed, and nothing else needs it. `--catalog` is proposed.
+- `--version`, `--help` and `--dry-run` are new and implemented; the stand-ins add no dependency, as their HTTP, WebSocket and gRPC servers use packages the project already has. A dry run on a video or on compressed audio uses `ffmpeg` when it is installed, and nothing else needs it. `--validate --json` is new and implemented; the catalog is a file of the skill, not a mode of the binary. `--validate` now prints every error where it printed the first, one per line in the same form, and prints warnings after the description of a valid graph: a script that compares its output exactly must allow for the lines of the warnings. The exit status is as before.
 - `--validate` without `--json` keeps its output and exit status. Reporting several errors will change the text on standard error for graphs with more than one; the first line stays the first error.
-- The optional `Describe()` capability of [section 5](#5-the-catalog-of-a-build) does not affect plugins that lack it.
 
 ## Risks and open questions
 
 | Item | Risk or question | How it is settled |
 |---|---|---|
-| Requests are not checked | A graph sends a service what it does not take, the dry run passes because the stand-in answers anyway, and the fault shows only against the service. | The trace shows every request; the skill has the agent compare each with the descriptor, and names the layout of a tensor as the trap the shape hides. The evaluation measures how often a wrong request gets through; if often, the stand-ins can be given the descriptors again, as an option. |
+| Requests are not checked | A graph sends a service what it does not take, the dry run passes because the stand-in answers anyway, and the fault shows only against the service. | The trace shows every request; the skill has the agent compare each with the descriptor, and names the layout of a tensor as the trap the shape hides. The evaluation scores the requests on their own (section 11): none was wrong in the first run, on six scenarios. If later runs show otherwise, the stand-ins can be given the descriptors again, as an option. |
 | Documents no tool reads | A misspelled key in a brief, a descriptor or a catalog, or a file that does not exist, goes unnoticed. | Each skill has a step that reads its documents against the schema; the schemas are tested against what the skills show. A check of their own was considered and not kept (see [Decisions](#decisions-and-rejected-alternatives)). |
 | Cases are not rerun | The cases are command lines in a report: a graph changed later is not checked against them unless someone reruns each. | The report gives the commands. A runner of the cases of a brief is listed under phase 6. |
+| The evaluation set is too easy | Every check passed in the first run. A set on which everything passes says that nothing is badly broken, and cannot tell a better skill from a worse one. | Harder scenarios are listed under phase 6 (decoding the output of a pose model, retrieval with three services, an ensemble, a camera with audio), and more than one run per scenario, with other agents and smaller models. A scenario is best taken from a graph an agent got wrong. |
 | Wrong descriptor, or a stale answer | The dry run passes and the graph fails on the real service, because the descriptor or a recorded answer is not what the service does. | No tool compares a descriptor with its service. The agent runs the graph against the service before hand-over when it is reachable and the user agrees; the report states when it was not. A descriptor says which of its examples were recorded and which written by hand. |
 | Few recorded answers | Recording is a manual step, and for an Open Inference model a laborious one: descriptors keep hand-written examples or none. A node without an answer stops a dry run. | An answer written from the descriptor is allowed, named so that it shows, and reported as written: the run then proves that the graph handles an answer of that form. If the lack of recordings proves to be what lets wrong graphs through, recording becomes an option of the dry run. |
 | The hand-over between the skills | The agent building a graph does not load `describe-service` and writes the descriptors from memory; or only one skill is installed. | The graph skill names the other at the step where it is needed, says what to do when it is missing, and forbids writing a descriptor without it. Both are installed by default. It worked in the one run made; the evaluation measures it. |
@@ -736,7 +745,7 @@ A change to the skill, the reference or the catalog is judged by whether agents 
 | Answers of language models vary | A case that passed against the real service fails the next time, or a graph is fitted to one recorded answer. | Dry runs replay recorded answers; cases over a model's answer test structure and closed sets, not text. The graph's own defence is the schema and the checks after the model. |
 | Agents skipping the checks | An agent may hand over a graph without running them. | The skills make the checks steps of the procedure, reported with their output; the evaluation scores a missing check as a failure. |
 | Deployment on the platform | The knowledge base of DigitalHub 0.16 has no Service Graph runtime. How a graph file reaches a running container is not defined here. | Out of scope for now: the skill ends with a checked graph and the run command. To be settled with the platform team before a deployment step is added. |
-| Size of the references | The six reference files are 70 to 420 lines, about 1,100 in all: without the catalog of the build, they have to say what each kind is for. | They are read one at a time, at the step that needs them. When the catalog of the build exists, what it can print leaves the references. |
+| Size of the references | The six reference files are 70 to 420 lines, about 1,100 in all: without a catalog, they had to say what each kind is for. | They are read one at a time, at the step that needs them. What the catalog holds (the table of functions, the settings) has left them. |
 
 ## Roadmap
 
@@ -746,11 +755,11 @@ Sizes: S up to two days, M up to a week, L more than a week.
 |---|---|---|---|
 | 1 | Skills, formats and model catalog; distribution | M | Done, 18 December 2026 |
 | 2, 3 | Dry run: one input through the graph on recorded answers, the trace | L | Done, 18 December 2026 |
-| 4 | Catalog of the build, and `--validate` for agents | M | Next, or 5 |
-| 5 | Evaluation set | M | Next, or 4 |
+| 4 | Catalog, and `--validate` for agents | M | Done, 18 December 2026 |
+| 5 | Evaluation set, and a first run | M | Done, 18 December 2026: six scenarios of the dozen planned, one run |
 | 6 | By demand | — | — |
 
-With the dry run in place, the two remaining phases are independent. The evaluation says whether agents with the skills and the dry run produce right graphs, which nothing so far measures; the catalog of the build removes what the skills' references repeat of the README. The evaluation has become the more pressing of the two: it is what says whether a dry run that leaves the requests to the agent is enough.
+The phases of the design are done. What remains is by demand (phase 6), and the first of it is to make the evaluation set able to tell a better skill from a worse one: in its first run every check passed.
 
 ## Tasks
 
@@ -770,7 +779,7 @@ Done on 18 December 2026. The files are in `skills/`, their tests in `skill_test
 
 Not verified: the release workflow, which runs only when a release is published; installing the skills at a release tag, as no tag holds the folder yet.
 
-Two generation runs were made with a fresh agent that had only the skills and the binary. They are single runs, not a measure; the evaluation set of phase 5 is.
+Two generation runs were made with a fresh agent that had only the skills and the binary. They are single runs, not a measure; the evaluation set of phase 5 is the start of one.
 
 | Run | Given | Result |
 |---|---|---|
@@ -813,31 +822,84 @@ What building it showed:
 - **The `label_replacement` example fails on a picture with nothing in it**: it sends the classifier an empty list, which the classifier refuses with status 400. The first version recorded that as a case; a stand-in that always answers 200 cannot replay it.
 - A frame as a tensor is 5 MB, above the default message size of a gRPC server: the stand-in raises its limit, as inference servers do.
 
-### Phase 4 — Catalog of the build, and `--validate` for agents
+### Phase 4 — Catalog, and `--validate` for agents
 
-Done when `--catalog` describes every kind registered in the binary, a test fails when a setting is added without a description, and `--validate --json` reports all the errors of a graph with several.
+Done on 18 December 2026. The done-when is met, with the catalog in a file of the skill instead of the binary: it describes every kind registered in the binary, a test fails when a setting is added without being described, and `--validate --json` reports all the errors of a graph with several.
 
-- [ ] `Describe()` capability and description tables for the sources, sinks and nodes; a reflection test per plugin. (M)
-- [ ] Descriptions of media operations and their parameters; the operations of the `openai` node; expression variables and functions. (S)
-- [ ] `--catalog` with `--format json` and `markdown`. (S)
-- [ ] `--validate --json`: diagnostics with node, path and position; independent errors collected. (M)
-- [ ] Warnings: forwarding not stated, literal credentials, unnamed nodes, a stream source without a queue. (S)
-- [ ] The references of the skills reduced to what the catalog cannot print. (S)
+- [x] `assets/catalog.json` in the `build-service-graph` skill: the 4 sources, 8 sinks and 6 nodes with every setting, the operations of the `media` node (15, with their parameters) and of the `openai` node (11), the node types, the keys of a graph file, the variables and functions of expressions. Written from the code of every plugin; nothing in the binary reads or prints it.
+- [x] `AGENTS.md` at the root of the repository (and `CLAUDE.md`, which points to it): which change to the code requires which change to the catalog, and how an entry is written.
+- [x] Tests that fail when the catalog and the code drift apart: kinds and settings (root), media and openai operations, expression functions and variables (their packages). Each was seen to fail on a seeded drift.
+- [x] `--validate`: every independent error, in the order of start-up; `--json` with severity, node, path and message. `NewApp` still fails with the first.
+- [x] Warnings: forwarding not stated, a credential written in the file, nodes without a name, a camera in front of a service with no queue.
+- [x] The skills: settings and functions are read from the catalog, not written from memory or looked up on the site; the reference no longer carries the table of functions.
+- [ ] The path of a diagnostic down to the setting, and the position in an expression as a field: the plugins return plain errors.
+- [ ] The designer's lists taken from the catalog (phase 6).
+
+What writing the descriptions showed: the README, the code and the designer disagreed in a dozen places. Each was resolved on 18 December 2026, in the place that was wrong, and the catalog follows:
+
+| Inconsistency | Resolution |
+|---|---|
+| Required settings the README did not mark: `url` of the webhook and websocket sinks, `file_name` of the file sink, `url` and `msg_type` of the websocket node, `address` and `input_tensor_spec` of the `openinference` node | README: marked as required |
+| `output_tensor_spec` of the `openinference` node had to be present and was never read; `data_field` of a tensor is accepted and unused | Code: `output_tensor_spec` is optional. README, catalog and designer say that both are not used. They are still accepted, so that the graphs that set them start (`hardening-tasks.md` keeps the decision to implement or remove them) |
+| The README says a setting that does not exist is refused for every kind; the `stdout`, `ignore` and `errorlog` sinks accepted any key | Code: the three sinks refuse any setting, with the error of strict decoding. README, catalog and designer say so. No graph of the repository set one |
+| Checks that could not fire: a negative `num_instances` or `timeout` of the `http` node was replaced by the default before it was checked; a negative `retry_backoff_ms` of the websocket and `openinference` nodes was accepted | Code: refused, with tests |
+| The RTSP source named its backoff `retry_backoff`, every other kind `retry_backoff_ms` | Code: `retry_backoff_ms`; `retry_backoff` is still read as its older name, and setting both is an error. README, catalog and designer follow; the example of strict validation in the README used `retry_backoff_ms` as the unknown key, and now uses a misspelling |
+| `jpeg_quality` of the RTSP source accepts 0 (the default), documented as 1 to 100; the designer refused 0 | README, catalog and designer: 0 is the default |
+| Media: `resize` may leave out `width` or `height` only with mode `stretch`; `encode` also accepts `jpg`; a box as a map also accepts `w` and `h` (the error message did not say so); `pixelate.block` is at least 2 and `vad.threshold_db` at most 0; `dtype`, `layout` and `order` are read in either case; the audio headers are set only when the result becomes the content of the event; `vad` is refused in a foreach as in an ensemble branch | README, and the error message of a box |
+| `crop`: what an empty list of boxes gives, and a box partly outside the picture (the catalog said both that a box is cut to the image and that one outside fails the event) | Catalog and README: an empty list gives an empty list of images; a box partly outside is cut to the image; one that covers no pixel of it fails `crop` and is ignored by the other operations |
+| The websocket node: `max_retries` documented as -1 for no limit, any negative value works; the `openinference` node: the back-off cap (5 s), the transport without TLS, `model_version` in the request document over REST, not documented; the `openai` node: what `max_media_items` counts, and that a message written in the graph has only `role` and `content` | README |
+| The HTTP source: `process_timeout` said only "processing timeout"; the websocket source refuses `capacity: 0` | README |
+| Stale comments in the code: the errorlog sink named the `error_sink` key, the RTSP source said its frames are MJPEG only | Code comments |
+
+Not changed: the websocket source declares `max_message_size` as a 64-bit integer, which the catalog calls `int` like every other whole number; the folder sink is described under the heading of the file sink in the README.
 
 ### Phase 5 — Evaluation
 
-Done when the evaluation has been run with at least one agent and its results are recorded in this document.
+Done on 18 December 2026, in part: the set has six scenarios of the dozen the design asks for, and was run once. The code and the scenarios are in `test/eval`.
 
-- [ ] Scenarios from about a dozen examples and their variants, with held-out cases; some with tasks alone; two or three with a gap. (M)
-- [ ] Runner and scoring script; the documentation site served without the example pages, which hold the finished graphs. (M)
-- [ ] First run; results and the changes they led to. (S)
+- [x] Scenarios: four with descriptors given (`dog-breeds` and `ticket-triage`, which restate examples on answers recorded from their services; `breed-per-crop` and `scene-labels`, variants whose services do not exist and whose answers are written), one with tasks alone (`voicemail-triage`), one with a gap (`line-crossing`). Thirteen cases are held out.
+- [x] Scorer (`eval.Score`) and the command `evalset` (`prepare`, `score`); the requests scored on their own; tests that every scenario is consistent, that its reference passes, and that the scorer tells a wrong result from a right one.
+- [x] First run, below, and the changes it led to.
+- [ ] The other scenarios: see phase 6. The documentation site served without the example pages is no longer needed: the skills take settings from their catalog, and a prepared folder holds no example.
+
+**The first run.** 18 December 2026; one run per scenario; the agent a general-purpose subagent of Claude Code on `claude-fable-5-2`, started in the prepared folder with the request of the scenario, the skills as they were before the changes listed below, and the binary of that moment. Isolation was by instruction.
+
+| Scenario | Kind | Checks | Shown | Held out | Requests | `--validate` runs, `--dry-run` runs, catalog lookups, as the agent reports |
+|---|---|---|---|---|---|---|
+| `dog-breeds` | given | 8 of 8 | 1 of 1 | 2 of 2 | right | 1, 3, 1 |
+| `breed-per-crop` | given | 8 of 8 | 1 of 1 | 3 of 3 | right | 1, 4, 1 |
+| `ticket-triage` | given | 7 of 7 | 1 of 1 | 3 of 3 | not stated | 1, 6, 1 |
+| `scene-labels` | given | 8 of 8 | 1 of 1 | 4 of 4 | right | 1, 2, 4 |
+| `voicemail-triage` | tasks | 9 of 9 | — | 1 of 1 | right | 2, 8, 1 |
+| `line-crossing` | gap | 6 of 6 | 1 of 1 | — | — | 1, 2, 2 |
+
+Every check passed: 46 of 46. What that says, and what it does not:
+
+- **The graphs were valid at the first validation** in five scenarios of six, with no warning left, and every agent looked up in the catalog the kinds it used before writing them.
+- **Every agent added the cases its brief lacked**, on answers it wrote by hand and reported as written: the empty picture, the three other queues, the route below the threshold. That is why the held-out cases passed: the agents had tested them. The skill's rule of a case per outcome did the work.
+- **The requests were right**, the layout of the tensor included: the check no tool makes was made by reading.
+- **The gap was reported**, the graph was written for what could be done, and no service was invented.
+- **The planned services were taken from the catalog**, by the second skill, and one of the four cases of that scenario failed its first dry run and was fixed (an empty transcription is a null part, not an empty string).
+- **It does not say that the skills are good enough.** One run, one agent, one model, six scenarios, none of them hard: a set on which everything passes cannot tell a better skill from a worse one. The value of this run is in what the agents reported while working.
+
+What the agents reported, and what was changed for it:
+
+- Stale sentences in the skills, left from the dry run that read descriptors (`brief.md`, `describe-service`): corrected.
+- **A written answer had no place in a brief**: `responses` names an example of a descriptor, and descriptors are not to be edited. A case now has `answers`, service to file, for an answer that is not an example.
+- **A brief the user gives, with fewer cases than its tasks have outcomes**: the skill now says to leave the user's cases and add the missing ones, marked.
+- **A task that cannot be done, and nobody to tell**: the skill now says to build what can be done, leave the output of the rest out, and open the report with it.
+- `process_timeout` "from what the descriptors say" when they say nothing; `--content-type` for a case that states one; `temperature: 0` against the rule of sending nothing optional; the form of an answer file for a service behind the OpenAI API; `transport` of a descriptor against `protocol` of the node: each now stated.
+- **The trace did not show enough of a request to compare it with a descriptor**: no headers (so `forward_headers` could not be checked), no values, no transport. The trace now names the headers sent besides the usual ones, without their values, and the transport of a model; `--json` carries the bodies of the first requests of each node.
+- What `crop` does with an empty list of boxes and with a box partly outside the picture: now in the catalog and the README (phase 4).
+- Left as they are: there is no pattern for refusing an answer of a model that is outside its closed set; the basic catalog gives no licence for `gemma3`; a dry run of a camera graph shows nothing of what a queue does.
 
 ### Phase 6 — By demand
 
+- [ ] Evaluation: the scenarios the first set lacks (decoding the output of a pose model, retrieval with an embedding, a store and a chat model, an ensemble with a merge, audio from a camera with silence dropped, a second gap), several runs per scenario, other agents and smaller models, and agents run where the repository cannot be read.
 - [ ] One complete example graph per protocol inside the skills.
 - [ ] A model catalog generated from a DigitalHub project: its models and its running services, as entries.
-- [ ] Designer lists generated from the catalog of the build.
-- [ ] JSON Schema of the graph derived from the catalog of the build, for editors.
+- [ ] Designer lists generated from the catalog.
+- [ ] JSON Schema of the graph derived from the catalog, for editors.
 - [ ] Descriptors given to the dry run as an option, so that its stand-ins check the requests again, if the evaluation shows that wrong requests get through.
 - [ ] A runner of the cases of a brief: one command for all its dry runs.
 - [ ] A status for an answer (an error of a service replayed), and a scripted session for a WebSocket stand-in, which answers every message with the same file.

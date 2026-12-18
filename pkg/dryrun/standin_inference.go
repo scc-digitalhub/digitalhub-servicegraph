@@ -143,7 +143,7 @@ func (s *inferenceStandIn) handleREST(w http.ResponseWriter, r *http.Request) {
 	for i := range request.Inputs {
 		request.Inputs[i].Data = nil
 	}
-	if !s.received(describeInputs(segments[2], request.Inputs)) {
+	if !s.received(describeInputs(segments[2], request.Inputs) + ", over REST") {
 		refuse(w, http.StatusNotImplemented, s.noAnswer())
 		return
 	}
@@ -160,7 +160,7 @@ func (s *inferenceStandIn) ModelInfer(_ context.Context, request *pb.ModelInferR
 	for i, input := range request.GetInputs() {
 		inputs[i] = tensor{Name: input.GetName(), Datatype: input.GetDatatype(), Shape: input.GetShape()}
 	}
-	if !s.received(describeInputs(request.GetModelName(), inputs)) {
+	if !s.received(describeInputs(request.GetModelName(), inputs) + ", over gRPC") {
 		return nil, status.Error(codes.Unimplemented, s.noAnswer())
 	}
 	response := &pb.ModelInferResponse{ModelName: request.GetModelName(), ModelVersion: request.GetModelVersion(), Id: request.GetId()}

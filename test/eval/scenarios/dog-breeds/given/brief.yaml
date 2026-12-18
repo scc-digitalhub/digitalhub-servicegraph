@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: dog-breeds
+
+data:
+  media: image
+  source:
+    kind: http
+    spec:
+      port: 8080
+      read_timeout: 10
+  outputs:
+    - kind: stdout
+  notes: >
+    One photograph per request, JPEG, sent as the body. The caller is
+    acknowledged at once; the result is printed where the graph runs. The
+    services run on the same machine as the graph.
+
+tasks:
+  - Find the objects in the picture.
+  - For every object found, find the dog breed it looks like most.
+  - >
+    Print a JSON document with count, the number of objects, and
+    replaced_detections, the detections with their boxes, the label of each
+    replaced by the breed, and the label and score the detector gave
+    (original_label, score). Nothing else of what the services return.
+  - >
+    A picture with no object in it is not an error: the document is then
+    count 0 and an empty replaced_detections.
+
+services:
+  - services/detector.service.yaml
+  - services/breeds.service.yaml
+
+cases:
+  # dogs.jpg: two dogs, a person, and a third dog the detector takes for a cow.
+  - name: four-objects
+    sample:
+      file: samples/dogs.jpg
+      content_type: image/jpeg
+    responses:
+      detector: four-objects
+      breeds: four-breeds
+    expect: >
+      body.count == 4 &&
+      body.replaced_detections.map(d, d.original_label) == ["person", "dog", "dog", "cow"] &&
+      body.replaced_detections.map(d, d.label) == ["collie", "shetland_sheepdog", "shetland_sheepdog", "border_collie"]

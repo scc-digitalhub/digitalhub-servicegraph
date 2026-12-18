@@ -120,7 +120,7 @@ Receives HTTP requests and converts them into stream events.
 - `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
 - `read_timeout` (int): Read timeout in seconds (default: 10)
 - `write_timeout` (int): Time allowed in seconds to handle a request, from reading its headers to the end of the response (default: `process_timeout` + 5). Keep it above `process_timeout`: a request that outlives `write_timeout` has its connection closed without a reply.
-- `process_timeout` (int): Processing timeout in seconds (default: 30)
+- `process_timeout` (int): Time allowed to process a request, in seconds, counted from before its body is read (default: 30). In synchronous mode a request with no result by then is answered with status 504.
 - `max_input_size` (int64): Maximum input size in bytes (default: 10MB). A larger request is rejected with status 413.
 - `response_headers` ([]string): Additional headers of the pipeline result to copy to the HTTP response in synchronous mode (case-insensitive). By default only `Content-Type`, `Content-Language`, `Content-Disposition` and `Retry-After` are forwarded; `Content-Length` is always computed from the returned body.
 
@@ -143,7 +143,7 @@ Receives WebSocket messages and converts them into stream events.
 **Configuration:**
 - `port` (int): Server port (default: 8080)
 - `host` (string): Address to listen on. Default: all interfaces; `"127.0.0.1"` accepts local connections only.
-- `capacity` (int): Maximum number of concurrent client connections (default: 10). Further connection attempts are rejected with HTTP 503.
+- `capacity` (int): Maximum number of concurrent client connections, at least 1 (default: 10). Further connection attempts are rejected with HTTP 503.
 - `max_message_size` (int): Largest message accepted from a client, in bytes (default: 10 MB). A larger message closes the connection with status 1009 (message too big).
 
 Clients connect to the `/ws` path. A text message becomes an event with content type `text/plain`, and a binary message one with `application/octet-stream`. A JPEG or PNG sent as a binary message is therefore bytes in [expressions](#variables); `image(body)` makes a picture of it.
@@ -189,12 +189,12 @@ Connects to an RTSP server and emits either video frames (MJPEG, or H.264 in the
 - `url` (string): RTSP stream address (required).
 - `media_type` (string): `"video"` or `"audio"` (required).
 - `frame_interval` (int): Emit one out of every N frames; 1 = all frames (video only, default: 1).
-- `jpeg_quality` (int): JPEG encoding quality for H.264 decoded frames, 1–100 (video only, default: 80). A frame is encoded when a node or a sink first needs it as a JPEG, not when it is received (see below).
+- `jpeg_quality` (int): JPEG encoding quality for H.264 decoded frames, 1–100; 0 is taken as the default (video only, default: 80). A frame is encoded when a node or a sink first needs it as a JPEG, not when it is received (see below).
 - `audio_max_size` (int): Maximum rolling audio buffer size in bytes (audio only, default: 1 048 576).
 - `audio_processing_interval` (int): Interval in ms at which the buffer is checked and a message emitted (audio only, default: 1000).
 - `audio_chunk_size` (int): When > 0, emit exactly this many bytes taken from the tail of the buffer per interval; 0 = emit a full buffer snapshot (audio only, default: 0). It must not exceed `audio_max_size`, which would leave the source emitting nothing. Both are rounded down to whole frames (one sample of every channel) when audio is emitted.
 - `max_retries` (int): Maximum consecutive reconnect attempts; 0 = unlimited (default: 0). When it is exceeded the application exits with an error. The count starts again only after a connection that delivered data: a server that accepts the connection and then sends nothing counts as a failed attempt.
-- `retry_backoff` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000).
+- `retry_backoff_ms` (int): Initial reconnect back-off in ms; doubles each attempt, capped at 30 s (default: 1000). `retry_backoff`, its older name, is still read; setting both is an error.
 
 The RTSP source is stream-only: the graph must declare an `output` or `outputs` section.
 
@@ -278,7 +278,7 @@ The `<kind>` token matches the `kind` field of the target entry. If the `outputs
 Sends processed data via HTTP POST to a specified URL.
 
 **Configuration:**
-- `url` (string): Target URL
+- `url` (string): Target URL (required)
 - `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers
 - `parallelism` (int): Number of concurrent requests (default: 1)
@@ -306,7 +306,7 @@ output:
 Sends processed data via WebSocket connection.
 
 **Configuration:**
-- `url` (string): WebSocket URL
+- `url` (string): WebSocket URL (required)
 - `msg_type` (int): Message type (1 for text, 2 for binary; default: 1)
 - `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers for initial connection
@@ -360,7 +360,7 @@ output:
 Writes processed data to a file.
 
 **Configuration:**
-- `file_name` (string): Path to the output file
+- `file_name` (string): Path to the output file (required)
 
 **Usage:**
 ```yaml
@@ -672,14 +672,14 @@ A call fails, for this purpose, when the service cannot be reached, times out, o
 Integrates with Open Inference Protocol v2 servers (for example Triton Inference Server or KServe) to perform model inference.
 
 **Spec Configuration (under `config.spec`):**
-- `address` (string): server address (host:port)
+- `address` (string): server address (host:port) (required)
 - `model_name` (string): model name to call (required)
 - `model_version` (string): optional model version
 - `num_instances` (int): number of parallel workers (default: 1)
 - `timeout` (int): request timeout in seconds (default: 30)
 - `protocol` (string): `grpc` (default) or `rest`
-- `input_tensor_spec` ([]): list of input tensor specs (name, datatype, shape). A fully specified shape is sent as configured when the data holds exactly that many elements; `-1` dimensions are resolved from the data (all but the last become 1, so `[-1, -1]` yields `[1, N]`). If the data does not fit the configured shape a flat `[1, N]` shape is sent and a warning is logged.
-- `output_tensor_spec` ([]): list of output tensor specs
+- `input_tensor_spec` ([]): list of input tensor specs (name, datatype, shape), at least one (required). A fully specified shape is sent as configured when the data holds exactly that many elements; `-1` dimensions are resolved from the data (all but the last become 1, so `[-1, -1]` yields `[1, N]`). If the data does not fit the configured shape a flat `[1, N]` shape is sent and a warning is logged.
+- `output_tensor_spec` ([]): optional, and not used to read the response: every output of the response is returned, whatever it lists. An entry that is given must have a datatype and a shape. (A tensor spec also accepts `data_field`, which is not used.)
 - `params` (map): parameters sent to the model with every request. Values may be strings, booleans or numbers. The protocol has string, boolean and integer parameters only: whole numbers are sent as integers, fractional numbers as text (`0.75` becomes `"0.75"`). Other values (lists, maps) are rejected at start-up.
 - `input_templates` / `output_template`: optional templates for input/output transformation. A template for a tensor must produce a flat JSON array (or a single value) whose elements match the tensor's data type; anything else is an error.
 - `input_exprs` / `output_expr`: optional [expressions](#expressions), as an alternative to the templates. `input_exprs` is a list of `name` (an input tensor) and `expr`: the expression produces the tensor's data from the incoming event, as a tensor (`pixels(body)`, `parts.features`), as bytes (the raw contents of the tensor, for example `base64.decode(body.image_b64)`) or as a flat list of values or a single value. A result that cannot be the data of the tensor (an image, text where numbers are expected) is an error of the expression: status 422. `output_expr` produces the body of the resulting event from the response document. A tensor has a template or an expression, not both.
@@ -710,7 +710,8 @@ A video frame reaches a model as a tensor of its pixels, without being encoded a
         - name: "image"
           expr: 'pixels(body)'
 ```
-- `max_retries` (int), `retry_backoff_ms` (int): retries on transient failures (default: 0 retries, 100 ms)
+- `max_retries` (int), `retry_backoff_ms` (int): retries on transient failures (default: 0 retries, 100 ms); the back-off doubles each attempt, capped at 5 s
+- With `protocol: grpc` the connection is not encrypted (no TLS). With `protocol: rest` the request goes to `/v2/models/<model_name>/infer` and `model_version` is sent in the request document, not in the path
 - `circuit_breaker`: optional, see [Circuit breaker](#circuit-breaker)
 
 Failures are reported with a status that tells whose they are: 502 when the server cannot be reached, 504 on a timeout, 429 when it is overloaded, 500 for an internal error, and the corresponding 4xx when the server refused the request (invalid argument, model not found, ...).
@@ -772,7 +773,7 @@ Calls a service that speaks the OpenAI API: chat completion, embeddings, speech 
 - `messages` ([]): The messages of a chat request, written as text and expressions (see below). `chat` and `responses` (as its `input`).
 - `input_expr` (string): Expression giving the whole request as a map, such as the request of a caller (`'body'`). The fields above are then added to it (see below).
 - `image_detail` (string): `auto`, `low` or `high`: the `detail` of the image parts the node builds. Omitted: not sent.
-- `max_media_items` (int): Largest number of pictures and audio items in one request (default 16). More makes the event fail (422).
+- `max_media_items` (int): Largest number of pictures and audio items that the messages of one request carry as content parts (default 16). More makes the event fail (422). A file uploaded as a form field does not count.
 - `stream` (bool): Ask for the answer as a stream, and assemble it into the document the service gives without one (`chat` and `completion` only; default false). See "Streamed answers" below.
 - `output` (string): What the result is: `response` (default), `text`, `json`, or `tensor` (embeddings only). See below.
 - `tensor_name` (string): The name of the tensor of `output: tensor` (default `embeddings`): name it like the input of the model that takes it.
@@ -846,7 +847,7 @@ messages:
       - expr: '"Question: " + body.question'
 ```
 
-`content` is a string, or a list of entries with `text` (literal text) or `expr` (an expression). **Text is literal**: a prompt may contain braces, quotes and dollar signs, and is never searched for placeholders. What depends on the event is an expression. When every entry of a message gives text, the content is sent as one string, the entries joined by a line break, as some models take only a string; otherwise it is a list of content parts.
+A message written in the graph has `role` and `content` and no other key; an entry with `expr` has nothing else. `content` is a string, or a list of entries with `text` (literal text) or `expr` (an expression). **Text is literal**: a prompt may contain braces, quotes and dollar signs, and is never searched for placeholders. What depends on the event is an expression. When every entry of a message gives text, the content is sent as one string, the entries joined by a line break, as some models take only a string; otherwise it is a list of content parts.
 
 **The Responses API.** With `operation: responses` the messages are sent as the `input` of the request, and their content parts have the types of that API: `input_text`, `input_image` (the picture as a data URL in `image_url`) and `input_audio` (the audio as a data URL in `audio_url`; any audio file the node recognises, not only WAV and MP3). The text of an `assistant` message (an earlier turn of a conversation) is `output_text`, as the API takes only that there; a content that is all text is sent as one string, for every role. An `assistant` message takes text only: a picture or audio in one fails the event (422) before the call. A system message can be given as `instructions` in `params`; `previous_response_id` and `store` are passed through as any other field. `input` may also be one string. Answers are not streamed (`stream` is for `chat` and `completion`). The finish reason of an answer is the `reason` of its `incomplete_details`, or else its `status`: Ollama reports an answer cut at `max_output_tokens` as `completed`, where the OpenAI API says `incomplete` with the reason `max_output_tokens`.
 
@@ -900,15 +901,15 @@ Failures: an expression that fails, or a value with no form in a message, 422; a
 Sends WebSocket messages.
 
 **Spec Configuration:**
-- `url` (string): WebSocket URL
-- `msg_type` (int): Message type (1 for text, 2 for binary)
+- `url` (string): WebSocket URL (required)
+- `msg_type` (int): Message type, 1 for text or 2 for binary (required)
 - `params` (map[string]string): Query parameters appended to the URL
 - `headers` (map[string]string): HTTP headers for the opening handshake
 - `input_template` (string): Optional Go text template for input data
 - `output_template` (string): Optional Go text template for output data
 - `input_expr` (string): Optional [expression](#expressions) over the incoming event that produces the message to send, as an alternative to `input_template`
 - `output_expr` (string): Optional [expression](#expressions) over a received message that produces the body of the resulting event, as an alternative to `output_template`. A message has no content type: `body` is the decoded JSON when the message is a JSON object or array. A message the expression fails on becomes an error event (status 422) instead of a result. Likewise, a message the `output_template` fails on becomes an error event, with status 500.
-- `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, -1 = unlimited (default: 0)
+- `max_retries` (int): Reconnection attempts after a connection failure; 0 = no reconnect, a negative value = unlimited (default: 0)
 - `retry_backoff_ms` (int): Initial back-off between reconnection attempts in ms; doubles each attempt, capped at 30 s (default: 1000)
 
 When the connection fails, the node reconnects once, whichever of its reader and writer notices first. An input it cannot send becomes an error event for that input: status 500 when the input template fails, 422 when the input expression fails, 502 when the write fails even after reconnecting or the session is over (reconnection failed, or the application stopped it). Replies the service owed on a lost connection are lost with it. With `max_retries: -1` the node keeps reconnecting until the application's run ends, when its sessions are closed. The first connection of a session, made when its flow is built, also gives up when the flow is no longer wanted: in HTTP request/reply mode when the request's `process_timeout` expires (the caller gets 504), otherwise when the application is asked to stop.
@@ -998,17 +999,17 @@ An image operation takes an image, or a list of images (it then works on each). 
 | Operation | Parameters | Result |
 |---|---|---|
 | `decode` | — | The image, decoded. Rarely needed: it reports bytes that are not an image here instead of at the first operation that needs the pixels. |
-| `encode` | `format`: `jpeg` (default) or `png`; `quality`: 1–100 for JPEG (default 80) | The image in that format |
+| `encode` | `format`: `jpeg` (default; also written `jpg`) or `png`; `quality`: 1–100 for JPEG (default 80) | The image in that format |
 | `crop` | `box`, or `boxes`; `format`; `normalized`; `max_boxes` | With `box`, one image; with `boxes`, a list of images, one per box. Takes one image, not a list |
-| `resize` | `width`, `height` (one may be omitted and then follows from the other); `mode`; `interpolation`: `bilinear` (default), `nearest`, `bicubic`; `pad_color`: `[r, g, b]` | The image at the new size |
+| `resize` | `width`, `height` (with mode `stretch` one may be omitted and then follows from the shape of the image; the other modes need both); `mode`; `interpolation`: `bilinear` (default), `nearest`, `bicubic`; `pad_color`: `[r, g, b]` | The image at the new size |
 | `color` | `to`: `gray` or `rgb` | The image in gray, or in colour |
 | `blur` | `sigma` (pixels) or `kernel` (odd size, as in OpenCV); `regions`; `format`; `normalized`; `max_boxes` | The image with the regions (default: all of it) blurred |
-| `pixelate` | `block`: size of the blocks (default 16); `regions`; `format`; `normalized`; `max_boxes` | The image with the regions (default: all of it) in blocks of one colour |
+| `pixelate` | `block`: size of the blocks, at least 2 (default 16); `regions`; `format`; `normalized`; `max_boxes` | The image with the regions (default: all of it) in blocks of one colour |
 | `draw_boxes` | `boxes`; `labels`: one text per box; `color`: `[r, g, b]` (default green); `thickness` (default 2); `format`; `normalized`; `max_boxes` | The image with the boxes outlined and labelled |
-| `to_tensor` | `name`; `dtype`: `FP32` (default), `FP16`, `UINT8`; `layout`: `NCHW` (default), `NHWC`, `CHW`, `HWC`; `order`: `rgb` (default), `bgr`, `gray`; `scale`; `mean`; `std` | A tensor |
+| `to_tensor` | `name`; `dtype`: `FP32` (default), `FP16`, `UINT8`; `layout`: `NCHW` (default), `NHWC`, `CHW`, `HWC`; `order`: `rgb` (default), `bgr`, `gray` (the three in upper or lower case); `scale`; `mean`; `std` | A tensor |
 | `from_tensor` | `layout`; `order`: `rgb` (default) or `bgr`; `scale` | The image a tensor holds (the output of a model that produces a picture) |
 
-- **Boxes** (`box`, `boxes`, `regions`) are given literally or, as a string, as an expression: `boxes: 'body.detections.map(d, d.box)'`. A box is a list of four numbers, `[left, top, right, bottom]` (`format: xyxy`, the default) or `[left, top, width, height]` (`format: xywh`), or a map with the keys `xmin, ymin, xmax, ymax`, `x1, y1, x2, y2` or `x, y, width, height`. With `normalized: true` the numbers are fractions of the size of the image. A box is cut to the image; one that lies outside it is an error for `crop` and is ignored by the others. A box whose right or bottom edge comes before its left or top edge (in `xywh`, a negative width or height) is an error for every operation: it is not swapped. One operation takes at most `max_boxes` boxes for one event (default 1024); more makes the event fail (422).
+- **Boxes** (`box`, `boxes`, `regions`) are given literally or, as a string, as an expression: `boxes: 'body.detections.map(d, d.box)'`. A box is a list of four numbers, `[left, top, right, bottom]` (`format: xyxy`, the default) or `[left, top, width, height]` (`format: xywh`), or a map with the keys `xmin, ymin, xmax, ymax`, `x1, y1, x2, y2` or `x, y, width, height` (or `w`, `h`). With `normalized: true` the numbers are fractions of the size of the image. A box partly outside the image is cut to it; one that covers no pixel of it is an error for `crop` and is ignored by the others. An empty list of boxes gives `crop` an empty list of images. A box whose right or bottom edge comes before its left or top edge (in `xywh`, a negative width or height) is an error for every operation: it is not swapped. One operation takes at most `max_boxes` boxes for one event (default 1024); more makes the event fail (422).
 - **`resize` modes** for an image of another shape than `width` × `height`: `stretch` (default) distorts it; `fit` makes it as large as fits inside; `fill` makes it cover the size and cuts what sticks out; `letterbox` fits it and pads to the size with `pad_color` (default black).
 - **`to_tensor`** computes `(pixel × scale − mean) / std` per channel, with pixel values from 0 to 255: `scale: 0.00392156862745098` (1/255) gives what torchvision's `ToTensor` gives, and `mean`/`std` what its `Normalize` does. `scale` defaults to 1. A `UINT8` tensor holds the pixel values as they are. With a layout that starts with `N` the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first).
 - **`blur`** blurs each region on its own, so nothing outside a region bleeds into it. With `kernel` and no `sigma` the blur is OpenCV's for that kernel size: `kernel: 51` is `cv2.GaussianBlur(roi, (51, 51), 0)`. For a kernel of 3, 5 or 7 that means OpenCV's fixed kernels (`[1, 2, 1] / 4` for 3), as OpenCV uses them, and not a kernel computed from a sigma.
@@ -1026,13 +1027,13 @@ Audio operations take the audio buffer of the [RTSP source](#rtsp-source), which
 | `resample` | `rate`: the sample rate to produce, in Hz | The audio at that rate |
 | `pcm` | `format`: `s16` (16-bit integers) or `f32` (32-bit floats from −1 to 1); `channels`: `mono` | The audio in that sample format, or mixed down to one channel |
 | `pad_or_trim` | `seconds`, or `samples` | The audio at exactly that length: cut, or padded with silence |
-| `vad` | `threshold_db` (default −40); `min_speech_ms` (default 200); `frame_ms` (default 20) | The audio as it is, **or nothing**: audio with less speech than `min_speech_ms`, or with no speech at all, is dropped |
+| `vad` | `threshold_db`, at most 0 (default −40); `min_speech_ms` (default 200); `frame_ms` (default 20) | The audio as it is, **or nothing**: audio with less speech than `min_speech_ms`, or with no speech at all, is dropped |
 | `wav` | — | The audio as a WAV file (bytes), for a service that expects one. No operation takes a WAV file: `wav` comes last |
 | `to_tensor` | `name`; `dtype`: `FP32` (default; samples from −1 to 1) or `INT16` | A tensor of shape `[frames]`, or `[frames, channels]` |
 
 - **`resample`** uses a polyphase filter and gives the result of `scipy.signal.resample_poly`. Every event is resampled on its own, with silence assumed before and after it. The result is 16-bit integer PCM whatever the size of integer samples it was given (8, 24 or 32 bits), and 32-bit floats when it was given floats: follow it with `pcm` for another format.
-- **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Audio without a single speech frame is always dropped: `min_speech_ms: 0` passes any audio with some speech in it. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`) or an ensemble branch that contains one.
-- The `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, `X-Audio-Sample-Format` (`int` or `float`) and `X-Audio-Channels` headers of the event describe the last audio of the operations, also when the result is no longer audio: after `resample` then `wav` or `to_tensor`, they give the new sample rate.
+- **`vad`** measures the level of the audio in frames of `frame_ms` and counts as speech the frames above `threshold_db` (in dB relative to full scale). When they add up to less than `min_speech_ms`, the node emits nothing for the event. Audio without a single speech frame is always dropped: `min_speech_ms: 0` passes any audio with some speech in it. Such a node cannot be used where every event must be answered: the application refuses, at start-up, a graph that replies to its caller (no `output`), and an ensemble branch or a foreach body that contains one.
+- The `X-Audio-Sample-Rate`, `X-Audio-Bit-Depth`, `X-Audio-Sample-Format` (`int` or `float`) and `X-Audio-Channels` headers of the event describe the last audio of the operations, also when the result is no longer audio: after `resample` then `wav` or `to_tensor`, they give the new sample rate. They are set when the result becomes the content of the event, not with `output_part`.
 
 ```yaml
 - type: "service"
@@ -1717,17 +1718,17 @@ Environment interpolation runs first; runtime `key=value` parameters (see [Runti
 Each plugin's `spec` block is validated against its typed Go configuration with **unknown fields rejected**. A misspelled or unsupported key fails fast at startup with a clear error rather than being silently ignored:
 
 ```text
-failed to validate input spec: json: unknown field "retry_backoff_ms"
+failed to validate input spec: json: unknown field "frame_intervall"
 ```
 
-This applies to every source, sink, and service-node configuration.
+This applies to every source, sink, and service-node configuration. A sink that has no settings (`stdout`, `ignore`, `errorlog`) refuses any key under `spec`.
 
 ## Validating a Configuration
 
 With `--validate` the application checks a configuration and exits, without running the graph:
 
 ```bash
-./servicegraph --validate <config.yaml> [key=value ...]
+./servicegraph --validate <config.yaml> [--json] [key=value ...]
 ```
 
 ```text
@@ -1746,16 +1747,60 @@ Nothing is started: no port is opened, no service or stream is contacted, and no
 
 | Result | Standard output | Standard error | Exit status |
 |---|---|---|---|
-| Valid | `<file>: valid` and a short description of the graph | — | 0 |
-| Invalid, or the file cannot be read | — | `<file>: invalid: <reason>` | 1 |
+| Valid | `<file>: valid`, a short description of the graph, and a line per [warning](#warnings) | — | 0 |
+| Invalid, or the file cannot be read | — | `<file>: invalid: <reason>`, once per error | 1 |
 
-The reason is the message the application would stop with at start-up. For a node with a `name`, it says which node it is about:
+**Every error is reported**, not only the first: a graph with a misspelled setting in one node and an expression that does not compile in another says both in one run. The errors are those that do not depend on one another, in the order start-up would meet them; the first is the message the application would stop with. (A file that cannot be read as a graph at all, because it is not YAML or has a key that does not exist at the top or in a node, has that one error.) For a node with a `name`, an error says which node it is about:
 
 ```text
 pipeline.yaml: invalid: node "relabel": transform node has invalid expr: invalid expression: ERROR: <input>:1:38: Syntax error: missing ')' at '<EOF>'
  | merge(body, {"label": body.breeds[0]}
  | .....................................^
 ```
+
+### Warnings
+
+A valid graph is also checked for what starts and runs and is likely not what was meant. A warning is a line of the output and does not change the exit status:
+
+- an `http` node, or a `webhook` sink, that does not set `forward_headers`: it sends every header of the caller on, credentials included;
+- a credential written in the file (`api_key`, or an `Authorization`, `Proxy-Authorization`, `X-Api-Key` or `Api-Key` header) instead of taken from the [environment](#environment-variable-interpolation);
+- nodes without a `name`;
+- an `mjpeg` or `rtsp` source in front of a node that calls a service, with no [queue](#node-queue) on the way: a service slower than the stream makes the graph fall behind.
+
+```text
+pipeline.yaml: valid
+  source: mjpeg, results to stdout
+  flow:   sequence(http, openai)
+  warning: node "http-2" does not set forward_headers, so it sends every header of the caller on, credentials included: set forward_headers to [] or to the names to forward
+  warning: flow.nodes[1].config.spec.api_key is a credential written in the file: take it from the environment ("${NAME:-}")
+```
+
+### As JSON
+
+`--json` writes the result as one document, for a program or a coding agent, and nothing else. Each diagnostic has its `severity` (`error` or `warning`), the `node` it is about (its name, or its label when it has none), the `path` of that node or section in the file, and the `message`; the position of a fault inside an expression is part of the message. The exit status is the same as without the flag.
+
+```json
+{
+  "file": "pipeline.yaml",
+  "valid": false,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "node": "relabel",
+      "path": "flow.nodes[0]",
+      "message": "node \"relabel\": transform node has invalid expr: invalid expression: ERROR: <input>:1:6: Syntax error: no viable alternative at input '.'\n | body.\n | .....^"
+    },
+    {
+      "severity": "error",
+      "node": "route",
+      "path": "flow.nodes[2]",
+      "message": "switch node must have at least two child nodes"
+    }
+  ]
+}
+```
+
+A valid graph has `"valid": true`, `source` and `flow` (the two lines of the text form), and its warnings as diagnostics.
 
 The flag may be given before or after the file. Warnings the application logs at start-up (a timeout shorter than another, say) are also logged during validation, on standard error. To check a configuration in CI or before a deployment:
 
@@ -1973,7 +2018,7 @@ dog-breeds/
 - The **brief** is your request, written down: what an event carries and where it comes from, the tasks in order, the services the graph may call, and the cases that say when the result is right (an input, the answer each service gives, and an [expression](#expressions) the result must satisfy). The agent shows it to you before it writes the graph.
 - A **service descriptor** says how one service is called and what it answers: the address, the form of the request and of the response, what the fields mean (the format of boxes, the size and normalization a model expects), and recorded answers. Most graphs that fail are valid graphs that read a field the service does not return, or prepare a picture the wrong way; the descriptor is where those facts are written, and the agent is told to ask you for what it cannot establish, not to guess. A descriptor belongs to the service: every graph that calls it reuses it.
 
-The formats are described in the skills ([brief.md](skills/build-service-graph/references/brief.md), [descriptor.md](skills/describe-service/references/descriptor.md)) and by JSON Schemas next to them. The brief and the descriptors are documents for the agent and for you: the binary does not read them.
+The formats are described in the skills ([brief.md](skills/build-service-graph/references/brief.md), [descriptor.md](skills/describe-service/references/descriptor.md)) and by JSON Schemas next to them. The brief and the descriptors are documents for the agent and for you: the binary does not read them. The `build-service-graph` skill also carries [`catalog.json`](skills/build-service-graph/assets/catalog.json): every kind of source, sink and node with every setting, the operations of the `media` and `openai` nodes, and the functions of expressions, which the agent reads instead of writing settings from memory. It describes the code of the release the skills were installed from; [AGENTS.md](AGENTS.md) says how it is kept in step with the code.
 
 ### When the services do not exist yet
 
@@ -2013,7 +2058,7 @@ The graph is validated first, as [`--validate`](#validating-a-configuration) doe
 
 3. **The result** is checked with `--expect`, an [expression](#expressions) every result must satisfy. Without it the run passes when the graph does not fail. An input that is meant to fail is expected by testing the status (`--expect 'status == 422'`); any other expectation is about a result and does not pass on an error.
 
-The report is the trace of the input: what entered and left every node, what each stand-in received and answered, and the result. This is a copy of the `label_replacement` example with one field misspelled (`d.bbox` for `d.box`):
+The report is the trace of the input: what entered and left every node, what each stand-in received and answered, and the result. Of a request it shows the method, the path with its query, the form of the body (for JSON its structure, without the values), for a model the tensors and the transport, and the names of the headers sent besides the usual ones (not their values), which is how `forward_headers` is checked. This is a copy of the `label_replacement` example with one field misspelled (`d.bbox` for `d.box`):
 
 ```text
 pipeline.yaml: valid
@@ -2035,7 +2080,7 @@ dry run: FAILED at node "crop"
 
 That graph is valid: `--validate` accepts it. The dry run finds what validation cannot see, because it runs the graph on what the service answers. A run that passes prints the same trace, and the body of the result when it is text.
 
-`--json` prints the report as one JSON document. `key=value` arguments override settings as when the graph runs.
+`--json` prints the report as one JSON document, in which each node that calls a service also has `sent`: the bodies of its first requests when they are text, where the value of a field or the text of a prompt is read. `key=value` arguments override settings as when the graph runs.
 
 | Result | Standard output | Standard error | Exit status |
 |---|---|---|---|

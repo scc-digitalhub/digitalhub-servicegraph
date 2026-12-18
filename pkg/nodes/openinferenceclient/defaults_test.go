@@ -44,6 +44,20 @@ func TestParseConfiguration_AppliesDocumentedDefaults(t *testing.T) {
 	if _, err := parseConfiguration(spec); err == nil {
 		t.Error("an empty input_tensor_spec must be rejected")
 	}
+
+	// output_tensor_spec is optional: every output of the response is
+	// returned whatever it says.
+	spec = minimalSpec()
+	delete(spec, "output_tensor_spec")
+	if _, err := parseConfiguration(spec); err != nil {
+		t.Errorf("output_tensor_spec must be optional: %v", err)
+	}
+
+	spec = minimalSpec()
+	spec["retry_backoff_ms"] = -1
+	if _, err := parseConfiguration(spec); err == nil {
+		t.Error("a negative retry_backoff_ms must be rejected")
+	}
 }
 
 func TestConvert_NodeWithDefaultsAcceptsEvents(t *testing.T) {

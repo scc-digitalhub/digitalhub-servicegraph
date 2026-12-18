@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "sequence"
+  name: "scene-labels"
+  nodes:
+    # scenes.service.yaml, request.tensors[0].preprocessing, setting by
+    # setting.
+    - type: "service"
+      name: "to-tensor"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resize: {width: 224, height: 224, mode: "fill"}
+            - to_tensor:
+                name: "input"
+                layout: "NCHW"
+                order: "rgb"
+                scale: 0.00392156862745098
+                mean: [0.485, 0.456, 0.406]
+                std: [0.229, 0.224, 0.225]
+
+    # The classes are in the order the descriptor gives for the scores.
+    - type: "service"
+      name: "classify"
+      config:
+        kind: "openinference"
+        spec:
+          address: "${SCENES_ADDRESS:-localhost:8001}"
+          model_name: "scenes"
+          input_tensor_spec:
+            - {name: "input", datatype: "FP32", shape: [1, 3, 224, 224]}
+          output_tensor_spec:
+            - {name: "scores", datatype: "FP32", shape: [1, 4]}
+          output_expr: |
+            cel.bind(scores, body.outputs.filter(o, o.name == "scores")[0].data,
+              cel.bind(best, lists.range(size(scores)).sortBy(i, -scores[i])[0],
+                {
+                  "label": scores[best] >= 0.5 ? ["indoor", "street", "nature", "water"][best] : "unknown",
+                  "score": scores[best]
+                }))

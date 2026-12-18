@@ -72,7 +72,9 @@ const (
 
 const usage = `Usage:
   servicegraph <config.yaml> [key=value ...]             run the graph
-  servicegraph --validate <config.yaml> [key=value ...]  check the graph without running it
+  servicegraph --validate <config.yaml> [--json] [key=value ...]
+                                                         check the graph without running it: every error,
+                                                         and warnings for what is valid and likely not meant
   servicegraph --dry-run <config.yaml> --input <file> [--answer <node>=<file> ...] [--expect <expression>]
                [--frames <n>] [--content-type <type>] [--header <name>=<value> ...] [--field <name>=<value> ...]
                [--json] [key=value ...]
@@ -126,7 +128,7 @@ func main() {
 		case arg == dryRunFlag:
 			dry = true
 		case arg == jsonFlag:
-			options.json, dryRunOptionGiven = true, arg
+			options.json = true
 		case valued:
 			if !joined {
 				if i+1 >= len(os.Args) {
@@ -149,6 +151,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s is an option of %s\n", dryRunOptionGiven, dryRunFlag)
 		os.Exit(1)
 	}
+	if options.json && !dry && !validate {
+		fmt.Fprintf(os.Stderr, "%s is an option of %s and of %s\n", jsonFlag, validateFlag, dryRunFlag)
+		os.Exit(1)
+	}
 	if len(args) < 1 {
 		fmt.Println(usage)
 		os.Exit(1)
@@ -160,6 +166,13 @@ func main() {
 		os.Exit(1)
 	}
 	if validate {
+		if options.json {
+			// The document says what is wrong: nothing else is written.
+			if err := validateJSON(configPath, params, os.Stdout); err != nil {
+				os.Exit(1)
+			}
+			return
+		}
 		if err := validateConfig(configPath, params, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: invalid: %v\n", configPath, err)
 			os.Exit(1)
@@ -200,28 +213,101 @@ func loadGraph(path string, params map[string]string) (*model.Graph, error) {
 	return graph, nil
 }
 
-// validateConfig checks a configuration file the way starting the
-// application does: the file is read, environment variables and parameter
-// overrides are applied, and the graph is validated (the kinds and settings
-// of the source, nodes and sinks, the structure of the flow, and every
-// expression and template, which are compiled). Nothing is started: no port
-// is opened, no service or stream is contacted and no file is written, so a
-// graph that is valid can still fail to start where it runs (a port in use,
-// a service that cannot be reached).
+// validation is what checking a configuration file found.
+type validation struct {
+	File  string `json:"file"`
+	Valid bool   `json:"valid"`
+	// Source and Flow describe a valid graph in a line each.
+	Source string `json:"source,omitempty"`
+	Flow   string `json:"flow,omitempty"`
+	// Diagnostics are the errors of a graph that is not valid, all of them,
+	// or the warnings of one that is.
+	Diagnostics []app.Diagnostic `json:"diagnostics"`
+}
+
+// check checks a configuration file the way starting the application does:
+// the file is read, environment variables and parameter overrides are
+// applied, and the graph is validated (the kinds and settings of the source,
+// nodes and sinks, the structure of the flow, and every expression and
+// template, which are compiled). Nothing is started: no port is opened, no
+// service or stream is contacted and no file is written, so a graph that is
+// valid can still fail to start where it runs (a port in use, a service
+// that cannot be reached).
 //
-// On success it writes a short description of the graph to out.
-func validateConfig(path string, params map[string]string, out io.Writer) error {
+// A graph that is not valid is reported with every error that does not
+// depend on another, in the order start-up would meet them: starting stops
+// at the first. A file that cannot be read as a graph (not YAML, a key that
+// does not exist) has that one error. A valid graph is reported with the
+// warnings of app.Warnings.
+func check(path string, params map[string]string) validation {
+	result := validation{File: path, Diagnostics: []app.Diagnostic{}}
 	graph, err := loadGraph(path, params)
 	if err != nil {
-		return err
+		result.Diagnostics = append(result.Diagnostics, app.Diagnostic{Severity: app.SeverityError, Message: err.Error()})
+		return result
 	}
-	if _, err := app.NewApp(*graph); err != nil {
-		return err
+	if found := app.Diagnose(*graph); len(found) > 0 {
+		result.Diagnostics = found
+		return result
+	}
+	result.Valid = true
+	result.Source = describeSource(graph)
+	result.Flow = describeFlow(graph.Flow)
+	// The credentials written in the file are looked for in its text, before
+	// the placeholders of environment variables are replaced.
+	source, _ := os.ReadFile(path)
+	result.Diagnostics = append(result.Diagnostics, app.Warnings(*graph, source)...)
+	return result
+}
+
+// validateConfig checks a configuration file (see check). On success it
+// writes a short description of the graph to out, and its warnings. The
+// error of a graph that is not valid says everything that is wrong with it,
+// one thing per line.
+func validateConfig(path string, params map[string]string, out io.Writer) error {
+	result := check(path, params)
+	if !result.Valid {
+		messages := make([]string, len(result.Diagnostics))
+		for i, diagnostic := range result.Diagnostics {
+			messages[i] = diagnostic.Message
+		}
+		return errors.New(strings.Join(messages, "\n"+path+": invalid: "))
 	}
 	fmt.Fprintf(out, "%s: valid\n", path)
-	fmt.Fprintf(out, "  source: %s\n", describeSource(graph))
-	fmt.Fprintf(out, "  flow:   %s\n", describeFlow(graph.Flow))
+	fmt.Fprintf(out, "  source: %s\n", result.Source)
+	fmt.Fprintf(out, "  flow:   %s\n", result.Flow)
+	for _, diagnostic := range result.Diagnostics {
+		fmt.Fprintf(out, "  warning: %s\n", diagnostic.Message)
+	}
 	return nil
+}
+
+// errInvalid is what validateJSON ends with for a graph that is not valid:
+// the document it wrote says why.
+var errInvalid = errors.New("the graph is not valid")
+
+// validateJSON checks a configuration file (see check) and writes what it
+// found to out as one JSON document: whether the graph is valid, its
+// description when it is, and the diagnostics, each with its severity, the
+// node it is about, where in the graph it is, and the message.
+func validateJSON(path string, params map[string]string, out io.Writer) error {
+	result := check(path, params)
+	if err := writeJSON(out, result); err != nil {
+		return err
+	}
+	if !result.Valid {
+		return errInvalid
+	}
+	return nil
+}
+
+// writeJSON writes a value as an indented JSON document, for a reader: the
+// characters < > & stay as they are (an expression or its error has them).
+func writeJSON(out io.Writer, value any) error {
+	encoder := json.NewEncoder(out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
 }
 
 // dryRunOptions are the options of a dry run.
@@ -329,15 +415,13 @@ func dryRun(graphPath string, params map[string]string, options dryRunOptions, o
 		return err
 	}
 	if options.json {
-		document, err := json.MarshalIndent(struct {
+		if err := writeJSON(out, struct {
 			Graph string        `json:"graph"`
 			Calls []dryrun.Call `json:"calls"`
 			*dryrun.Report
-		}{graphPath, calls, report}, "", "  ")
-		if err != nil {
+		}{graphPath, calls, report}); err != nil {
 			return err
 		}
-		fmt.Fprintln(out, string(document))
 	} else {
 		dryrun.WriteReport(text, report)
 	}
