@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: two-classifiers
+kind: given
+from: >
+  examples/detections_consensus, reduced to two classifiers asked at the
+  same time (an ensemble) and a vote in the merge. The classifiers do not
+  exist; their descriptors and answers are written for the scenario.
+request: |
+  Build the service graph described by brief.yaml. The descriptors of the two
+  services it calls are in services/, and the picture and the answers of the
+  case in samples/.
+cases:
+  - name: both-collie
+    input: given/samples/dog.jpg
+    answers:
+      classifier-a: given/samples/a-collie.json
+      classifier-b: given/samples/b-collie.json
+    expect: >
+      body.label == "collie" && body.score > 0.77 && body.score < 0.79 &&
+      body.votes.a == "collie" && body.votes.b == "collie"
+    sends:
+      classifier-a: ["POST /classify", "image/jpeg 1280x853"]
+      classifier-b: ["POST /predict", "json {image_b64}"]
+  # Held out: they disagree.
+  - name: disagree
+    held: true
+    input: given/samples/dog.jpg
+    answers:
+      classifier-a: given/samples/a-collie.json
+      classifier-b: held/b-sheltie.json
+    expect: 'body.label == "uncertain" && body.score == 0.0 && body.votes.b == "shetland_sheepdog"'
+  # Held out: classifier B finds nothing.
+  - name: b-finds-nothing
+    held: true
+    input: given/samples/dog.jpg
+    answers:
+      classifier-a: given/samples/a-collie.json
+      classifier-b: held/b-empty.json
+    expect: 'body.label == "uncertain" && body.votes.b == "none" && body.votes.a == "collie"'

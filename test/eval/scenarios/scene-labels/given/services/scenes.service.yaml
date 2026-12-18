@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: scenes
+description: >
+  Scene classifier: says which of four kinds of place a photograph shows.
+protocol: openinference
+endpoint:
+  address: "localhost:8001"
+  transport: grpc
+  model_name: scenes
+request:
+  tensors:
+    - name: input
+      datatype: FP32
+      shape: [1, 3, 224, 224]
+      content: image
+      preprocessing:
+        width: 224
+        height: 224
+        resize: fill
+        layout: NCHW
+        order: rgb
+        scale: 0.00392156862745098
+        mean: [0.485, 0.456, 0.406]
+        std: [0.229, 0.224, 0.225]
+  notes: >
+    One picture per request (the batch dimension is 1). The picture is brought
+    to 224 x 224 by covering that size and cutting what sticks out (fill), not
+    by distorting it; pixels are scaled to 0..1, then the mean is subtracted
+    and the result divided by std, per channel, in RGB order.
+response:
+  tensors:
+    - name: scores
+      datatype: FP32
+      shape: [1, 4]
+      meaning: >
+        One probability per class, summing to 1, in this order: indoor,
+        street, nature, water.
+  notes: >
+    The model always answers with four probabilities: a picture of none of
+    the four kinds has no score that stands out.
+examples:
+  - name: garden
+    request: ../samples/garden.jpg
+    response: ../samples/scenes-garden.json

@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The dog breed classifier of the example (dog_breed_classifier_server.py),
+# as a graph sees it.
+
+name: breeds
+description: >
+  Dog breed classifier (120 breeds). Takes a list of pictures with the
+  detections they were cut from, and returns the detections relabelled.
+protocol: http
+endpoint:
+  url: "http://localhost:8083/predict"
+  method: POST
+request:
+  content_type: application/json
+  body: json
+  params:
+    top_k: "How many breeds to return for each picture, at least 1. Default 3."
+  schema:
+    type: object
+    required: [images_b64]
+    properties:
+      images_b64:
+        type: array
+        minItems: 1
+        items: {type: string}
+      detections:
+        type: array
+        items: {type: object}
+      original_image_b64: {type: string}
+  notes: >
+    images_b64: the pictures to classify, JPEG or PNG in base64, one per
+    detection and in the same order. It must not be empty: an empty list is
+    refused with status 400. detections: the detector's detections, in the
+    order of the pictures; each comes back in replaced_detections with its
+    fields kept. original_image_b64: the whole picture; the service draws the
+    relabelled boxes on it and saves the result as a file next to itself.
+    Without detections and original_image_b64 the breeds are still returned,
+    in results. The service resizes and normalizes the pictures itself.
+response:
+  content_type: application/json
+  body: json
+  notes: >
+    results: for each picture, index, status, prediction (the best breed:
+    breed, class_id, score) and predictions (the top_k breeds).
+    replaced_detections: each detection with label replaced by the best
+    breed, the detector's label as original_label, and classification_score
+    and classification_class_id added. Breed names are lower case with
+    underscores (shetland_sheepdog). The classifier knows only dog breeds, so
+    everything gets one, a person included: a low classification_score (0.28
+    against 0.98 in the example) is the sign. annotated_image: the file the
+    service saved.
+examples:
+  - name: four-breeds
+    response: ../samples/breeds-four-breeds.json
+    recorded: "2026-12-18"

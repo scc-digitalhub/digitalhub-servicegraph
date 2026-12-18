@@ -36,6 +36,7 @@ BRANCH = "main"
 PAGES: dict[str, str | None] = {
     "Service Graph": None,
     "Description": None,  # the home page is docs/site/index.md
+    "Installation": "getting-started/installation.md",
     "Build Variants": "getting-started/build-variants.md",
     "Sources": "reference/sources/index.md",
     "HTTP Source": "reference/sources/http.md",
@@ -75,6 +76,7 @@ PAGES: dict[str, str | None] = {
     "Operations": "guide/operations.md",
     "Quick Start": "getting-started/quick-start.md",
     "Visual Service Graph Designer": "guide/designer.md",
+    "Generating Graphs with a Coding Agent": "guide/agent.md",
     "Examples": None,  # the examples index is examples/README.md
     "Security Policy": "about.md",
     "Contributing": "about.md",

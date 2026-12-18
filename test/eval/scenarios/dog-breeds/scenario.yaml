@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: dog-breeds
+kind: given
+from: >
+  examples/label_replacement (pipeline-media.yaml), with two things the
+  example does not do: a picture with nothing in it must give an empty
+  result, where the example fails, and the result keeps only two fields of
+  what the classifier returns.
+request: |
+  Build the service graph described by brief.yaml. The descriptors of the two
+  services it calls are in services/, and the pictures and recorded answers
+  of the case in samples/.
+cases:
+  - name: four-objects
+    input: given/samples/dogs.jpg
+    answers:
+      detector: given/samples/detector-four-objects.json
+      breeds: given/samples/breeds-four-breeds.json
+    expect: >
+      body.count == 4 &&
+      body.replaced_detections.map(d, d.original_label) == ["person", "dog", "dog", "cow"] &&
+      body.replaced_detections.map(d, d.label) == ["collie", "shetland_sheepdog", "shetland_sheepdog", "border_collie"]
+    # The detector takes the picture itself; the classifier a JSON document
+    # with the crops in images_b64 and the detections next to them.
+    sends:
+      detector: ["POST /detect", "image/jpeg 1280x853"]
+      breeds: ["POST /predict", "images_b64: [4]", "detections: [4]"]
+  # Held out: the result keeps only the two fields asked for.
+  - name: only-what-was-asked
+    held: true
+    input: given/samples/dogs.jpg
+    answers:
+      detector: given/samples/detector-four-objects.json
+      breeds: given/samples/breeds-four-breeds.json
+    expect: >
+      !has(body.results) && !has(body.annotated_image) && !has(body.top_k) && !has(body.image_b64) &&
+      body.replaced_detections.all(d, has(d.box) && has(d.score))
+  # Held out: a bare wall. The detector finds nothing; the classifier refuses
+  # an empty list, and has no answer here: a graph that calls it fails.
+  - name: nothing-found
+    held: true
+    input: held/empty-wall.jpg
+    answers:
+      detector: held/detector-nothing.json
+    expect: 'body.count == 0 && body.replaced_detections == []'

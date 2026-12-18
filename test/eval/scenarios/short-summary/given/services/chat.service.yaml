@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: chat
+description: gemma3, a small chat model, served by Ollama.
+protocol: openai
+endpoint:
+  base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+  api_key: "${OLLAMA_API_KEY:-}"
+  model: gemma3
+operations: [chat, responses, completion]
+capabilities:
+  json_schema: true
+  tools: false
+notes: An answer takes 2 to 10 seconds on a laptop CPU.
+examples:
+  # Written by hand, in the form of a chat completion.
+  - name: summary
+    response: ../samples/chat-summary.json

@@ -73,7 +73,7 @@ function InputConfigForm({ data, onChange, errors = [] }) {
       {!isVideo && num('Audio Max Size (B)', 'audio_max_size', '1048576', 'Rolling audio buffer size. Default: 1 MB')}
       {!isVideo && num('Audio Processing Interval (ms)', 'audio_processing_interval', '1000', 'Interval at which audio is emitted. Default: 1000 ms')}
       {!isVideo && num('Audio Chunk Size (B)', 'audio_chunk_size', '0', 'Bytes emitted per interval from the tail of the buffer; 0 = whole buffer. At most the max size')}
-      {reconnect('retry_backoff')}
+      {reconnect('retry_backoff_ms')}
     </>)
   }
 

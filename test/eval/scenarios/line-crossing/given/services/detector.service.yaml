@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The object detector of the example (object_detection_server.py), as a graph
+# sees it.
+
+name: detector
+description: Object detector (Ultralytics YOLOv8n, the 80 classes of COCO).
+protocol: http
+endpoint:
+  url: "http://localhost:8081/detect"
+  method: POST
+request:
+  content_type: image/jpeg
+  body: image
+  params:
+    threshold: "Lowest score of a detection, from 0 to 1. Default 0.5."
+  notes: >
+    The picture itself is the body: JPEG or PNG, not JSON. Whatever the
+    content type says, the bytes are read as a picture.
+response:
+  content_type: application/json
+  body: json
+  schema:
+    type: object
+    required: [status, count, detections, image_b64]
+    properties:
+      status: {type: string, enum: [success]}
+      count: {type: integer}
+      image_b64: {type: string}
+      detections:
+        type: array
+        items:
+          type: object
+          required: [label, score, box]
+          properties:
+            label: {type: string}
+            score: {type: number}
+            box:
+              type: object
+              required: [xmin, ymin, xmax, ymax]
+              properties:
+                xmin: {type: integer}
+                ymin: {type: integer}
+                xmax: {type: integer}
+                ymax: {type: integer}
+  notes: >
+    box is a map with the keys xmin, ymin, xmax, ymax, in whole pixels of the
+    picture that was sent: the media node takes it as it is. label is a COCO
+    class name. The detections are in the order the model gives them, highest
+    score first in practice. image_b64 is the picture that was sent, in
+    base64 (a quarter of a megabyte for a 200 KB photograph): a graph that
+    kept the picture as a named part does not need it. A picture with no
+    object gives count 0 and an empty list, with status 200. An error is
+    status 400 or 500 with {"error": "..."}.
+examples:
+  # The value of image_b64 is replaced by a short text: nothing else is changed.
+  - name: four-objects
+    request: ../samples/frame.jpg
+    response: ../samples/detector-four-objects.json
+    recorded: "2026-12-18"

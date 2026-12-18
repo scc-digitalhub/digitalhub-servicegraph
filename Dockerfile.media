@@ -19,6 +19,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+# The version the binary reports (servicegraph --version): the release tag.
+ARG VERSION=dev
 
 # The C toolchain and the two libraries for the target architecture: the
 # native ones, or a cross compiler and the libraries of the foreign
@@ -58,7 +60,7 @@ RUN set -eux; \
         export CC="${triplet}-gcc"; \
     fi; \
     CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-        go build -trimpath -tags "openh264 libjpegturbo" -ldflags="-s -w" -o servicegraph .; \
+        go build -trimpath -tags "openh264 libjpegturbo" -ldflags="-s -w -X main.version=${VERSION}" -o servicegraph .; \
     mkdir -p /out/lib; \
     cp -L "/usr/lib/${triplet}/libturbojpeg.so.0" "/usr/lib/${triplet}/libopenh264.so.7" /out/lib/
 

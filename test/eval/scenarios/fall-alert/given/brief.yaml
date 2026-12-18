@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: fall-alert
+
+data:
+  media: video
+  source:
+    kind: rtsp
+    spec:
+      url: "rtsp://${CAMERA_HOST:-localhost}:8554/ward"
+      media_type: video
+      frame_interval: 6
+  outputs:
+    - kind: stdout
+  notes: >
+    A camera over a hospital ward, 30 frames a second over RTSP (MJPEG); one
+    frame in six is processed. The model takes about 70 ms a frame on a CPU,
+    on the same machine as the graph, and the stream must stay live.
+
+tasks:
+  - Find the people in the frame with the pose model.
+  - >
+    Decide for each person whether they are upright or lying down: lying when
+    their box is more than 1.3 times wider than tall, in pixels of the frame.
+  - >
+    When someone is lying down, post an alert to the alert receiver with the
+    camera (ward), the frame number and the boxes of the people lying.
+  - >
+    Print for each frame a JSON document: frame, the frame number; and people,
+    a list with, for each person whose score is at least 0.5, box (xmin, ymin,
+    xmax, ymax, in pixels of the frame), score and status (upright or lying).
+
+services:
+  - services/pose.service.yaml
+  - services/alerts.service.yaml
+
+cases:
+  # frame.jpg: a person standing at the right of the picture, among dogs.
+  - name: one-person
+    sample:
+      file: samples/frame.jpg
+    responses:
+      pose: one-person
+    expect: >
+      size(body.people) == 1 && body.people[0].status == "upright" &&
+      body.people[0].box.xmin > 560.0 && body.people[0].box.xmax > 1000.0 &&
+      body.people[0].score > 0.8 && string(body.frame) == "1"

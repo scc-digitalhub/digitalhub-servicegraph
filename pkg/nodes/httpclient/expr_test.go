@@ -196,6 +196,9 @@ func TestExpr_Configuration(t *testing.T) {
 		{"invalid output", map[string]any{"output_expr": `nope(1)`}, "invalid output_expr"},
 		{"input template and expression", map[string]any{"input_expr": `body`, "input_template": `{{ . }}`}, "both input_template and input_expr"},
 		{"output template and expression", map[string]any{"output_expr": `body`, "output_template": `{{ . }}`}, "both output_template and output_expr"},
+		// Refused before the defaults replace what is not positive.
+		{"negative instances", map[string]any{"num_instances": -3}, "valid number of instances"},
+		{"negative timeout", map[string]any{"timeout": -3}, "non-negative timeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

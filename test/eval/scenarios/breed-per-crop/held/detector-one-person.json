@@ -1,0 +1,17 @@
+{
+  "count": 1,
+  "detections": [
+    {
+      "box": {
+        "xmax": 1120,
+        "xmin": 593,
+        "ymax": 801,
+        "ymin": 2
+      },
+      "label": "person",
+      "score": 0.8908084034919739
+    }
+  ],
+  "image_b64": "<the picture that was sent, in base64: 272344 characters, left out>",
+  "status": "success"
+}

@@ -37,7 +37,7 @@ if [ ! -f models/pose.onnx ]; then
 	trap 'rm -rf "$tmp"' EXIT
 	"$DOCKER" run --rm -v "$tmp:/out" -w /out "$IMAGE" python -c "
 from ultralytics import YOLO
-YOLO('yolov8n-pose.pt').export(format='onnx', imgsz=640, nms=True, simplify=True)
+YOLO('yolov8n-pose.pt').export(format='onnx', imgsz=640, nms=True, max_det=300, simplify=True)
 "
 	cp "$tmp/yolov8n-pose.onnx" models/pose.onnx
 	chmod 644 models/pose.onnx

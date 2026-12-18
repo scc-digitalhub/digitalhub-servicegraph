@@ -40,8 +40,10 @@ type Configuration struct {
 	AudioChunkSize int `json:"audio_chunk_size,omitempty"`
 	// MaxRetries: max reconnect attempts; 0 = unlimited.
 	MaxRetries int `json:"max_retries,omitempty"`
-	// RetryBackoff: initial back-off in ms; doubles each attempt, capped at 30 s.
-	RetryBackoff int `json:"retry_backoff,omitempty"`
+	// RetryBackoff: initial back-off in ms; doubles each attempt, capped at
+	// 30 s. Written retry_backoff_ms, as in the other kinds; the older name
+	// retry_backoff is still read (see parseConfiguration).
+	RetryBackoff int `json:"retry_backoff_ms,omitempty"`
 }
 
 // Option is a functional option for NewConfiguration.

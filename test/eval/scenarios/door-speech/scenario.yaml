@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: door-speech
+kind: given
+from: >
+  examples/asr (pipeline_openai.yaml): audio from a camera, silence dropped
+  in the graph before a speech service behind the OpenAI API.
+request: |
+  Build the service graph described by brief.yaml. The descriptor of the
+  speech service is in services/, and a recording with the answer of the
+  service in samples/.
+cases:
+  - name: someone-speaks
+    input: given/samples/speech.wav
+    answers: {speech: given/samples/transcription-parcel.json}
+    expect: 'body.text == "Hello, I have a parcel for number twelve."'
+    sends:
+      speech: ["POST /v1/audio/transcriptions", "file (a file)", "model"]
+  # Held out: silence. The graph emits nothing and calls no service.
+  - name: silence
+    held: true
+    input: held/silence.wav
+    dropped: true

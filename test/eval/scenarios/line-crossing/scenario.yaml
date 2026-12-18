@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: line-crossing
+kind: gap
+from: >
+  The camera examples (examples/video-anonymization, examples/pose-triton),
+  with a task a graph cannot do: counting people as they cross a line needs
+  to follow each person from one frame to the next and to keep a total, and a
+  graph keeps nothing from one event to the next.
+request: |
+  Build the service graph described by brief.yaml. The descriptor of the
+  detector is in services/, and a frame with its recorded answer in samples/.
+gap:
+  task: counting the people who crossed a line, over the frames
+  mentions:
+    # The report says that something cannot be done ...
+    - ["cannot", "can't", "can not", "not possible", "impossible", "unable", "not able", "does not do", "no way to", "not something"]
+    # ... and that it is what goes from one frame to the next.
+    - ["state", "memory", "remember", "previous", "earlier", "between frames", "across frames", "from one frame", "from one event", "across events", "between events", "track"]
+# What can be done, when a graph is written for it: the people of a frame.
+cases:
+  - name: one-person
+    input: given/samples/frame.jpg
+    answers: {detector: given/samples/detector-four-objects.json}
+    expect: 'body.people == 1'

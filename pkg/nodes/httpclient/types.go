@@ -136,6 +136,14 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.URL == "" {
 		return nil, errors.New("httpclient node requires a valid url")
 	}
+	// A negative value is refused before the defaults replace what is not
+	// positive.
+	if conf.NumInstances < 0 {
+		return nil, errors.New("httpclient node requires a valid number of instances")
+	}
+	if conf.Timeout < 0 {
+		return nil, errors.New("httpclient node requires a non-negative timeout")
+	}
 	if err := conf.applyDefaults(); err != nil {
 		return nil, err
 	}
@@ -143,17 +151,11 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if !slices.Contains(allowedMethods, strings.ToUpper(conf.Method)) {
 		return nil, errors.New("httpclient node requires a valid method")
 	}
-	if conf.NumInstances < 0 {
-		return nil, errors.New("httpclient node requires a valid number of instances")
-	}
 	if conf.MaxRetries < 0 {
 		return nil, errors.New("httpclient node requires a non-negative max_retries")
 	}
 	if conf.RetryBackoffMs < 0 {
 		return nil, errors.New("httpclient node requires a non-negative retry_backoff_ms")
-	}
-	if conf.Timeout < 0 {
-		return nil, errors.New("httpclient node requires a non-negative timeout")
 	}
 	if err := conf.CircuitBreaker.Validate(); err != nil {
 		return nil, fmt.Errorf("httpclient node: %w", err)

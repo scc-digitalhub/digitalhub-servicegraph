@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent.
+
+input:
+  kind: "rtsp"
+  spec:
+    url: "rtsp://${CAMERA_HOST:-localhost}:8554/ward"
+    media_type: "video"
+    frame_interval: 6           # 30 frames a second: 5 a second
+
+output:
+  kind: "stdout"
+
+flow:
+  type: "sequence"
+  name: "posture"
+  nodes:
+    - type: "service"
+      name: "keep-frame"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            image: 'body'
+
+    # The input of YOLOv8: 640 x 640, the picture fitted in and padded with
+    # grey, RGB values from 0 to 1, layout [1, 3, 640, 640]. The queue keeps
+    # the graph on the latest frame when the model is slower than the camera.
+    - type: "service"
+      name: "to-tensor"
+      queue:
+        size: 1
+        overflow: "drop_oldest"
+      config:
+        kind: "media"
+        spec:
+          ops:
+            - resize: {width: 640, height: 640, mode: "letterbox", pad_color: [114, 114, 114]}
+            - to_tensor:
+                name: "images"
+                dtype: "FP32"
+                layout: "NCHW"
+                scale: 0.00392156862745098      # 1/255
+
+    # output0 is [1, 300, 57]: for each person found, the box (x1, y1, x2,
+    # y2), the score, the class, then 17 keypoints of (x, y, confidence), in
+    # the 640 x 640 picture. Rows past the last person score 0.
+    # The expression keeps the people scoring 0.5 or more, takes the
+    # coordinates back to the frame (undoing the letterbox: scale s, offsets
+    # x0 and y0), and decides a posture: "lying" when the box is wider than
+    # tall (by 1.3), "upright" otherwise.
+    - type: "service"
+      name: "pose"
+      config:
+        kind: "openinference"
+        spec:
+          address: "${POSE_ADDRESS:-localhost:8001}"
+          model_name: "pose"
+          protocol: "grpc"
+          timeout: 10
+          input_tensor_spec:
+            - name: "images"
+              datatype: "FP32"
+              shape: [1, 3, 640, 640]
+          output_tensor_spec:
+            - name: "output0"
+              datatype: "FP32"
+              shape: [1, 300, 57]
+          output_expr: |
+            cel.bind(d, body.outputs.filter(o, o.name == "output0")[0].data,
+            cel.bind(W, double(parts.image.width),
+            cel.bind(H, double(parts.image.height),
+            cel.bind(s, math.least(640.0 / W, 640.0 / H),
+            cel.bind(x0, double((640 - int(math.round(W * s))) / 2),
+            cel.bind(y0, double((640 - int(math.round(H * s))) / 2),
+            {
+              "people": lists.range(300).filter(i, d[i * 57 + 4] >= 0.5).map(i,
+                cel.bind(box, {
+                    "xmin": (d[i * 57] - x0) / s,
+                    "ymin": (d[i * 57 + 1] - y0) / s,
+                    "xmax": (d[i * 57 + 2] - x0) / s,
+                    "ymax": (d[i * 57 + 3] - y0) / s},
+                cel.bind(kp, lists.range(17).map(k, {
+                    "x": (d[i * 57 + 6 + k * 3] - x0) / s,
+                    "y": (d[i * 57 + 7 + k * 3] - y0) / s,
+                    "c": d[i * 57 + 8 + k * 3]}),
+                {
+                  "score": d[i * 57 + 4],
+                  "box": box,
+                  "keypoints": kp,
+                  "status": box.xmax - box.xmin > 1.3 * (box.ymax - box.ymin) ? "lying" : "upright"
+                })))
+            }))))))
+
+    - type: "service"
+      name: "keep-report"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            report: 'merge(body, {"frame": origin.headers["x-frame-number"]})'
+
+    # Someone lying down: an alert, posted on the way (see ppe-compliance).
+    - type: "switch"
+      name: "alert-if-needed"
+      nodes:
+        - type: "service"
+          name: "alert"
+          when: 'body.people.exists(p, p.status == "lying")'
+          config:
+            kind: "http"
+            spec:
+              url: "http://${ALERTS_HOST:-localhost}:8095/alerts"
+              forward_headers: []
+              timeout: 5
+              input_expr: |
+                {
+                  "camera": "ward",
+                  "frame": parts.report.frame,
+                  "lying": parts.report.people.filter(p, p.status == "lying").map(p, p.box)
+                }
+        - type: "service"
+          name: "no-alert"
+          config:
+            kind: "transform"
+            spec:
+              expr: 'body'
+
+    # Green: upright. Red: lying. The keypoints the model is sure of
+    # (confidence above 0.5) as small white squares.
+    - type: "service"
+      name: "reply"
+      config:
+        kind: "transform"
+        spec:
+          expr: |
+            {
+              "frame": parts.report.frame,
+              "people": parts.report.people.map(p, {"box": p.box, "score": p.score, "status": p.status})
+            }
+
+error:
+  kind: "errorlog"

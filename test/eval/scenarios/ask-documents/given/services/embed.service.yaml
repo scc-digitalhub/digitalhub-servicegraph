@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: embed
+description: all-minilm, a sentence embedding model (384 numbers), served by Ollama.
+protocol: openai
+endpoint:
+  base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+  api_key: "${OLLAMA_API_KEY:-}"
+  model: all-minilm
+operations: [embeddings]
+notes: >
+  The vector of a text is data[0].embedding of the answer: 384 numbers. The
+  documents of the store were embedded with the same model.
+examples:
+  - name: drill
+    response: ../samples/embeddings-drill.json

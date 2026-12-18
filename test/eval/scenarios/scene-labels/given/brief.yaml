@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: scene-labels
+
+data:
+  media: image
+  source:
+    kind: http
+    spec:
+      port: 8080
+  notes: >
+    One photograph per request, JPEG or PNG, of any size, sent as the body.
+    The graph replies to its caller. The model is served by an inference
+    server on the same machine as the graph.
+
+tasks:
+  - Say which kind of place the photograph shows, with the scene classifier.
+  - >
+    Reply with a JSON document: label, the name of the class with the highest
+    score, and score, that score. When the highest score is below 0.5 the
+    label is unknown, and score is still the highest score.
+
+services:
+  - services/scenes.service.yaml
+
+cases:
+  # garden.jpg: people and dogs on a lawn.
+  - name: garden
+    sample:
+      file: samples/garden.jpg
+      content_type: image/jpeg
+    responses:
+      scenes: garden
+    expect: 'body.label == "nature" && body.score > 0.82 && body.score < 0.84'

@@ -1,0 +1,47 @@
+{
+  "count": 4,
+  "detections": [
+    {
+      "box": {
+        "xmax": 1120,
+        "xmin": 593,
+        "ymax": 801,
+        "ymin": 2
+      },
+      "label": "person",
+      "score": 0.8908084034919739
+    },
+    {
+      "box": {
+        "xmax": 450,
+        "xmin": 267,
+        "ymax": 811,
+        "ymin": 452
+      },
+      "label": "dog",
+      "score": 0.7228556871414185
+    },
+    {
+      "box": {
+        "xmax": 1255,
+        "xmin": 899,
+        "ymax": 807,
+        "ymin": 475
+      },
+      "label": "dog",
+      "score": 0.5487634539604187
+    },
+    {
+      "box": {
+        "xmax": 784,
+        "xmin": 504,
+        "ymax": 834,
+        "ymin": 296
+      },
+      "label": "cow",
+      "score": 0.5290222764015198
+    }
+  ],
+  "image_b64": "<the picture that was sent, in base64: 272344 characters, left out>",
+  "status": "success"
+}

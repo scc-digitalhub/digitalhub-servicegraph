@@ -11,6 +11,7 @@
 *.dll
 *.so
 *.dylib
+*.pyc
 
 # Test binary, built with `go test -c`
 *.test
@@ -44,3 +45,6 @@ output/
 # Documentation site: build output and tools (make docs-build, make docs-serve)
 /site/
 /.venv-docs/
+
+# Release archives (make dist)
+/dist/

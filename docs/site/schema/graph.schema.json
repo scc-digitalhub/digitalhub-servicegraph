@@ -1,0 +1,3514 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://scc-digitalhub.github.io/digitalhub-servicegraph/schema/graph.schema.json",
+  "title": "Service Graph",
+  "description": "A graph file of Service Graph. Generated from the catalog of the build-service-graph skill (updated 2026-12-18) by scripts/graph-schema.mjs: do not edit by hand.",
+  "type": "object",
+  "required": [
+    "input",
+    "flow"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "input": {
+      "$ref": "#/definitions/source"
+    },
+    "flow": {
+      "$ref": "#/definitions/node"
+    },
+    "output": {
+      "description": "The sink the results go to. Without output and outputs the graph replies to whoever sent the event, which only the sources with a request/reply mode allow.",
+      "$ref": "#/definitions/sink"
+    },
+    "outputs": {
+      "description": "Several sinks, each with kind, spec and enabled; a result goes to every enabled one. A kind may appear once, and at least one entry must be enabled.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/outputEntry"
+      }
+    },
+    "error": {
+      "description": "The sink the events that failed go to (status 400 or more).",
+      "$ref": "#/definitions/sink"
+    },
+    "expressions": {
+      "description": "Settings of the expressions of the graph.",
+      "type": "object",
+      "properties": {
+        "cost_limit": {
+          "description": "The evaluation cost one expression may reach for one event before it is stopped and the event fails.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000000
+        }
+      },
+      "additionalProperties": false
+    },
+    "media": {
+      "description": "Settings of the processing of pictures.",
+      "type": "object",
+      "properties": {
+        "max_image_pixels": {
+          "description": "The number of pixels (width times height) above which an encoded picture is refused, with status 422, instead of decoded. 0 uses the built-in limit.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "definitions": {
+    "sources.http": {
+      "description": "Listens for HTTP POST requests and emits each as an event whose content is the body of the request; without an output the caller receives the result of the flow, with one it receives an acknowledgement.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "host": {
+          "description": "Address to listen on (an IP address or a host name). Left out, the source listens on all interfaces; 127.0.0.1 accepts local connections only.",
+          "type": "string"
+        },
+        "port": {
+          "description": "Port the server listens on; 0 asks the operating system for a free port.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 8080
+        },
+        "read_timeout": {
+          "description": "Seconds allowed for reading a request.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 10
+        },
+        "write_timeout": {
+          "description": "Seconds allowed to handle a request, from reading its headers to the end of the response; left out, it is process_timeout plus 5. A request that outlives it has its connection closed without a reply, so keep it above process_timeout.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "process_timeout": {
+          "description": "Seconds allowed to process a request, counted from before its body is read. In request/reply mode a request with no result by then is answered with status 504.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 30
+        },
+        "max_input_size": {
+          "description": "Largest request body accepted, in bytes (the default is 10 MB). A larger request is refused with status 413.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 10485760
+        },
+        "response_headers": {
+          "description": "Names (case-insensitive) of the headers of the result that are copied to the HTTP response in request/reply mode, besides Content-Type, Content-Language, Content-Disposition and Retry-After, which always are.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "sources.mjpeg": {
+      "description": "Reads an MJPEG stream over HTTP and emits each frame as an event whose content is the JPEG picture.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "Address of the MJPEG stream (multipart JPEG over HTTP).",
+          "type": "string"
+        },
+        "frame_interval": {
+          "description": "Emit one frame out of every N; 1 emits every frame.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "read_timeout": {
+          "description": "Seconds to wait for the connection, or for the next frame, before the stream is taken as stalled and reconnected.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 10
+        },
+        "max_retries": {
+          "description": "Consecutive reconnection attempts before the application exits with an error; 0 retries without limit. The count starts again after a connection that delivered data.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "sources.rtsp": {
+      "description": "Reads the video or the audio of an RTSP stream and emits each video frame (MJPEG, or H.264 in the media variant) as an event whose content is the JPEG picture, or the audio as events whose content is raw little-endian PCM (audio/pcm).",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "Address of the RTSP stream.",
+          "type": "string"
+        },
+        "media_type": {
+          "description": "What is read from the stream: its video frames or its audio.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "video",
+                "audio"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "frame_interval": {
+          "description": "Video only. Emit one frame out of every N; 1 emits every frame.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "jpeg_quality": {
+          "description": "Video only. Quality, from 1 to 100, of the JPEG that a frame of an H.264 stream becomes when a node or a sink needs it as one; 0 is taken as the default.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 80
+        },
+        "audio_max_size": {
+          "description": "Audio only. Size in bytes of the rolling buffer that keeps the most recent audio; older audio is discarded.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1048576
+        },
+        "audio_processing_interval": {
+          "description": "Audio only. Milliseconds between two readings of the buffer; each reading that finds audio emits an event.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000
+        },
+        "audio_chunk_size": {
+          "description": "Audio only. Bytes of audio in each event, taken from the end of the buffer and rounded down to whole frames; nothing is emitted while the buffer holds fewer. 0 emits a copy of the whole buffer at each interval. It may not exceed audio_max_size.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "max_retries": {
+          "description": "Consecutive reconnection attempts before the application exits with an error; 0 retries without limit. The count starts again after a connection that delivered data.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s. retry_backoff, its older name, is still read; setting both is an error.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000
+        },
+        "retry_backoff": {
+          "description": "Older name of retry_backoff_ms, still read: write retry_backoff_ms.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000,
+          "deprecated": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "media_type"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "type": "object",
+            "required": [
+              "retry_backoff_ms",
+              "retry_backoff"
+            ]
+          }
+        }
+      ]
+    },
+    "sources.websocket": {
+      "description": "Accepts WebSocket connections on the /ws path and emits each message as an event whose content is the message (text/plain for a text message, application/octet-stream for a binary one); without an output each result is sent back on the connection its message came from.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "host": {
+          "description": "Address to listen on (an IP address or a host name). Left out, the source listens on all interfaces; 127.0.0.1 accepts local connections only.",
+          "type": "string"
+        },
+        "port": {
+          "description": "Port the server listens on; 0 asks the operating system for a free port.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 8080
+        },
+        "capacity": {
+          "description": "Largest number of client connections open at the same time, at least 1; a further connection is refused with HTTP status 503.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 10
+        },
+        "max_message_size": {
+          "description": "Largest message accepted from a client, in bytes (the default is 10 MB). A larger message closes the connection with status 1009 (message too big).",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 10485760
+        }
+      },
+      "additionalProperties": false
+    },
+    "sinks.errorlog": {
+      "description": "Writes each error event (its id, status and content) to the application log as a warning; it is what the error section of a graph usually names, and what a graph without one uses. It has no settings: a spec with any key is refused.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {},
+      "additionalProperties": false
+    },
+    "sinks.file": {
+      "description": "Writes the content of each result to one file, one after the other with nothing between them; the file is created, or emptied if it exists, when the graph starts.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "file_name": {
+          "description": "Path of the file the results are written to.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_name"
+      ]
+    },
+    "sinks.folder": {
+      "description": "Writes the content of each result to a file of its own in a folder.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "folder_path": {
+          "description": "Path of the folder the files are written to; it is created if it does not exist.",
+          "type": "string"
+        },
+        "filename_pattern": {
+          "description": "Name of the file of each result, in which {counter} or {index} is replaced by a count that starts from 1, and {timestamp}, {timestamp_ms} or {timestamp_ns} by the Unix time in seconds, milliseconds or nanoseconds. A pattern without one of these writes every result over the same file.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "folder_path",
+        "filename_pattern"
+      ]
+    },
+    "sinks.ignore": {
+      "description": "Discards every result; for a graph whose results are not needed. It has no settings: a spec with any key is refused.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {},
+      "additionalProperties": false
+    },
+    "sinks.mjpeg": {
+      "description": "Serves the results as a live MJPEG stream over HTTP to any number of clients; the content of each result must be a JPEG picture, which becomes one frame of the stream.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "host": {
+          "description": "Address to listen on (an IP address or a host name). Left out, the sink listens on all interfaces; 127.0.0.1 accepts local connections only.",
+          "type": "string"
+        },
+        "port": {
+          "description": "Port the HTTP server listens on; 0 asks the operating system for a free port. 8090 is the default port of the health endpoint.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 8091
+        },
+        "path": {
+          "description": "HTTP path that serves the stream; it must begin with a slash.",
+          "type": "string",
+          "default": "/stream"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sinks.stdout": {
+      "description": "Prints the status and the content of each result to standard output. It has no settings: a spec with any key is refused.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {},
+      "additionalProperties": false
+    },
+    "sinks.webhook": {
+      "description": "Sends the content of each result with an HTTP POST to a URL; a delivery that still fails after its retries is logged.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "Address the results are posted to.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Query parameters added to the URL.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Headers sent with every request; one with the name of a forwarded header replaces it.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "parallelism": {
+          "description": "Number of requests sent at the same time.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "forward_headers": {
+          "description": "Headers of the original request that are sent with the call; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "description": "Seconds allowed for one delivery attempt.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 30
+        },
+        "max_retries": {
+          "description": "Times a failed delivery is repeated. A delivery fails when the target cannot be reached, times out, or answers with one of the retry_on statuses.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_on": {
+          "description": "Response statuses that are retried; connection failures and timeouts always are.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
+          },
+          "default": [
+            500,
+            502,
+            503,
+            504
+          ]
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first retry; doubled at each retry, up to 10 s.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 100
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "sinks.websocket": {
+      "description": "Opens a WebSocket connection to a URL when the graph starts and sends the content of each result on it as one message.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "Address of the WebSocket endpoint the results are sent to.",
+          "type": "string"
+        },
+        "msg_type": {
+          "description": "Kind of message the results are sent as: 1 for text, 2 for binary.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "enum": [
+                1,
+                2
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "params": {
+          "description": "Query parameters added to the URL.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Headers sent with the request that opens the connection.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "max_retries": {
+          "description": "Reconnection attempts after the connection is lost: 0 does not reconnect, and every later message is logged and discarded; -1 keeps trying.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "nodes.http": {
+      "description": "Sends the content of each event to an HTTP service and replaces it with the response of the service.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "URL of the service to call.",
+          "type": "string"
+        },
+        "method": {
+          "description": "HTTP method of the request; upper or lower case.",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([cC][oO][nN][nN][eE][cC][tT]|[dD][eE][lL][eE][tT][eE]|[gG][eE][tT]|[hH][eE][aA][dD]|[oO][pP][tT][iI][oO][nN][sS]|[pP][aA][tT][cC][hH]|[pP][oO][sS][tT]|[pP][uU][tT]|[tT][rR][aA][cC][eE])$"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "POST"
+        },
+        "params": {
+          "description": "Query parameters appended to the URL of every request.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Headers sent with every request. They override the forwarded headers of the same name, the content type of the event and the one that follows from input_expr.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "num_instances": {
+          "description": "Number of events for which the service is called in parallel.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "input_template": {
+          "description": "Go template applied to the content of the incoming event to produce the body of the request. input_expr is the alternative: an expression produces a value, not text.",
+          "type": "string"
+        },
+        "output_template": {
+          "description": "Go template applied to the body of the response to produce the content of the resulting event. Applied to responses with a status below 400 only. output_expr is the alternative.",
+          "type": "string"
+        },
+        "input_expr": {
+          "description": "Expression over the incoming event that produces the body of the request. The Content-Type of the request follows the result (JSON or text; bytes are sent as image/jpeg or image/png when they are such an image, as application/octet-stream otherwise) unless headers sets one.",
+          "type": "string"
+        },
+        "output_expr": {
+          "description": "Expression over the response of the service (its body, headers and status) that produces the content of the resulting event. Applied to responses with a status below 400 only.",
+          "type": "string"
+        },
+        "forward_headers": {
+          "description": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forward_params": {
+          "description": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "timeout": {
+          "description": "Seconds allowed for one attempt: sending the request and reading the whole response.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 30
+        },
+        "circuit_breaker": {
+          "description": "Stops calling a service that keeps failing: while the circuit is open, events get an error with status 503 without the service being called. A call counts as failed when the service cannot be reached, times out, or answers with a status of 500 or more after the retries. Left out: no circuit breaker.",
+          "type": "object",
+          "properties": {
+            "failure_threshold": {
+              "description": "Consecutive failed calls after which the circuit opens; at least 1.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ]
+            },
+            "reset_timeout": {
+              "description": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ],
+              "default": 30
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "failure_threshold"
+          ]
+        },
+        "retry_on": {
+          "description": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
+          },
+          "default": [
+            500,
+            502,
+            503,
+            504
+          ]
+        },
+        "max_retries": {
+          "description": "Retries after a connection failure, a timeout or a response with a status of retry_on; 0 does not retry.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first retry; doubled at each retry, up to 10 s. A retried response with a Retry-After header is retried no sooner than it says, within the same 10 s; when that wait would end after the deadline of the event, the response is returned instead.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 100
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "nodes.media": {
+      "description": "Applies a list of image and audio operations (crop, resize, blur, conversion to a tensor, resampling ...) to the content of each event, in order and without calling a service, and makes the result the content of the event.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "input": {
+          "description": "Expression giving the value the operations work on, such as a named part (parts.image) or an image inside a JSON body (base64.decode(body.image_b64)). Left out: the content of the event.",
+          "type": "string"
+        },
+        "ops": {
+          "description": "The operations, applied in order; at least one. An entry is a map with one key, the name of an operation, whose value is a map holding its parameters (resize: {width: 224, height: 224}); an operation without parameters may be written as its name alone (decode).",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "blur",
+                  "color",
+                  "crop",
+                  "decode",
+                  "draw_boxes",
+                  "encode",
+                  "from_tensor",
+                  "pad_or_trim",
+                  "pcm",
+                  "pixelate",
+                  "resample",
+                  "resize",
+                  "to_tensor",
+                  "vad",
+                  "wav"
+                ],
+                "description": "An operation without parameters."
+              },
+              {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 1,
+                "additionalProperties": false,
+                "properties": {
+                  "blur": {
+                    "description": "Blurs the image, or regions of it, with a Gaussian. Each region is blurred on its own, so nothing outside a region bleeds into it. The result is the image with the regions (left out: all of it) blurred.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "sigma": {
+                        "description": "Standard deviation of the Gaussian, in pixels. One of sigma and kernel is required.",
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "kernel": {
+                        "description": "Size of the Gaussian kernel in pixels, an odd number. With kernel and no sigma the blur is the one OpenCV gives for that size: kernel: 51 is cv2.GaussianBlur(roi, (51, 51), 0).",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "regions": {
+                        "description": "The rectangles to blur; one that lies outside the image is ignored. Left out: the whole image."
+                      },
+                      "format": {
+                        "description": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height].",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "xyxy",
+                              "xywh"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "xyxy"
+                      },
+                      "normalized": {
+                        "description": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels.",
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": false
+                      },
+                      "max_boxes": {
+                        "description": "Largest number of boxes taken for one event; more makes the event fail with status 422.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1024
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "color": {
+                    "description": "Converts the image to gray, or to colour. The result is the image in gray (one channel) or in colour.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "to": {
+                        "description": "gray gives a gray image, rgb one in colour. The order of the channels of a tensor is set by to_tensor, not here.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "gray",
+                              "rgb"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "to"
+                    ]
+                  },
+                  "crop": {
+                    "description": "Cuts a box, or several, out of one image: with box the result is one image, with boxes a list of images, one per box. A box partly outside the image is cut to it, and one that covers no pixel of it fails the event; an empty list of boxes gives an empty list of images. It takes one image, not a list.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "box": {
+                        "description": "The rectangle to cut out; the result is one image. One of box and boxes is required."
+                      },
+                      "boxes": {
+                        "description": "The rectangles to cut out; the result is a list of images, one per box."
+                      },
+                      "format": {
+                        "description": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height].",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "xyxy",
+                              "xywh"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "xyxy"
+                      },
+                      "normalized": {
+                        "description": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels.",
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": false
+                      },
+                      "max_boxes": {
+                        "description": "Largest number of boxes taken for one event; more makes the event fail with status 422.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1024
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "decode": {
+                    "description": "Decodes the image, so that bytes that are not an image are reported at this operation and not at the first one that needs the pixels. Rarely needed. The result is the image.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {},
+                    "additionalProperties": false
+                  },
+                  "draw_boxes": {
+                    "description": "Outlines boxes on the image, and writes a label at each when labels is set. The result is the image with the boxes drawn; a box that lies outside the image is ignored.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "boxes": {
+                        "description": "The rectangles to outline."
+                      },
+                      "labels": {
+                        "description": "The texts written at the boxes: a list with one element per box."
+                      },
+                      "color": {
+                        "description": "Colour of the outlines and labels, as [r, g, b] with values from 0 to 255.",
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
+                        },
+                        "default": [
+                          0,
+                          255,
+                          0
+                        ]
+                      },
+                      "thickness": {
+                        "description": "Width of the outlines, in pixels; at least 1.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 2
+                      },
+                      "format": {
+                        "description": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height].",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "xyxy",
+                              "xywh"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "xyxy"
+                      },
+                      "normalized": {
+                        "description": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels.",
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": false
+                      },
+                      "max_boxes": {
+                        "description": "Largest number of boxes taken for one event; more makes the event fail with status 422.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1024
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "boxes"
+                    ]
+                  },
+                  "encode": {
+                    "description": "Encodes the image as a JPEG or a PNG. The result is the image in that format.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "format": {
+                        "description": "Format of the result; jpg is another spelling of jpeg.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "jpeg",
+                              "jpg",
+                              "png"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "jpeg"
+                      },
+                      "quality": {
+                        "description": "Quality of the JPEG, from 1 to 100. Refused with format png.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 80
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "from_tensor": {
+                    "description": "Turns a tensor that holds one image, of 1 channel (gray) or 3, into an image: the output of a model that produces a picture.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "layout": {
+                        "description": "Order of the dimensions of the tensor; with N the tensor must be a batch of one. Left out: NCHW for a tensor of four dimensions, CHW for one of three. Upper or lower case.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^([nN][cC][hH][wW]|[nN][hH][wW][cC]|[cC][hH][wW]|[hH][wW][cC])$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "order": {
+                        "description": "Order of the channels of a tensor of 3 channels. Upper or lower case.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^([rR][gG][bB]|[bB][gG][rR])$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "rgb"
+                      },
+                      "scale": {
+                        "description": "Multiplies every value before it becomes a pixel value (0 to 255): 255 for a tensor of values from 0 to 1.",
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "pad_or_trim": {
+                    "description": "Brings the audio to an exact length: it is cut, or padded with silence. The result is the audio at that length.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "seconds": {
+                        "description": "Length to produce, in seconds. One of seconds and samples is required.",
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "samples": {
+                        "description": "Length to produce, as a number of frames (one sample per channel).",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "pcm": {
+                    "description": "Converts audio to another sample format, or mixes it down to one channel; one of format and channels is required. The result is the audio in that form.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "format": {
+                        "description": "Sample format to produce: s16 is 16-bit integers, f32 is 32-bit floats from -1 to 1. Left out: unchanged, except that integers of another size become 16-bit.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "s16",
+                              "f32"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "channels": {
+                        "description": "mono mixes the channels down to one. Left out: the channels are unchanged.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "mono"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "pixelate": {
+                    "description": "Replaces the image, or regions of it, by blocks of one colour. The result is the image with the regions (left out: all of it) in blocks.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "block": {
+                        "description": "Size of the blocks, in pixels; at least 2.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 16
+                      },
+                      "regions": {
+                        "description": "The rectangles to pixelate; one that lies outside the image is ignored. Left out: the whole image."
+                      },
+                      "format": {
+                        "description": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height].",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "xyxy",
+                              "xywh"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "xyxy"
+                      },
+                      "normalized": {
+                        "description": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels.",
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": false
+                      },
+                      "max_boxes": {
+                        "description": "Largest number of boxes taken for one event; more makes the event fail with status 422.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1024
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "resample": {
+                    "description": "Changes the sample rate of the audio with a polyphase filter, each event on its own. The result is the audio at that rate, as 16-bit integers whatever the size of the integer samples it was given, or as 32-bit floats when it was given floats.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "rate": {
+                        "description": "Sample rate to produce, in Hz.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "rate"
+                    ]
+                  },
+                  "resize": {
+                    "description": "Brings the image to a size. The result is the image at the new size.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "width": {
+                        "description": "Width to produce, in pixels. One of width and height is required; with mode stretch the other may be left out, and then follows from the shape of the image.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "height": {
+                        "description": "Height to produce, in pixels. See width.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ]
+                      },
+                      "mode": {
+                        "description": "What happens to an image of another shape than width x height: stretch distorts it; fit makes it as large as fits inside; fill makes it cover the size and cuts what sticks out; letterbox fits it and pads to the size with pad_color. Every mode but stretch needs both width and height.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "stretch",
+                              "fit",
+                              "fill",
+                              "letterbox"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "stretch"
+                      },
+                      "interpolation": {
+                        "description": "How the pixels of the result are computed.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "bilinear",
+                              "nearest",
+                              "bicubic"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "bilinear"
+                      },
+                      "pad_color": {
+                        "description": "Colour of the padding of mode letterbox, as [r, g, b] with values from 0 to 255. Refused with another mode.",
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
+                        },
+                        "default": [
+                          0,
+                          0,
+                          0
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "to_tensor": {
+                    "description": "Converts an image, a list of images, or audio to a tensor. For an image it computes (pixel * scale - mean) / std per channel, with pixel values from 0 to 255. For audio the tensor has the shape [frames], or [frames, channels] with several channels. An empty list of images fails the event (status 422).",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "name": {
+                        "description": "Name of the tensor: the name of the model input it is for.",
+                        "type": "string"
+                      },
+                      "dtype": {
+                        "description": "Data type of the tensor: FP32, FP16 or UINT8 for an image (UINT8 holds the pixel values as they are); FP32 (samples from -1 to 1) or INT16 for audio. Upper or lower case.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^([fF][pP]32|[fF][pP]16|[uU][iI][nN][tT]8|[iI][nN][tT]16)$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "FP32"
+                      },
+                      "layout": {
+                        "description": "Order of the dimensions of an image tensor. With a layout that starts with N the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first). Upper or lower case. Images only: with audio the event fails.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^([nN][cC][hH][wW]|[nN][hH][wW][cC]|[cC][hH][wW]|[hH][wW][cC])$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "NCHW"
+                      },
+                      "order": {
+                        "description": "Order of the channels of an image tensor; gray gives one channel. Upper or lower case. Images only: with audio the event fails.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^([rR][gG][bB]|[bB][gG][rR]|[gG][rR][aA][yY])$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": "rgb"
+                      },
+                      "scale": {
+                        "description": "Multiplies every pixel value (0 to 255) first: 0.00392156862745098 (1/255) gives values from 0 to 1. Refused with dtype UINT8. Images only: with audio the event fails.",
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 1
+                      },
+                      "mean": {
+                        "description": "Subtracted from the scaled value: one number for all channels, or one per channel. Left out: nothing is subtracted. Refused with dtype UINT8. Images only: with audio the event fails.",
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
+                        }
+                      },
+                      "std": {
+                        "description": "Divides the result of the subtraction: one number for all channels, or one per channel; never 0. Left out: no division. Refused with dtype UINT8. Images only: with audio the event fails.",
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "vad": {
+                    "description": "Passes on audio that holds speech, as it is, and drops the rest: the level is measured in frames of frame_ms, the frames above threshold_db count as speech, and when they add up to less than min_speech_ms, or there is none, the node emits nothing for the event.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "threshold_db": {
+                        "description": "Level above which a frame counts as speech, in dB relative to full scale; at most 0.",
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": -40
+                      },
+                      "min_speech_ms": {
+                        "description": "Milliseconds of speech the audio must hold to be passed on. 0 passes any audio with some speech in it.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 200
+                      },
+                      "frame_ms": {
+                        "description": "Length of the frames the level is measured on, in milliseconds.",
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                          }
+                        ],
+                        "default": 20
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "wav": {
+                    "description": "Wraps the audio in a WAV file, for a service that expects one. The result is the bytes of the file, which no operation takes: wav comes last.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {},
+                    "additionalProperties": false
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "output_part": {
+          "description": "Stores the result as the named part of this name and leaves the content of the event as it is. Left out: the result becomes the content of the event.",
+          "type": "string"
+        },
+        "num_instances": {
+          "description": "Number of events processed in parallel; 1 also keeps the events in order.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ops"
+      ]
+    },
+    "nodes.openai": {
+      "description": "Builds the request of an operation of the OpenAI API from each event, sends it to a service that speaks that API, and replaces the content of the event with the answer: the whole document, its text, or the JSON in its text.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "base_url": {
+          "description": "Address of the API up to and including its version, such as https://api.openai.com/v1 or http://vllm:8000/v1; http or https. Query parameters in it are kept.",
+          "type": "string"
+        },
+        "operation": {
+          "description": "Operation of the API that is called; see the operations of the node for the path, the required fields and the answer of each.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "chat",
+                "completion",
+                "embeddings",
+                "image_generation",
+                "moderation",
+                "rerank",
+                "responses",
+                "speech",
+                "transcription",
+                "translation"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "chat"
+        },
+        "path": {
+          "description": "Path appended to base_url in place of that of the operation, for a server that serves it elsewhere; it starts with \"/\".",
+          "type": "string"
+        },
+        "api_key": {
+          "description": "Sent as \"Authorization: Bearer <key>\"; left out or empty: not sent. Write it as an environment variable (\"${OPENAI_API_KEY:-}\"): a value that still holds a ${...} placeholder is refused at start-up instead of being sent as the key.",
+          "type": "string"
+        },
+        "model": {
+          "description": "Model to call: the model field of every request, whatever input_expr gives.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Fields of the request, under the names the API gives them (temperature, max_tokens, response_format, tools, dimensions ...), sent as they are; the node does not check them. With input_expr they are set only where the request does not have the field yet.",
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "param_exprs": {
+          "description": "Fields of the request computed from the event: each key is the name of a field and each value an expression that gives it, such as input: 'body.texts'."
+        },
+        "messages": {
+          "description": "Messages of the request, in order. An entry is a map with role and content and no other key, or a map with the single key expr: an expression that gives one message (a map, with any field) or a list of them. content is a string, taken literally, or a list of entries with one key each: text (literal text) or expr (an expression whose value is sent by its type, see the notes). When every entry of a content gives text it is sent as one string, the entries joined by a line break; otherwise as a list of content parts.",
+          "type": "array",
+          "items": {
+            "description": "A message: role and content, or expr, an expression that gives messages.",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "role",
+                  "content"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "description": "system, user or assistant."
+                  },
+                  "content": {
+                    "description": "A string, or a list of entries with text (literal text) or expr (an expression).",
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "minProperties": 1,
+                          "maxProperties": 1,
+                          "properties": {
+                            "text": {
+                              "type": "string"
+                            },
+                            "expr": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "expr"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "expr": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "input_expr": {
+          "description": "Expression giving the whole request as a map, such as the request of a caller ('body'). params, param_exprs, messages and model are then applied to it, and the required fields of the operation are checked when the event arrives: a request without them fails with status 422.",
+          "type": "string"
+        },
+        "image_detail": {
+          "description": "The detail of the image parts the node builds. Left out: not sent.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "low",
+                "high"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "max_media_items": {
+          "description": "Largest number of images and audio items in the messages of one request; more makes the event fail with status 422.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 16
+        },
+        "stream": {
+          "description": "Asks the service for the answer as a stream and assembles it into the document the service gives without one: the node still gives one result. timeout is then the time allowed for the first piece of the answer and between two pieces.",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": false
+        },
+        "output": {
+          "description": "What the result is: response, the answer as the service gave it; text, the text of the answer (text/plain); json, the JSON in the text of the answer, the whole text or the first Markdown code fence in it that holds JSON (application/json); tensor, the vectors of embeddings as one FP32 tensor of shape [inputs, dimensions]. Each operation lists the values it allows.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "response",
+                "text",
+                "json",
+                "tensor"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "response"
+        },
+        "tensor_name": {
+          "description": "Name of the tensor of output: tensor; name it like the input of the model that takes it. Refused with another output.",
+          "type": "string",
+          "default": "embeddings"
+        },
+        "max_tokens_per_minute": {
+          "description": "Refuses events, with status 429 and a Retry-After header and without calling the service, while the service has reported this many tokens (input and output) for the calls of the node in the last minute. Left out or 0: no limit.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "output_expr": {
+          "description": "Expression over the result that produces the content of the resulting event: body is the result as output gives it (the document, the text as a string, the parsed JSON, the tensor), headers and status are those of the response, parts and origin those of the event.",
+          "type": "string"
+        },
+        "output_part": {
+          "description": "Stores the result as the named part of this name and leaves the content of the event as it is. Left out: the result becomes the content of the event.",
+          "type": "string"
+        },
+        "headers": {
+          "description": "Headers sent with every request (OpenAI-Organization, the api-key of an Azure deployment). They override the others, Authorization included.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "description": "Query parameters added to the address of every request (api-version).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "forward_headers": {
+          "description": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: none, unlike the http node, so that the service does not receive the credentials or cookies of the caller.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "num_instances": {
+          "description": "Number of events for which the service is called in parallel.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "timeout": {
+          "description": "Seconds allowed for one attempt: sending the request and reading the whole answer. With stream, the seconds allowed for the first piece of the answer and then between two pieces.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 60
+        },
+        "max_retries": {
+          "description": "Retries after a connection failure, a timeout or a response with a status of retry_on; 0 does not retry. A stream that has begun is not retried.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_on": {
+          "description": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+              }
+            ]
+          },
+          "default": [
+            429,
+            500,
+            502,
+            503,
+            504
+          ]
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first retry; doubled at each retry, up to 10 s. A retried response with a Retry-After header (a 429, typically) is retried no sooner than it says, within the same 10 s.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 100
+        },
+        "circuit_breaker": {
+          "description": "Stops calling a service that keeps failing: while the circuit is open, events get an error with status 503 without the service being called. A call counts as failed when the service cannot be reached, times out, or answers with a status of 500 or more after the retries; a 429 does not count. Left out: no circuit breaker.",
+          "type": "object",
+          "properties": {
+            "failure_threshold": {
+              "description": "Consecutive failed calls after which the circuit opens; at least 1.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ]
+            },
+            "reset_timeout": {
+              "description": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ],
+              "default": 30
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "failure_threshold"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base_url"
+      ]
+    },
+    "nodes.openinference": {
+      "description": "Sends each event as the input tensors of a model to an Open Inference Protocol v2 server (Triton, KServe) and replaces its content with the response of the model.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "address": {
+          "description": "Address of the inference server, as host:port. With protocol rest, http:// is assumed when the address has no scheme.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "Name of the model to call.",
+          "type": "string"
+        },
+        "model_version": {
+          "description": "Version of the model to call.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Parameters sent to the model with every request. A value is a string, a boolean or a number: whole numbers are sent as integers, fractional numbers as text (0.75 becomes \"0.75\"). Lists and maps are refused at start-up.",
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "num_instances": {
+          "description": "Number of events for which the model is called in parallel.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        },
+        "input_tensor_spec": {
+          "description": "The input tensors of the model, in the order they are sent: at least one.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Name of the tensor, as the model declares it. input_exprs and input_templates refer to an input by this name.",
+                "type": "string"
+              },
+              "datatype": {
+                "description": "Data type of the tensor, in the names of the protocol: BOOL, INT8, UINT8, INT16, UINT16, INT32, UINT32, INT64, UINT64, FP16, FP32, FP64 or BYTES.",
+                "type": "string"
+              },
+              "shape": {
+                "description": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged.",
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                    }
+                  ]
+                }
+              },
+              "data_field": {
+                "description": "Not used: the node accepts the key and ignores it.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "datatype",
+              "shape"
+            ]
+          }
+        },
+        "output_tensor_spec": {
+          "description": "Optional, and not used to read the response: every output of the response is returned, whatever it lists. Graphs written for older releases set it; an entry that is given must have a datatype and a shape.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Name of the tensor, as the model declares it. input_exprs and input_templates refer to an input by this name.",
+                "type": "string"
+              },
+              "datatype": {
+                "description": "Data type of the tensor, in the names of the protocol: BOOL, INT8, UINT8, INT16, UINT16, INT32, UINT32, INT64, UINT64, FP16, FP32, FP64 or BYTES.",
+                "type": "string"
+              },
+              "shape": {
+                "description": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged.",
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                    }
+                  ]
+                }
+              },
+              "data_field": {
+                "description": "Not used: the node accepts the key and ignores it.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "datatype",
+              "shape"
+            ]
+          }
+        },
+        "timeout": {
+          "description": "Seconds allowed for one attempt of the call.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 30
+        },
+        "protocol": {
+          "description": "Protocol spoken with the server: grpc, or rest (JSON over HTTP).",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([gG][rR][pP][cC]|[rR][eE][sS][tT])$"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "grpc"
+        },
+        "max_retries": {
+          "description": "Retries after a transient failure; 0 does not retry. With grpc these are a server that is unavailable or overloaded and a timeout; with rest, a failed connection, a timeout and a response with a status of 500 or more.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first retry; doubled at each retry, up to 5 s. A negative value is refused.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 100
+        },
+        "circuit_breaker": {
+          "description": "Stops calling a server that keeps failing: while the circuit is open, events get an error with status 503 without the server being called. A call counts as failed when the server cannot be reached, times out, is overloaded or reports an internal error, after the retries. Left out: no circuit breaker.",
+          "type": "object",
+          "properties": {
+            "failure_threshold": {
+              "description": "Consecutive failed calls after which the circuit opens; at least 1.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ]
+            },
+            "reset_timeout": {
+              "description": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period.",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+                }
+              ],
+              "default": 30
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "failure_threshold"
+          ]
+        },
+        "input_templates": {
+          "description": "Go templates that produce the data of input tensors from the content of the incoming event, one entry per tensor. input_exprs is the alternative: an expression produces a value, not text.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Name of the input tensor, as in input_tensor_spec.",
+                "type": "string"
+              },
+              "template": {
+                "description": "Go template that produces a flat JSON array, or a single value, whose elements match the data type of the tensor; anything else is an error.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "template"
+            ]
+          }
+        },
+        "output_template": {
+          "description": "Go template applied to the JSON document of the response to produce the content of the resulting event. output_expr is the alternative.",
+          "type": "string"
+        },
+        "input_exprs": {
+          "description": "Expressions that produce the data of input tensors from the incoming event, one entry per tensor.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Name of the input tensor: it must be one of input_tensor_spec, and have a single expression.",
+                "type": "string"
+              },
+              "expr": {
+                "description": "Expression that produces the data of the tensor: a tensor (pixels(body), parts.features), bytes (the raw contents of the tensor), or a flat list of values or a single value. Any other result (an image, text where numbers are expected) makes the event an error event with status 422.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "expr"
+            ]
+          }
+        },
+        "output_expr": {
+          "description": "Expression over the response that produces the content of the resulting event: body is the JSON document of the response; parts holds the named parts of the event, with the output tensors added by name.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "model_name",
+        "input_tensor_spec"
+      ]
+    },
+    "nodes.transform": {
+      "description": "Rewrites the content, the headers and the named parts of each event with expressions, without calling a service.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "expr": {
+          "description": "Expression that produces the content of the resulting event from the incoming one. Left out: the content is passed on unchanged.",
+          "type": "string"
+        },
+        "headers": {
+          "description": "Map from header name to an expression: each value is an expression that produces the value of that header (a string or a number). The other headers of the event are kept.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "parts": {
+          "description": "Map from part name to an expression: each value is an expression that produces a named part of the resulting event (an image, a tensor, or any other value later nodes should find in parts). The other named parts of the event are kept.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "num_instances": {
+          "description": "Number of events transformed in parallel; 1 also keeps the events in order.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "nodes.websocket": {
+      "description": "Sends the content of each event as a message to a WebSocket service and emits each message received from the service as a new event.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "url": {
+          "description": "URL of the WebSocket service to connect to.",
+          "type": "string"
+        },
+        "msg_type": {
+          "description": "Type of the messages the node sends: 1 for text, 2 for binary.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "enum": [
+                1,
+                2
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "msgType": {
+          "description": "Older name of msg_type, still read: write msg_type.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "enum": [
+                1,
+                2
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "deprecated": true
+        },
+        "params": {
+          "description": "Query parameters appended to the URL.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "HTTP headers sent with the opening handshake.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "input_template": {
+          "description": "Go template applied to the content of the incoming event to produce the message to send. An event it fails on becomes an error event with status 500. input_expr is the alternative: an expression produces a value, not text.",
+          "type": "string"
+        },
+        "output_template": {
+          "description": "Go template applied to each received message to produce the content of the resulting event. A message it fails on becomes an error event with status 500. output_expr is the alternative.",
+          "type": "string"
+        },
+        "input_expr": {
+          "description": "Expression over the incoming event that produces the message to send. An event it fails on becomes an error event with status 422.",
+          "type": "string"
+        },
+        "output_expr": {
+          "description": "Expression over a received message that produces the content of the resulting event. A message has no content type: body is the decoded JSON when the message is a JSON object or array. A message it fails on becomes an error event with status 422.",
+          "type": "string"
+        },
+        "max_retries": {
+          "description": "Retries of a connection attempt that fails, both when the node first connects and when it reconnects after losing the connection; 0 makes one first attempt and never reconnects, a negative value retries without limit.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "retry_backoff_ms": {
+          "description": "Milliseconds before the first new connection attempt; doubled at each attempt, up to 30 s. A negative value is refused.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "type": "object",
+            "required": [
+              "msg_type",
+              "msgType"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "msg_type"
+              ]
+            },
+            {
+              "required": [
+                "msgType"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "node_types.ensemble": {
+      "description": "Sends the event to all its branches at once and merges their results into one event.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "merge_mode": {
+          "description": "How the results of the branches become one event: expr with an expression (the form for new graphs), concat_template with a Go template, concat by joining them.",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([cC][oO][nN][cC][aA][tT]|[cC][oO][nN][cC][aA][tT]_[tT][eE][mM][pP][lL][aA][tT][eE]|[eE][xX][pP][rR])$"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "expr": {
+          "description": "With merge_mode expr (required then): the merged content, from results, the bodies of the branches in branch order.",
+          "type": "string"
+        },
+        "template": {
+          "description": "With merge_mode concat_template (required then): the template that writes the merged content from the results of the branches.",
+          "type": "string"
+        },
+        "on_error": {
+          "description": "What happens when a branch fails or gives no result: fail_fast fails the event with the error of the first failed branch; partial merges the branches that succeeded (a failed one is null in results) and fails only when none did.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "fail_fast",
+                "partial"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "fail_fast"
+        },
+        "join_timeout_ms": {
+          "description": "Milliseconds to wait for all the branch results of one event; the branches still missing then count as failed. 0 waits without limit.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 0
+        },
+        "max_pending": {
+          "description": "The number of events that may wait for branch results; beyond it the oldest is resolved as if its join timeout had expired.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1024
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "merge_mode"
+      ]
+    },
+    "node_types.foreach": {
+      "description": "Runs its nodes, one after the other, on every element of a list, the elements in parallel, and gathers the results into one event.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "items": {
+          "description": "The list to go over: a list of pictures (parts.crops) or of values (body.detections). The body runs once per element, with the element as the content of the event; the result is the list of the results, in order.",
+          "type": "string"
+        },
+        "on_error": {
+          "description": "What happens when an element fails: fail_fast fails the event with that error; partial puts null in the place of the failed elements, and fails the event only when every element failed.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "fail_fast",
+                "partial"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "fail_fast"
+        },
+        "max_items": {
+          "description": "The largest number of elements of one event; an event with more is an error with status 422.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": 1024
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ]
+    },
+    "source": {
+      "description": "The source: where events come from.",
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "http",
+            "mjpeg",
+            "rtsp",
+            "websocket"
+          ]
+        },
+        "spec": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "http"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sources.http"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "mjpeg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sources.mjpeg"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "rtsp"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sources.rtsp"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "websocket"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sources.websocket"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sink": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "errorlog",
+            "file",
+            "folder",
+            "ignore",
+            "mjpeg",
+            "stdout",
+            "webhook",
+            "websocket"
+          ]
+        },
+        "spec": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "errorlog"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.errorlog"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "file"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.file"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "folder"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.folder"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "ignore"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.ignore"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "mjpeg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.mjpeg"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "stdout"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.stdout"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "webhook"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.webhook"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "websocket"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.websocket"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "outputEntry": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "errorlog",
+            "file",
+            "folder",
+            "ignore",
+            "mjpeg",
+            "stdout",
+            "webhook",
+            "websocket"
+          ]
+        },
+        "spec": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Whether the sink receives results. It can be set at start-up with a run argument.",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": false
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "errorlog"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.errorlog"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "file"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.file"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "folder"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.folder"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "ignore"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.ignore"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "mjpeg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.mjpeg"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "stdout"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.stdout"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "webhook"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.webhook"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "websocket"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "spec": {
+                "$ref": "#/definitions/sinks.websocket"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "queue": {
+      "description": "A bounded queue in front of the node (see the keys of a queue).",
+      "type": "object",
+      "properties": {
+        "size": {
+          "description": "The number of events that may wait for the node; at least 1.",
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ]
+        },
+        "overflow": {
+          "description": "What happens to an event that arrives when the queue is full: block makes the node before wait; drop_newest discards the arriving event; drop_oldest discards the one that waited longest. A queue that drops is not allowed inside an ensemble or a foreach, nor in a WebSocket graph that replies to its caller.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "block",
+                "drop_newest",
+                "drop_oldest"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\\}"
+            }
+          ],
+          "default": "block"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "size"
+      ]
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "ensemble",
+            "foreach",
+            "sequence",
+            "service",
+            "switch"
+          ],
+          "description": "The type of the node."
+        },
+        "name": {
+          "type": "string",
+          "description": "The name of the node, unique in the graph. Logs, metrics, error messages, run arguments and the trace of a dry run use it; a node without one is named by its kind and position (http-2)."
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/node"
+          },
+          "description": "The nodes inside a composite node: the steps of a sequence, the branches of an ensemble or a switch, the body of a foreach."
+        },
+        "config": {
+          "type": "object",
+          "description": "The configuration of the node."
+        },
+        "when": {
+          "type": "string",
+          "description": "On a branch of a switch: the event goes to the first branch whose condition is true. A when that fails on an event (a field that is not there) makes it an error with status 422."
+        },
+        "condition": {
+          "type": "string",
+          "description": "On a branch of a switch: a JSONPath condition over the JSON body ($.kind == \"cat\"). An event it cannot be evaluated on does not match. Kept for older graphs: write when in new ones."
+        },
+        "queue": {
+          "$ref": "#/definitions/queue"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "ensemble"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "description": "Sends the event to all its branches at once and merges their results into one event."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "foreach"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "description": "Runs its nodes, one after the other, on every element of a list, the elements in parallel, and gathers the results into one event."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sequence"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "description": "Runs its nodes one after the other: the result of one is the input of the next."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "service"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "description": "Does one thing with the event: calls a service, or converts the event in the graph itself. config.kind says which (see the nodes), config.spec holds its settings."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "switch"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "description": "Sends the event to the first branch whose condition matches (when, or condition, on the branch node). A branch with neither is the default branch."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "service"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "http",
+                      "media",
+                      "openai",
+                      "openinference",
+                      "transform",
+                      "websocket"
+                    ]
+                  },
+                  "spec": {
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "http"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.http"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "media"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.media"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "openai"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.openai"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "openinference"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.openinference"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "transform"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.transform"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "const": "websocket"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "spec": {
+                          "$ref": "#/definitions/nodes.websocket"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "ensemble"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "spec": {
+                    "$ref": "#/definitions/node_types.ensemble"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "foreach"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "spec": {
+                    "$ref": "#/definitions/node_types.foreach"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

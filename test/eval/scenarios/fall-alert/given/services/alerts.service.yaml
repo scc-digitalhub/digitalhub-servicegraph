@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: alerts
+description: Keeps and prints the alerts posted to it.
+protocol: http
+endpoint:
+  url: "http://localhost:8095/alerts"
+  method: POST
+request:
+  content_type: application/json
+  body: json
+  notes: Any JSON document is kept as it is.
+response:
+  content_type: application/json
+  body: json
+  notes: >
+    Always {"received": true}, with status 200.

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: classifier-b
+description: Dog breed classifier B, which takes the picture inside JSON.
+protocol: http
+endpoint:
+  url: "http://localhost:8102/predict"
+  method: POST
+request:
+  content_type: application/json
+  body: json
+  schema:
+    type: object
+    required: [image_b64]
+    properties:
+      image_b64: {type: string}
+  notes: image_b64 is the picture, JPEG or PNG, in base64.
+response:
+  content_type: application/json
+  body: json
+  notes: >
+    predictions: the breeds, best first, each with class (lower case with
+    underscores, as classifier A writes them) and confidence, from 0 to 1. An
+    empty list when the picture holds no dog.
+examples:
+  - name: collie
+    response: ../samples/b-collie.json

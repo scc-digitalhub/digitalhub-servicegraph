@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: pose
+description: >
+  Pose estimation (Ultralytics YOLOv8n-pose): the people in a picture, each
+  with a box and 17 keypoints. Non-maximum suppression is inside the model.
+protocol: openinference
+endpoint:
+  address: "localhost:8001"
+  transport: grpc
+  model_name: pose
+request:
+  tensors:
+    - name: images
+      datatype: FP32
+      shape: [1, 3, 640, 640]
+      content: image
+      preprocessing:
+        width: 640
+        height: 640
+        resize: letterbox
+        pad_color: [114, 114, 114]
+        layout: NCHW
+        order: rgb
+        scale: 0.00392156862745098        # 1/255: values from 0 to 1
+response:
+  tensors:
+    - name: output0
+      datatype: FP32
+      shape: [1, 300, 57]
+      meaning: >
+        Up to 300 people, one row of 57 numbers each: the box (x1, y1, x2,
+        y2), the score, the class (always 0, person), then 17 keypoints of
+        (x, y, confidence) in the order of COCO. Coordinates are pixels of
+        the 640 x 640 letterboxed picture, not of the frame. Rows after the
+        last person found are zeros.
+notes: >
+  The names, types and shapes are those the server reports (GET
+  /v2/models/pose). The export decides the number of rows: Ultralytics 8.4.246
+  exports 1,000 unless told max_det=300, and the metadata then says
+  [1, 1000, 57].
+examples:
+  # The JSON document of the answer for dogs.jpg, letterboxed: one person.
+  - name: one-person
+    response: ../samples/pose-one-person.json
+    recorded: "2026-12-18"

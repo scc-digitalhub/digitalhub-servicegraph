@@ -525,10 +525,30 @@ func TestParseConfiguration_DefaultsAndValidation(t *testing.T) {
 		"missing url":      {"media_type": "video"},
 		"bad media type":   {"url": "rtsp://camera/live", "media_type": "text"},
 		"negative retries": {"url": "rtsp://camera/live", "media_type": "audio", "max_retries": -1},
-		"unknown key":      {"url": "rtsp://camera/live", "media_type": "audio", "retry_backoff_ms": 10},
+		"unknown key":      {"url": "rtsp://camera/live", "media_type": "audio", "frames": 10},
+		"both names":       {"url": "rtsp://camera/live", "media_type": "audio", "retry_backoff_ms": 10, "retry_backoff": 10},
+		"negative backoff": {"url": "rtsp://camera/live", "media_type": "audio", "retry_backoff_ms": -1},
 	} {
 		if _, err := parseConfiguration(spec); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// The backoff is retry_backoff_ms, as in the other kinds; retry_backoff, its
+// older name, is still read, and the spec of the graph is left as it was.
+func TestParseConfiguration_RetryBackoffNames(t *testing.T) {
+	for _, key := range []string{"retry_backoff_ms", "retry_backoff"} {
+		spec := map[string]any{"url": "rtsp://camera/live", "media_type": "video", key: 250}
+		conf, err := parseConfiguration(spec)
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if conf.RetryBackoff != 250 {
+			t.Errorf("%s: backoff %d, expected 250", key, conf.RetryBackoff)
+		}
+		if _, still := spec[key]; !still || len(spec) != 3 {
+			t.Errorf("%s: the spec of the graph was changed: %v", key, spec)
 		}
 	}
 }

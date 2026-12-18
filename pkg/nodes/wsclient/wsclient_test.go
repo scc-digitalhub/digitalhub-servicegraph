@@ -205,6 +205,12 @@ func TestParseConfiguration_MsgTypeKeys(t *testing.T) {
 	}
 }
 
+func TestParseConfiguration_NegativeBackoff(t *testing.T) {
+	if _, err := parseConfiguration(map[string]interface{}{"url": "ws://example/ws", "msg_type": ws.TextMessage, "retry_backoff_ms": -1}); err == nil {
+		t.Error("a negative retry_backoff_ms must be rejected")
+	}
+}
+
 // When the node's input ends while it is reconnecting, it must stop
 // reconnecting and finish; it used to keep trying for ever, so its flow
 // never completed and shutdown waited for its full timeout.

@@ -5,6 +5,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -123,8 +125,9 @@ flow:
 		t.Fatal(err)
 	}
 	want := path + ": valid\n  source: http, results to file\n  flow:   sequence(switch(http, foreach(media)))\n"
-	if out.String() != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", out.String(), want)
+	// The description comes first; the warnings of the graph follow it.
+	if !strings.HasPrefix(out.String(), want) || strings.Contains(strings.TrimPrefix(out.String(), want), "\n  source") {
+		t.Fatalf("got:\n%s\nwant, before any warning:\n%s", out.String(), want)
 	}
 	if _, err := os.Stat(sinkFile); !os.IsNotExist(err) {
 		t.Fatalf("validation must not create the file of the sink (stat: %v)", err)
@@ -179,5 +182,68 @@ func TestValidate_InvalidGraphs(t *testing.T) {
 	}
 	if err := validateConfig(filepath.Join(t.TempDir(), "missing.yaml"), nil, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "failed to open config") {
 		t.Fatalf("a missing file must be reported, got %v", err)
+	}
+}
+
+// A graph with several things wrong says them all, as text and as JSON; a
+// valid one is described with its warnings.
+func TestValidate_EveryErrorAndTheWarnings(t *testing.T) {
+	broken := writeGraph(t, `
+input: {kind: http, spec: {port: 8080}}
+flow:
+  type: sequence
+  nodes:
+    - type: service
+      name: relabel
+      config: {kind: transform, spec: {expr: 'body.'}}
+    - type: service
+      name: jump
+      config: {kind: teleport, spec: {}}
+`)
+	var out strings.Builder
+	err := validateConfig(broken, nil, &out)
+	if err == nil || strings.Count(err.Error(), "\n"+broken+": invalid: ") != 1 ||
+		!strings.Contains(err.Error(), `node "relabel"`) || !strings.Contains(err.Error(), "teleport") {
+		t.Fatalf("expected the two errors, one per line, got %v", err)
+	}
+
+	out.Reset()
+	if err := validateJSON(broken, nil, &out); !errors.Is(err, errInvalid) {
+		t.Fatalf("expected the graph to be reported as not valid, got %v", err)
+	}
+	var document validation
+	if err := json.Unmarshal([]byte(out.String()), &document); err != nil {
+		t.Fatalf("the output is not one JSON document: %v\n%s", err, out.String())
+	}
+	if document.Valid || len(document.Diagnostics) != 2 ||
+		document.Diagnostics[0].Node != "relabel" || document.Diagnostics[0].Path != "flow.nodes[0]" || document.Diagnostics[0].Severity != "error" ||
+		document.Diagnostics[1].Node != "jump" || document.Diagnostics[1].Path != "flow.nodes[1]" {
+		t.Errorf("unexpected document:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), `\u003c`) {
+		t.Errorf("the document must keep < as it is:\n%s", out.String())
+	}
+
+	warned := writeGraph(t, `
+input: {kind: http, spec: {port: 8080}}
+flow:
+  type: service
+  config: {kind: http, spec: {url: "http://service/", headers: {Authorization: "Bearer abc"}}}
+`)
+	out.Reset()
+	if err := validateConfig(warned, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{": valid\n", "  warning: node \"http-1\" does not set forward_headers", "  warning: flow.config.spec.headers.Authorization is a credential written in the file", "  warning: 1 node(s) have no name (http-1)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the output has no %q:\n%s", want, out.String())
+		}
+	}
+	out.Reset()
+	if err := validateJSON(warned, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(out.String()), &document); err != nil || !document.Valid || len(document.Diagnostics) != 3 || document.Diagnostics[0].Severity != "warning" || document.Flow != "http" {
+		t.Errorf("unexpected document (%v):\n%s", err, out.String())
 	}
 }

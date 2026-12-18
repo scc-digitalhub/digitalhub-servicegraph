@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: scene-labels
+kind: given
+from: >
+  The examples that call a model over the Open Inference Protocol with no
+  Python in the path (examples/pipeline, examples/pose-triton), reduced to a
+  classifier: a picture becomes a tensor as the model's descriptor says, and
+  the scores become a label. The model does not exist; its descriptor and its
+  answers are written by hand.
+request: |
+  Build the service graph described by brief.yaml. The descriptor of the
+  model it calls is in services/, and a picture with the answer of the model
+  in samples/.
+cases:
+  - name: garden
+    input: given/samples/garden.jpg
+    answers: {scenes: given/samples/scenes-garden.json}
+    expect: 'body.label == "nature" && body.score > 0.82 && body.score < 0.84'
+    # The tensor the model takes, and the tensor that reaches the node that
+    # sends it: a picture laid out as height, width, channels would be sent
+    # under the right shape with its values in the wrong order.
+    sends:
+      scenes: ['model "scenes"', "input FP32 [1 3 224 224]"]
+    enters:
+      scenes: ["tensor input FP32 [1 3 224 224]"]
+  - name: wall
+    held: true
+    input: held/wall.jpg
+    answers: {scenes: held/scenes-wall.json}
+    expect: 'body.label == "indoor" && body.score > 0.9'
+  # Held out: the last class of the list.
+  - name: water
+    held: true
+    input: given/samples/garden.jpg
+    answers: {scenes: held/scenes-water.json}
+    expect: 'body.label == "water" && body.score > 0.69 && body.score < 0.71'
+  # Held out: no score stands out.
+  - name: unsure
+    held: true
+    input: held/wall.jpg
+    answers: {scenes: held/scenes-unsure.json}
+    expect: 'body.label == "unknown" && body.score > 0.3 && body.score < 0.32'
+  # Held out: a PNG of another size goes through the same way.
+  - name: a-png
+    held: true
+    input: held/wall.png
+    answers: {scenes: held/scenes-wall.json}
+    expect: 'body.label == "indoor"'
+    enters:
+      scenes: ["tensor input FP32 [1 3 224 224]"]

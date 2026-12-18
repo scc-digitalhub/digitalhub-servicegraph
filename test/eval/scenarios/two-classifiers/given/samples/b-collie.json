@@ -1,0 +1,12 @@
+{
+  "predictions": [
+    {
+      "class": "collie",
+      "confidence": 0.74
+    },
+    {
+      "class": "border_collie",
+      "confidence": 0.15
+    }
+  ]
+}

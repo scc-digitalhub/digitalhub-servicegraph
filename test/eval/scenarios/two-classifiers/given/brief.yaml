@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: two-classifiers
+
+data:
+  media: image
+  source:
+    kind: http
+    spec:
+      port: 8080
+  notes: >
+    One photograph of a dog per request, JPEG, sent as the body. The graph
+    replies to its caller. Both services run on the same machine as the
+    graph; each takes about a second, so they are asked at the same time.
+
+tasks:
+  - Ask both classifiers for the breed of the dog, at the same time.
+  - >
+    Reply with a JSON document: label, the breed when the best breed of the
+    two classifiers is the same, and "uncertain" otherwise; score, the average
+    of their two scores when they agree, and 0 otherwise; and votes, a map
+    with the best breed of each classifier, under a and b.
+  - >
+    A classifier that finds no breed (classifier B answers an empty list)
+    votes "none": the label is then "uncertain".
+
+services:
+  - services/classifier-a.service.yaml
+  - services/classifier-b.service.yaml
+
+cases:
+  - name: both-collie
+    sample: {file: samples/dog.jpg, content_type: image/jpeg}
+    responses: {classifier-a: collie, classifier-b: collie}
+    expect: >
+      body.label == "collie" && body.score > 0.77 && body.score < 0.79 &&
+      body.votes.a == "collie" && body.votes.b == "collie"

@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: breed
+description: >
+  Dog breed classifier (120 breeds) that takes one picture per request.
+protocol: http
+endpoint:
+  url: "http://localhost:8084/classify"
+  method: POST
+request:
+  content_type: image/jpeg
+  body: image
+  notes: >
+    One picture of one dog is the body: JPEG or PNG, not JSON, and not a list.
+    The service resizes and normalizes the picture itself. A body that is not
+    a picture is refused with status 400.
+response:
+  content_type: application/json
+  body: json
+  schema:
+    type: object
+    required: [breed, score, class_id]
+    properties:
+      breed: {type: string}
+      score: {type: number}
+      class_id: {type: integer}
+  notes: >
+    breed is the best breed, lower case with underscores (shetland_sheepdog);
+    score its probability, from 0 to 1. The classifier knows only dog breeds:
+    anything it is sent gets one.
+examples:
+  - name: one-dog
+    response: ../samples/breed-one-dog.json

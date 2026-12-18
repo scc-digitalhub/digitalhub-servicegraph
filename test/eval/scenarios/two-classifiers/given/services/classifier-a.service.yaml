@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: classifier-a
+description: Dog breed classifier A, on the picture itself.
+protocol: http
+endpoint:
+  url: "http://localhost:8101/classify"
+  method: POST
+request:
+  content_type: image/jpeg
+  body: image
+  notes: The picture is the body, JPEG or PNG.
+response:
+  content_type: application/json
+  body: json
+  schema:
+    type: object
+    required: [label, score]
+    properties:
+      label: {type: string}
+      score: {type: number}
+  notes: >
+    label is the best breed, lower case with underscores; score its
+    probability, from 0 to 1.
+examples:
+  - name: collie
+    response: ../samples/a-collie.json

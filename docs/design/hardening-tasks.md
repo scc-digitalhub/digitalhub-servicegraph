@@ -358,4 +358,4 @@ Scheduled by demand.
 - [ ] Expose the existing filter, batch, window and throttle operators as YAML node types.
 - [ ] Graphs beyond a tree: named edges, multiple inputs.
 - [x] Release image variant with H.264 support for the RTSP source: the media variant (`Dockerfile.media`, image tags with the suffix `-media`), built with the `openh264` and `libjpegturbo` tags and published by the release workflow next to the default image. CI runs vet and the tests with both tags. See "Build Variants" in the README, including the note on H.264 licensing.
-- [ ] OpenInference: multi-dimensional template inputs, length-prefixed framing for `BYTES` input tensors (output tensors are done), model version in REST URLs; remove or implement the unused `data_field` and `output_tensor_spec` fields.
+- [ ] OpenInference: multi-dimensional template inputs, length-prefixed framing for `BYTES` input tensors (output tensors are done), model version in REST URLs; implement or remove `data_field` and `output_tensor_spec` (since December 2026 `output_tensor_spec` is optional, and both are documented as not used; removing them would refuse the graphs that set them).

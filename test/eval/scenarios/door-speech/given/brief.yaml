@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: door-speech
+
+data:
+  media: audio
+  source:
+    kind: rtsp
+    spec:
+      url: "rtsp://${CAMERA_HOST:-localhost}:8554/door"
+      media_type: audio
+  outputs:
+    - kind: stdout
+  notes: >
+    The microphone of a door camera, 16 kHz mono, over RTSP. The service runs
+    on the same machine as the graph. Most of the time nobody speaks.
+
+tasks:
+  - >
+    Drop the audio in which nobody speaks (less than 300 ms above -40 dB),
+    so that the speech service is called only when someone speaks.
+  - Write down what is said, with the speech service.
+  - Print a JSON document with text, what was said, without leading or trailing spaces.
+
+services:
+  - services/speech.service.yaml
+
+cases:
+  - name: someone-speaks
+    sample: {file: samples/speech.wav}
+    responses: {speech: parcel}
+    expect: 'body.text == "Hello, I have a parcel for number twelve."'

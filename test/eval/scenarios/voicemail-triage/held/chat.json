@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-written-by-hand",
+  "object": "chat.completion",
+  "created": 1797587341,
+  "model": "gemma3",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"category\": \"technical\",\n  \"urgent\": true\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 90,
+    "completion_tokens": 18,
+    "total_tokens": 108
+  }
+}

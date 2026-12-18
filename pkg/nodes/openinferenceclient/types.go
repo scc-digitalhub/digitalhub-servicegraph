@@ -33,7 +33,9 @@ type Configuration struct {
 	// InputTensorSpec defines how to convert input data to tensors
 	// This can be a template that produces a JSON representation of the input tensors
 	InputTensorSpec []TensorSpec `json:"input_tensor_spec,omitempty"`
-	// OutputTensorSpec defines how to extract output from the inference response
+	// OutputTensorSpec lists output tensors of the model. It is optional and
+	// not used to read the response: every output of the response is
+	// returned. Kept so that the graphs that set it still start.
 	// This can be a template to process the response
 	OutputTensorSpec []TensorSpec `json:"output_tensor_spec,omitempty"`
 	// Timeout for gRPC calls in seconds
@@ -82,7 +84,7 @@ type TensorSpec struct {
 	DataType string `json:"datatype"`
 	// Shape of the tensor (e.g., [1, 224, 224, 3])
 	Shape []int64 `json:"shape"`
-	// DataField specifies the field name in the input event to use for this tensor's data
+	// DataField is accepted and not used.
 	// If not specified, the entire input body is used
 	DataField string `json:"data_field,omitempty"`
 }
@@ -156,6 +158,9 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	if conf.MaxRetries < 0 {
 		return nil, errors.New("openinference node requires a non-negative max_retries")
 	}
+	if conf.RetryBackoffMs < 0 {
+		return nil, errors.New("openinference node requires a non-negative retry_backoff_ms")
+	}
 	for key, value := range conf.Params {
 		if _, err := inferParameter(value); err != nil {
 			return nil, fmt.Errorf("openinference node: params.%s: %w", key, err)
@@ -182,10 +187,8 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 		}
 	}
 
-	// Validate output tensors
-	if conf.OutputTensorSpec == nil {
-		return nil, errors.New("output tensor cannot be empty")
-	}
+	// Output tensors: optional, and not used to read the response, whose
+	// outputs are all returned. An entry that is given is still checked.
 	for _, tensorSpec := range conf.OutputTensorSpec {
 		if tensorSpec.DataType == "" {
 			return nil, errors.New("output tensor spec requires a datatype")

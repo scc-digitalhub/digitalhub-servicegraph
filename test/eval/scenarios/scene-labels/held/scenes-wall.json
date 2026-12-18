@@ -1,0 +1,1 @@
+{"model_name": "scenes", "model_version": "1", "outputs": [{"name": "scores", "datatype": "FP32", "shape": [1, 4], "data": [0.91, 0.04, 0.03, 0.02]}]}

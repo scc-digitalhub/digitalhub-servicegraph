@@ -36,8 +36,8 @@ test('on_error is case-sensitive', () => {
 })
 
 test('queue overflow is case-sensitive', () => {
-  assert.deepEqual(messages(queued('BLOCK')), ['Queue overflow must be one of: block, drop_oldest, drop_newest'])
-  assert.deepEqual(messages(queued('Drop_Oldest')), ['Queue overflow must be one of: block, drop_oldest, drop_newest'])
+  assert.deepEqual(messages(queued('BLOCK')), ['Queue overflow must be one of: block, drop_newest, drop_oldest'])
+  assert.deepEqual(messages(queued('Drop_Oldest')), ['Queue overflow must be one of: block, drop_newest, drop_oldest'])
   for (const value of ['block', 'drop_oldest', 'drop_newest']) {
     assert.deepEqual(messages(queued(value)), [])
   }
@@ -46,7 +46,7 @@ test('queue overflow is case-sensitive', () => {
 // U2: only a valid dropping policy makes a dropping queue.
 test('a queue in a branch is dropping only with a dropping policy', () => {
   const inBranch = { insideBranch: true }
-  assert.deepEqual(messages(queued('BLOCK'), inBranch), ['Queue overflow must be one of: block, drop_oldest, drop_newest'],
+  assert.deepEqual(messages(queued('BLOCK'), inBranch), ['Queue overflow must be one of: block, drop_newest, drop_oldest'],
     'an invalid policy is reported once, and not as a dropping queue')
   assert.deepEqual(messages(queued('block'), inBranch), [])
   for (const value of ['drop_oldest', 'drop_newest']) {
@@ -120,7 +120,7 @@ test('an openai node is refused as the application refuses it', () => {
   const cases = [
     [{ base_url: undefined, messages: ask }, 'Base URL is required'],
     [{ base_url: 'model:8000', messages: ask }, 'Base URL must be an http or https address'],
-    [{ operation: 'assistants', messages: ask }, 'Operation must be one of: chat, responses, completion, embeddings, moderation, rerank, image_generation, transcription, translation, speech'],
+    [{ operation: 'assistants', messages: ask }, 'Operation must be one of: chat, completion, embeddings, image_generation, moderation, rerank, responses, speech, transcription, translation'],
     [{ operation: 'responses' }, 'Operation responses needs "input": set it in messages'],
     [{ operation: 'responses', messages: ask, params: { input: 'x' } }, '"input" is set both by messages and in params or param_exprs: set it in one'],
     [{ messages: ask, output: 'tensor' }, 'Only the embeddings operation gives a tensor'],

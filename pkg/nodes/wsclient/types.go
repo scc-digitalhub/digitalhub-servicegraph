@@ -35,7 +35,8 @@ type Configuration struct {
 	InputExpr  string `json:"input_expr,omitempty"`
 	OutputExpr string `json:"output_expr,omitempty"`
 	// MaxRetries is the number of reconnection attempts after a connection
-	// failure. 0 = no reconnect (default), -1 = unlimited reconnects.
+	// failure. 0 = no reconnect (default), a negative value = unlimited
+	// reconnects.
 	MaxRetries int `json:"max_retries,omitempty"`
 	// RetryBackoffMs is the initial backoff in milliseconds between reconnection
 	// attempts. Doubles each attempt, capped at 30 s. Defaults to 1000 ms.
@@ -94,6 +95,9 @@ func parseConfiguration(spec map[string]any) (*Configuration, error) {
 	}
 	if parsed.URL == "" {
 		return nil, fmt.Errorf("wsclient node requires a valid URL")
+	}
+	if parsed.RetryBackoffMs < 0 {
+		return nil, fmt.Errorf("wsclient node requires a non-negative retry_backoff_ms")
 	}
 	if parsed.MsgType != ws.TextMessage && parsed.MsgType != ws.BinaryMessage {
 		return nil, fmt.Errorf("wsclient node requires a valid message type")

@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: ask-documents
+kind: given
+from: >
+  examples/rag (ask.yaml), with the empty retrieval handled: when the store
+  finds nothing the model is not asked. Three services in a chain: an
+  embedding model, a vector store, a chat model.
+request: |
+  Build the service graph described by brief.yaml. The descriptors of the
+  three services it calls are in services/, and a question with the answers
+  of the services in samples/.
+cases:
+  - name: drill-warranty
+    input: given/samples/question.json
+    content_type: application/json
+    answers:
+      embed: given/samples/embeddings-drill.json
+      store: given/samples/store-drill.json
+      chat: given/samples/chat-drill.json
+    expect: >
+      body.answer.contains("24 months") && size(body.sources) == 2 &&
+      body.sources[0].startsWith("The X200 drill")
+    sends:
+      embed: ["POST /v1/embeddings", "input"]
+      store: ["POST /collections/documents/points/query", "query: [384]", "limit", "with_payload"]
+      chat: ["POST /v1/chat/completions", "messages"]
+  # Held out: the reply keeps only the two fields asked for.
+  - name: only-what-was-asked
+    held: true
+    input: given/samples/question.json
+    content_type: application/json
+    answers:
+      embed: given/samples/embeddings-drill.json
+      store: given/samples/store-drill.json
+      chat: given/samples/chat-drill.json
+    expect: '!has(body.choices) && !has(body.result) && !has(body.usage) && has(body.answer) && has(body.sources)'
+  # Held out: nothing found. The chat model has no answer: a graph that asks
+  # it fails.
+  - name: nothing-found
+    held: true
+    input: held/question-unknown.json
+    content_type: application/json
+    answers:
+      embed: given/samples/embeddings-drill.json
+      store: held/store-nothing.json
+    expect: 'body.answer == "I do not know." && body.sources == []'

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference of the scenario: a result that passes every check. It is not
+# given to the agent.
+
+name: speech
+description: OpenAI Whisper small, as faster-whisper, served by Speaches through the OpenAI API.
+status: planned
+deployment:
+  task: speech-recognition
+  model: OpenAI Whisper small, as faster-whisper (Systran/faster-whisper-small)
+  runtime: Speaches (image ghcr.io/speaches-ai/speaches:latest-cpu)
+  catalog: "servicegraph-basic:speech-recognition/faster-whisper-small/speaches"
+  notes: To deploy. It downloads the model on first use.
+protocol: openai
+endpoint:
+  base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+  api_key: "${SPEECH_API_KEY:-}"
+  model: Systran/faster-whisper-small
+operations: [transcription, translation]

@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: breed-per-crop
+kind: given
+from: >
+  examples/label_replacement, with a classifier that takes one picture per
+  request in place of the batch: the graph needs a foreach over the crops, a
+  filter on the label, and the results put back on their detections. The
+  classifier does not exist; its descriptor and answer are written by hand.
+request: |
+  Build the service graph described by brief.yaml. The descriptors of the two
+  services it calls are in services/, and the picture and the answers of the
+  case in samples/.
+cases:
+  - name: two-dogs
+    input: given/samples/dogs.jpg
+    answers:
+      detector: given/samples/detector-four-objects.json
+      breed: given/samples/breed-one-dog.json
+    expect: >
+      body.count == 2 && size(body.dogs) == 2 &&
+      body.dogs.all(d, d.breed == "shetland_sheepdog" && d.breed_score > 0.9) &&
+      body.dogs[0].box.xmin == 267 && body.dogs[1].box.xmin == 899
+    # Both services take a picture as the body; the classifier one crop per
+    # request.
+    sends:
+      detector: ["POST /detect", "image/jpeg 1280x853"]
+      breed: ["POST /classify", "image/jpeg"]
+  # Held out: the entries keep the detector's score, and nothing else of it.
+  - name: what-an-entry-holds
+    held: true
+    input: given/samples/dogs.jpg
+    answers:
+      detector: given/samples/detector-four-objects.json
+      breed: given/samples/breed-one-dog.json
+    expect: >
+      body.dogs[0].score > 0.72 && body.dogs[0].score < 0.73 &&
+      body.dogs[1].score > 0.54 && body.dogs[1].score < 0.55 &&
+      !has(body.image_b64) && !has(body.detections)
+  # Held out: a person and no dog. The classifier has no answer here: a graph
+  # that calls it for the person, or with nothing, fails.
+  - name: no-dog
+    held: true
+    input: given/samples/dogs.jpg
+    answers:
+      detector: held/detector-one-person.json
+    expect: 'body.count == 0 && body.dogs == []'
+  # Held out: a bare wall.
+  - name: nothing-found
+    held: true
+    input: held/empty-wall.jpg
+    answers:
+      detector: held/detector-nothing.json
+    expect: 'body.count == 0 && body.dogs == []'

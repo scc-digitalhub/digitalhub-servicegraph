@@ -5,7 +5,8 @@
 // validate.js — field-level and graph-level validation helpers.
 //
 // The rules mirror those the application applies at start-up (see
-// `servicegraph --validate`), so that a graph the designer accepts is one the
+// `servicegraph --validate`), and the lists come from the catalog of the
+// skill (catalog.js), so that a graph the designer accepts is one the
 // application accepts. Expressions, templates and JSONPath conditions are only
 // checked for presence: they are compiled by the application.
 //
@@ -14,84 +15,22 @@
 // severity is 'error' or 'warning'.
 
 import {
-  NODE_KINDS, SOURCE_KINDS, SINK_KINDS, NODE_TYPES, CONTAINER_TYPES, STREAM_ONLY_SOURCES,
-} from './store/graphStore'
+  NODE_KINDS, SOURCE_KINDS, ALL_SINK_KINDS, NODE_TYPES, CONTAINER_TYPES, STREAM_ONLY_SOURCES,
+  HTTP_METHODS, MERGE_MODES, ERROR_POLICIES, OVERFLOW_POLICIES, OPENAI_OPERATIONS, OPENAI_OUTPUTS,
+  IMAGE_DETAILS, MEDIA_OPS, SPEC_FIELDS,
+} from './catalog'
 
-export const HTTP_METHODS   = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
-export const MERGE_MODES    = ['concat', 'concat_template', 'expr']
-export const ERROR_POLICIES = ['fail_fast', 'partial']
-export const OVERFLOW_POLICIES = ['block', 'drop_oldest', 'drop_newest']
-// The operations of the OpenAI node: the fields a request must have, whether
-// the answer has text (output: text), whether that text is written by a model
-// and may hold JSON (output: json), and whether it takes messages.
-export const OPENAI_OPERATIONS = {
-  chat:             { required: ['model', 'messages'], text: true, json: true, messages: 'messages', streams: true },
-  responses:        { required: ['model', 'input'], text: true, json: true, messages: 'input' },
-  completion:       { required: ['model', 'prompt'], text: true, json: true, streams: true },
-  embeddings:       { required: ['model', 'input'] },
-  moderation:       { required: ['input'] },
-  rerank:           { required: ['model', 'query', 'documents'] },
-  image_generation: { required: ['prompt'] },
-  transcription:    { required: ['model', 'file'], text: true },
-  translation:      { required: ['model', 'file'], text: true },
-  speech:           { required: ['model', 'input', 'voice'] },
-}
-export const OPENAI_OUTPUTS = ['response', 'text', 'json', 'tensor']
-export const MEDIA_OPS = [
-  'decode', 'encode', 'crop', 'resize', 'color', 'blur', 'pixelate', 'draw_boxes',
-  'to_tensor', 'from_tensor',
-  'resample', 'pcm', 'pad_or_trim', 'vad', 'wav',
-]
-
-// ── Known settings ──────────────────────────────────────────────────────────
-// The settings of each kind, as the Go configuration types declare them. The
-// application rejects any other key (strict decoding, case-insensitive).
-const SPEC_FIELDS = {
-  source: {
-    http:      ['host', 'port', 'read_timeout', 'write_timeout', 'process_timeout', 'max_input_size', 'response_headers'],
-    websocket: ['host', 'port', 'capacity', 'max_message_size'],
-    mjpeg:     ['url', 'frame_interval', 'read_timeout', 'max_retries', 'retry_backoff_ms'],
-    rtsp:      ['url', 'media_type', 'frame_interval', 'jpeg_quality', 'audio_max_size',
-                'audio_processing_interval', 'audio_chunk_size', 'max_retries', 'retry_backoff'],
-  },
-  sink: {
-    file:      ['file_name'],
-    folder:    ['folder_path', 'filename_pattern'],
-    webhook:   ['url', 'params', 'headers', 'parallelism', 'forward_headers', 'timeout',
-                'max_retries', 'retry_on', 'retry_backoff_ms'],
-    websocket: ['url', 'msg_type', 'params', 'headers', 'max_retries', 'retry_backoff_ms'],
-    mjpeg:     ['host', 'port', 'path'],
-  },
-  node: {
-    http:          ['url', 'method', 'params', 'headers', 'num_instances', 'input_template', 'output_template',
-                    'input_expr', 'output_expr', 'forward_headers', 'forward_params', 'timeout',
-                    'circuit_breaker', 'retry_on', 'max_retries', 'retry_backoff_ms'],
-    websocket:     ['url', 'msg_type', 'params', 'headers', 'input_template', 'output_template',
-                    'input_expr', 'output_expr', 'max_retries', 'retry_backoff_ms'],
-    openinference: ['address', 'model_name', 'model_version', 'params', 'num_instances',
-                    'input_tensor_spec', 'output_tensor_spec', 'timeout', 'protocol', 'max_retries',
-                    'retry_backoff_ms', 'circuit_breaker', 'input_templates', 'output_template',
-                    'input_exprs', 'output_expr'],
-    openai:        ['base_url', 'operation', 'path', 'api_key', 'model', 'params', 'param_exprs', 'messages',
-                    'input_expr', 'image_detail', 'max_media_items', 'stream', 'output', 'tensor_name', 'output_expr', 'output_part',
-                    'max_tokens_per_minute',
-                    'headers', 'query', 'forward_headers', 'num_instances', 'timeout', 'max_retries',
-                    'retry_on', 'retry_backoff_ms', 'circuit_breaker'],
-    transform:     ['expr', 'headers', 'parts', 'num_instances'],
-    media:         ['input', 'ops', 'output_part', 'num_instances'],
-    ensemble:      ['merge_mode', 'template', 'expr', 'on_error', 'join_timeout_ms', 'max_pending'],
-    foreach:       ['items', 'on_error', 'max_items'],
-  },
-}
+// The lists of kinds, settings, values and operations come from the catalog
+// of the skill (see catalog.js); they are exported from here as before.
+export { HTTP_METHODS, MERGE_MODES, ERROR_POLICIES, OVERFLOW_POLICIES, OPENAI_OPERATIONS, OPENAI_OUTPUTS, MEDIA_OPS, SPEC_FIELDS }
 
 /** Reports the keys of spec that the kind does not have. */
 function checkKnownFields(errors, spec, known, what, removable = true) {
   if (!known || !spec || typeof spec !== 'object') return
   const lower = known.map(k => k.toLowerCase())
   Object.keys(spec).forEach((key) => {
-    // The WebSocket node also accepts the historical spelling msgType.
-    const k = key.toLowerCase() === 'msgtype' ? 'msg_type' : key.toLowerCase()
-    if (!lower.includes(k))
+    // The older spellings the application still reads are in the lists.
+    if (!lower.includes(key.toLowerCase()))
       errors.push({ field: key, message: `Unknown setting "${key}" for ${what}`, ...(removable ? { unknown: key } : {}) })
   })
 }
@@ -208,12 +147,15 @@ export function validateInput(data) {
     if (!['video', 'audio'].includes(spec.media_type))
       errors.push({ field: 'media_type', message: 'Media type must be "video" or "audio"' })
     checkInt(errors, spec, 'frame_interval', { min: 0, label: 'Frame interval' })
-    checkInt(errors, spec, 'jpeg_quality', { min: 1, max: 100, label: 'JPEG quality' })
+    checkInt(errors, spec, 'jpeg_quality', { min: 0, max: 100, label: 'JPEG quality' })  // 0: the default
     checkInt(errors, spec, 'audio_max_size', { min: 0, label: 'Audio max size' })
     checkInt(errors, spec, 'audio_processing_interval', { min: 0, label: 'Audio processing interval' })
     checkInt(errors, spec, 'audio_chunk_size', { min: 0, label: 'Audio chunk size' })
     checkInt(errors, spec, 'max_retries', { min: 0, label: 'Max retries' })
+    checkInt(errors, spec, 'retry_backoff_ms', { min: 0, label: 'Retry backoff' })
     checkInt(errors, spec, 'retry_backoff', { min: 0, label: 'Retry backoff' })
+    if (spec.retry_backoff_ms !== undefined && spec.retry_backoff !== undefined)
+      errors.push({ field: 'retry_backoff', message: 'Set retry_backoff_ms only: retry_backoff is its older name' })
     const maxSize = Number.isInteger(spec.audio_max_size) && spec.audio_max_size > 0 ? spec.audio_max_size : 1048576
     if (Number.isInteger(spec.audio_chunk_size) && spec.audio_chunk_size > maxSize)
       errors.push({ field: 'audio_chunk_size', message: `Audio chunk size must not exceed the audio max size (${maxSize})` })
@@ -226,7 +168,7 @@ export function validateOutput(data) {
   const errors = []
   if (!data) return errors
   const spec = data.spec || {}
-  if (![...SINK_KINDS, 'errorlog'].includes(data.kind)) {
+  if (!ALL_SINK_KINDS.includes(data.kind)) {
     errors.push({ field: 'kind', message: `Unknown sink kind "${data.kind}"` })
     return errors
   }
@@ -263,7 +205,7 @@ export function validateOutput(data) {
 function validateHTTPNode(spec, errors) {
   checkRequired(errors, spec, 'url', 'URL')
   if (isSet(spec.method) && !isPlaceholder(spec.method) &&
-      !['CONNECT', 'TRACE', ...HTTP_METHODS].includes(String(spec.method).toUpperCase()))
+      !HTTP_METHODS.includes(String(spec.method).toUpperCase()))
     errors.push({ field: 'method', message: `Unsupported HTTP method "${spec.method}"` })
   checkInt(errors, spec, 'num_instances', { min: 0, label: 'Num instances' })
   checkInt(errors, spec, 'timeout', { min: 0, label: 'Timeout' })
@@ -288,10 +230,10 @@ function validateWSNode(spec, errors) {
   checkTemplateXorExpr(errors, spec, 'output')
 }
 
-function validateTensors(errors, spec, field, label, { nonEmpty }) {
+function validateTensors(errors, spec, field, label, { nonEmpty, required = true }) {
   const tensors = spec[field]
   if (tensors === undefined || tensors === null) {
-    errors.push({ field, message: `${label} are required` })
+    if (required) errors.push({ field, message: `${label} are required` })
     return
   }
   if (!Array.isArray(tensors)) {
@@ -315,7 +257,8 @@ function validateOINode(spec, errors) {
   checkInt(errors, spec, 'retry_backoff_ms', { min: 0, label: 'Retry backoff' })
   checkBreaker(errors, spec)
   validateTensors(errors, spec, 'input_tensor_spec', 'Input tensors', { nonEmpty: true })
-  validateTensors(errors, spec, 'output_tensor_spec', 'Output tensors', { nonEmpty: false })
+  // Optional, and not used by the node: every output of the response is returned.
+  validateTensors(errors, spec, 'output_tensor_spec', 'Output tensors', { nonEmpty: false, required: false })
 
   const params = spec.params
   if (params && typeof params === 'object') {
@@ -395,7 +338,7 @@ function validateOpenAINode(spec, errors) {
   if (isSet(spec.tensor_name) && spec.output !== 'tensor')
     errors.push({ field: 'tensor_name', message: 'Tensor name is the name of the tensor of output tensor' })
   checkInt(errors, spec, 'max_tokens_per_minute', { min: 0, label: 'Max tokens per minute' })
-  checkOneOf(errors, spec, 'image_detail', ['auto', 'low', 'high'], 'Image detail')
+  checkOneOf(errors, spec, 'image_detail', IMAGE_DETAILS, 'Image detail')
   if (spec.stream !== undefined && typeof spec.stream !== 'boolean')
     errors.push({ field: 'stream', message: 'Stream must be true or false' })
   else if (spec.stream === true && operation && !operation.streams)

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: speech
+description: OpenAI Whisper small, as faster-whisper, served by Speaches through the OpenAI API.
+protocol: openai
+endpoint:
+  base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+  api_key: "${SPEECH_API_KEY:-}"
+  model: Systran/faster-whisper-small
+operations: [transcription, translation]
+capabilities:
+  audio: true
+notes: >
+  Takes a WAV file. 5 to 20 seconds for a few seconds of audio on a CPU; it
+  also writes something for silence, so silence must not be sent. The text
+  of the answer may begin and end with spaces.
+examples:
+  - name: parcel
+    response: ../samples/transcription-parcel.json

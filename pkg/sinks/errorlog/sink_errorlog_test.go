@@ -29,6 +29,10 @@ func TestLogSinkProcessor_ConvertAndValidate(t *testing.T) {
 	if err := p.Validate(model.OutputSpec{Kind: "errorlog"}); err != nil {
 		t.Fatalf("Validate returned unexpected error: %v", err)
 	}
+	// The sink has no settings: one is refused, as for every kind.
+	if err := p.Validate(model.OutputSpec{Kind: "errorlog", Spec: map[string]any{"level": "info"}}); err == nil {
+		t.Fatal("a setting of the errorlog sink must be refused")
+	}
 	sink, err := p.Convert(model.OutputSpec{Kind: "errorlog"})
 	if err != nil {
 		t.Fatalf("Convert returned unexpected error: %v", err)

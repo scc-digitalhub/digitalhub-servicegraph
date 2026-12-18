@@ -229,6 +229,10 @@ func TestIgnoreConverter_Validate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
+	// The sink has no settings: one is refused, as for every kind.
+	if err := converter.Validate(model.OutputSpec{Spec: map[string]interface{}{"path": "x"}}); err == nil || !strings.Contains(err.Error(), `unknown field "path"`) {
+		t.Fatalf("expected an unknown field, got %v", err)
+	}
 }
 
 func TestStdOutConverter_Validate(t *testing.T) {
@@ -241,6 +245,9 @@ func TestStdOutConverter_Validate(t *testing.T) {
 	err := converter.Validate(spec)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
+	}
+	if err := converter.Validate(model.OutputSpec{Spec: map[string]interface{}{"format": "json"}}); err == nil || !strings.Contains(err.Error(), `unknown field "format"`) {
+		t.Fatalf("expected an unknown field, got %v", err)
 	}
 }
 

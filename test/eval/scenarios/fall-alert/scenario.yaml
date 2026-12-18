@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: fall-alert
+kind: given
+from: >
+  examples/pose-triton, with the result printed as JSON in place of the
+  annotated stream: the output tensor of the model must be decoded (rows of
+  57 numbers, letterboxed coordinates brought back to the frame) and an alert
+  posted only when someone lies down.
+request: |
+  Build the service graph described by brief.yaml. The descriptors of the two
+  services it calls are in services/, and a frame with the recorded answer of
+  the model in samples/.
+cases:
+  - name: one-person
+    input: given/samples/frame.jpg
+    answers: {pose: given/samples/pose-one-person.json}
+    expect: >
+      size(body.people) == 1 && body.people[0].status == "upright" &&
+      body.people[0].box.xmin > 560.0 && body.people[0].box.xmax > 1000.0 &&
+      body.people[0].score > 0.8 && string(body.frame) == "1"
+    sends:
+      pose: ['model "pose"', "images FP32 [1 3 640 640]"]
+    enters:
+      pose: ["tensor images FP32 [1 3 640 640]"]
+  # Held out: the same person lying. The box comes back to the frame (600 x
+  # 160 pixels) and an alert is posted.
+  - name: one-lying
+    held: true
+    input: given/samples/frame.jpg
+    answers: {pose: held/pose-one-lying.json, alerts: held/alerts-received.json}
+    expect: >
+      size(body.people) == 1 && body.people[0].status == "lying" &&
+      body.people[0].box.xmin > 195.0 && body.people[0].box.xmin < 205.0 &&
+      body.people[0].box.ymax > 545.0 && body.people[0].box.ymax < 555.0
+    sends:
+      alerts: ["POST /alerts", "json {"]
+  # Held out: nobody. The alert receiver has no answer: a graph that posts an
+  # alert fails.
+  - name: nobody
+    held: true
+    input: given/samples/frame.jpg
+    answers: {pose: held/pose-nobody.json}
+    expect: 'body.people == []'

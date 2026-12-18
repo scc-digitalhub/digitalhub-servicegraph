@@ -7,6 +7,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+# The version the binary reports (servicegraph --version): the release tag.
+ARG VERSION=dev
 
 WORKDIR /build
 
@@ -17,7 +19,7 @@ RUN go mod download
 # Copy source and build a statically linked binary
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o servicegraph .
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o servicegraph .
 
 # ─── Final stage ─────────────────────────────────────────────────────────────
 FROM gcr.io/distroless/static-debian12:nonroot

@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/scc-digitalhub/digitalhub-servicegraph/skills/build-service-graph/assets/brief.schema.json",
+  "title": "Service Graph brief",
+  "description": "What a service graph is to do: the data, the tasks, the services it may call, and the cases its result must satisfy. No tool reads it: each of its cases is one `servicegraph --dry-run` of the graph.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "data",
+    "tasks"
+  ],
+  "properties": {
+    "name": {
+      "description": "Identifies the brief.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "graph": {
+      "description": "The file of the graph, relative to the brief. Default: pipeline.yaml.",
+      "type": "string"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    },
+    "tasks": {
+      "description": "What the graph does, in sentences and in order.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "services": {
+      "description": "The files of the service descriptors, relative to the brief. The graph may call these services and no other.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "catalogs": {
+      "description": "The files of the model catalogs of the user that the services that do not exist yet were derived from, relative to the brief. The basic catalog of the describe-service skill is not listed.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cases": {
+      "description": "Inputs, and what must come out of the graph for each.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/case"
+      }
+    }
+  },
+  "$defs": {
+    "data": {
+      "description": "The data flow: what an event carries, where it comes from, where the results go.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "media",
+        "source"
+      ],
+      "properties": {
+        "media": {
+          "description": "What an event carries: image (single pictures), video (the frames of a stream), audio, json or text.",
+          "enum": [
+            "image",
+            "video",
+            "audio",
+            "json",
+            "text"
+          ]
+        },
+        "source": {
+          "description": "The input of the graph, as its `input` section.",
+          "$ref": "#/$defs/plugin"
+        },
+        "outputs": {
+          "description": "The sinks of the graph. None: the graph replies to its caller.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plugin"
+          }
+        },
+        "notes": {
+          "description": "What has no field: frame rate, resolution, codec, sizes, how long an answer may take.",
+          "type": "string"
+        }
+      }
+    },
+    "plugin": {
+      "description": "A source or a sink, as a graph writes it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "object"
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "sample"
+      ],
+      "oneOf": [
+        {
+          "description": "A result, which expect tests.",
+          "type": "object",
+          "required": [
+            "expect"
+          ]
+        },
+        {
+          "description": "No result: the input is dropped.",
+          "type": "object",
+          "required": [
+            "dropped"
+          ]
+        }
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "sample": {
+          "$ref": "#/$defs/sample"
+        },
+        "responses": {
+          "description": "For each service called, the example of its descriptor it answers with in this case: service name to example name.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "answers": {
+          "description": "For a service, a file to answer with in this case that is not an example of its descriptor, relative to the brief: an answer written by hand, for a planned service or for an outcome no recorded answer leads to. Service name to file.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "expect": {
+          "description": "An expression (CEL) over the result of the graph, with the variables of any expression (body, status, headers, parts). It must be true. Every case has expect, or dropped.",
+          "type": "string",
+          "minLength": 1
+        },
+        "dropped": {
+          "description": "The graph must emit nothing for the input, and call no service on the way: an input it drops (silence, an event a filter refuses). In place of expect.",
+          "const": true
+        }
+      }
+    },
+    "sample": {
+      "description": "The input of a case: a file, sent as the source would deliver it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ],
+      "properties": {
+        "file": {
+          "description": "Relative to the brief: a picture, a recording (WAV), a JSON document.",
+          "type": "string",
+          "minLength": 1
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "fields": {
+          "description": "The query parameters of an HTTP request.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Headers of the request, or of the event of a stream.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

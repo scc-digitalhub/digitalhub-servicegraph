@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference of the scenario: a result that passes every check. It is not
+# given to the agent.
+
+input:
+  kind: "mjpeg"
+  spec:
+    url: "http://${CAMERA_HOST:-localhost}:8090/stream"
+    frame_interval: 5
+
+output:
+  kind: "stdout"
+
+flow:
+  type: "sequence"
+  name: "line-crossing"
+  nodes:
+    # A camera is faster than the detector: the frames that wait are dropped,
+    # the oldest first.
+    - type: "service"
+      name: "count-people"
+      queue: {size: 1, overflow: "drop_oldest"}
+      config:
+        kind: "http"
+        spec:
+          url: "http://${DETECTOR_HOST:-localhost}:8081/detect"
+          forward_headers: []
+          output_expr: '{"people": size(body.detections.filter(d, d.label == "person"))}'

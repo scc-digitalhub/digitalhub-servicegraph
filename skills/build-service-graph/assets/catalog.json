@@ -1,0 +1,2248 @@
+{
+  "name": "servicegraph",
+  "updated": "2026-12-18",
+  "description": "What a service graph may contain: the keys of a graph file, the kinds of source, sink and node with every setting, the operations of the media and openai nodes, the node types, and what an expression may use. Written from the code of digitalhub-servicegraph; kept in step with it as AGENTS.md of the repository says.",
+  "notes": [
+    "It describes the code of the release the skill was installed from. A binary of another release may differ: servicegraph --validate, run with the binary that will run the graph, has the last word.",
+    "An RTSP camera that sends H.264 video needs the media variant of the binary (the image tagged -media); the default variant reads MJPEG video and audio only."
+  ],
+  "graph": {
+    "file": [
+      {
+        "name": "input",
+        "type": "object",
+        "required": true,
+        "doc": "The source: where events come from.",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "string",
+            "required": true,
+            "doc": "The kind: one of those the catalog lists for this place."
+          },
+          {
+            "name": "spec",
+            "type": "object",
+            "doc": "The settings of that kind."
+          }
+        ]
+      },
+      {
+        "name": "flow",
+        "type": "object",
+        "required": true,
+        "doc": "The root node of the flow: usually a sequence."
+      },
+      {
+        "name": "output",
+        "type": "object",
+        "doc": "The sink the results go to. Without output and outputs the graph replies to whoever sent the event, which only the sources with a request/reply mode allow.",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "string",
+            "required": true,
+            "doc": "The kind: one of those the catalog lists for this place."
+          },
+          {
+            "name": "spec",
+            "type": "object",
+            "doc": "The settings of that kind."
+          }
+        ]
+      },
+      {
+        "name": "outputs",
+        "type": "list of object",
+        "doc": "Several sinks, each with kind, spec and enabled; a result goes to every enabled one. A kind may appear once, and at least one entry must be enabled."
+      },
+      {
+        "name": "error",
+        "type": "object",
+        "default": "{kind: errorlog}",
+        "doc": "The sink the events that failed go to (status 400 or more).",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "string",
+            "required": true,
+            "doc": "The kind: one of those the catalog lists for this place."
+          },
+          {
+            "name": "spec",
+            "type": "object",
+            "doc": "The settings of that kind."
+          }
+        ]
+      },
+      {
+        "name": "expressions",
+        "type": "object",
+        "doc": "Settings of the expressions of the graph.",
+        "fields": [
+          {
+            "name": "cost_limit",
+            "type": "int",
+            "default": "1000000",
+            "doc": "The evaluation cost one expression may reach for one event before it is stopped and the event fails."
+          }
+        ]
+      },
+      {
+        "name": "media",
+        "type": "object",
+        "doc": "Settings of the processing of pictures.",
+        "fields": [
+          {
+            "name": "max_image_pixels",
+            "type": "int",
+            "doc": "The number of pixels (width times height) above which an encoded picture is refused, with status 422, instead of decoded. 0 uses the built-in limit."
+          }
+        ]
+      }
+    ],
+    "node": [
+      {
+        "name": "type",
+        "type": "string",
+        "required": true,
+        "values": [
+          "service",
+          "sequence",
+          "ensemble",
+          "switch",
+          "foreach"
+        ],
+        "doc": "The type of the node."
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "doc": "The name of the node, unique in the graph. Logs, metrics, error messages, run arguments and the trace of a dry run use it; a node without one is named by its kind and position (http-2)."
+      },
+      {
+        "name": "nodes",
+        "type": "list of node",
+        "doc": "The nodes inside a composite node: the steps of a sequence, the branches of an ensemble or a switch, the body of a foreach."
+      },
+      {
+        "name": "config",
+        "type": "object",
+        "doc": "The configuration of the node.",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "string",
+            "doc": "For a service node, the kind of node (required). Composite nodes have none."
+          },
+          {
+            "name": "spec",
+            "type": "object",
+            "doc": "The settings: of the kind for a service node, of the type for an ensemble or a foreach."
+          }
+        ]
+      },
+      {
+        "name": "when",
+        "type": "string",
+        "role": "expression",
+        "result": "bool",
+        "excludes": [
+          "condition"
+        ],
+        "doc": "On a branch of a switch: the event goes to the first branch whose condition is true. A when that fails on an event (a field that is not there) makes it an error with status 422."
+      },
+      {
+        "name": "condition",
+        "type": "string",
+        "excludes": [
+          "when"
+        ],
+        "doc": "On a branch of a switch: a JSONPath condition over the JSON body ($.kind == \"cat\"). An event it cannot be evaluated on does not match. Kept for older graphs: write when in new ones."
+      },
+      {
+        "name": "queue",
+        "type": "object",
+        "doc": "A bounded queue in front of the node (see the keys of a queue)."
+      }
+    ],
+    "queue": [
+      {
+        "name": "size",
+        "type": "int",
+        "required": true,
+        "doc": "The number of events that may wait for the node; at least 1."
+      },
+      {
+        "name": "overflow",
+        "type": "string",
+        "default": "block",
+        "values": [
+          "block",
+          "drop_newest",
+          "drop_oldest"
+        ],
+        "doc": "What happens to an event that arrives when the queue is full: block makes the node before wait; drop_newest discards the arriving event; drop_oldest discards the one that waited longest. A queue that drops is not allowed inside an ensemble or a foreach, nor in a WebSocket graph that replies to its caller."
+      }
+    ],
+    "output": [
+      {
+        "name": "kind",
+        "type": "string",
+        "required": true,
+        "doc": "The kind of sink."
+      },
+      {
+        "name": "spec",
+        "type": "object",
+        "doc": "The settings of that kind."
+      },
+      {
+        "name": "enabled",
+        "type": "bool",
+        "default": "false",
+        "doc": "Whether the sink receives results. It can be set at start-up with a run argument."
+      }
+    ]
+  },
+  "sources": {
+    "http": {
+      "doc": "Listens for HTTP POST requests and emits each as an event whose content is the body of the request; without an output the caller receives the result of the flow, with one it receives an acknowledgement.",
+      "fields": [
+        {
+          "name": "host",
+          "type": "string",
+          "doc": "Address to listen on (an IP address or a host name). Left out, the source listens on all interfaces; 127.0.0.1 accepts local connections only."
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "default": "8080",
+          "doc": "Port the server listens on; 0 asks the operating system for a free port."
+        },
+        {
+          "name": "read_timeout",
+          "type": "int",
+          "default": "10",
+          "doc": "Seconds allowed for reading a request."
+        },
+        {
+          "name": "write_timeout",
+          "type": "int",
+          "doc": "Seconds allowed to handle a request, from reading its headers to the end of the response; left out, it is process_timeout plus 5. A request that outlives it has its connection closed without a reply, so keep it above process_timeout."
+        },
+        {
+          "name": "process_timeout",
+          "type": "int",
+          "default": "30",
+          "doc": "Seconds allowed to process a request, counted from before its body is read. In request/reply mode a request with no result by then is answered with status 504."
+        },
+        {
+          "name": "max_input_size",
+          "type": "int",
+          "default": "10485760",
+          "doc": "Largest request body accepted, in bytes (the default is 10 MB). A larger request is refused with status 413."
+        },
+        {
+          "name": "response_headers",
+          "type": "list of string",
+          "doc": "Names (case-insensitive) of the headers of the result that are copied to the HTTP response in request/reply mode, besides Content-Type, Content-Language, Content-Disposition and Retry-After, which always are."
+        }
+      ]
+    },
+    "mjpeg": {
+      "doc": "Reads an MJPEG stream over HTTP and emits each frame as an event whose content is the JPEG picture.",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address of the MJPEG stream (multipart JPEG over HTTP)."
+        },
+        {
+          "name": "frame_interval",
+          "type": "int",
+          "default": "1",
+          "doc": "Emit one frame out of every N; 1 emits every frame."
+        },
+        {
+          "name": "read_timeout",
+          "type": "int",
+          "default": "10",
+          "doc": "Seconds to wait for the connection, or for the next frame, before the stream is taken as stalled and reconnected."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Consecutive reconnection attempts before the application exits with an error; 0 retries without limit. The count starts again after a connection that delivered data."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "1000",
+          "doc": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s."
+        }
+      ],
+      "requires_output": true,
+      "notes": [
+        "Each event carries the number of its frame in the header X-Frame-Number, counted from 1 over every frame of the stream (those frame_interval skips included), and the address of the stream in X-Source-URL. Read them as origin.headers[\"x-frame-number\"]: the headers of the event itself are those of the last service that answered."
+      ]
+    },
+    "rtsp": {
+      "doc": "Reads the video or the audio of an RTSP stream and emits each video frame (MJPEG, or H.264 in the media variant) as an event whose content is the JPEG picture, or the audio as events whose content is raw little-endian PCM (audio/pcm).",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address of the RTSP stream."
+        },
+        {
+          "name": "media_type",
+          "type": "string",
+          "required": true,
+          "values": [
+            "video",
+            "audio"
+          ],
+          "doc": "What is read from the stream: its video frames or its audio."
+        },
+        {
+          "name": "frame_interval",
+          "type": "int",
+          "default": "1",
+          "doc": "Video only. Emit one frame out of every N; 1 emits every frame."
+        },
+        {
+          "name": "jpeg_quality",
+          "type": "int",
+          "default": "80",
+          "doc": "Video only. Quality, from 1 to 100, of the JPEG that a frame of an H.264 stream becomes when a node or a sink needs it as one; 0 is taken as the default."
+        },
+        {
+          "name": "audio_max_size",
+          "type": "int",
+          "default": "1048576",
+          "doc": "Audio only. Size in bytes of the rolling buffer that keeps the most recent audio; older audio is discarded."
+        },
+        {
+          "name": "audio_processing_interval",
+          "type": "int",
+          "default": "1000",
+          "doc": "Audio only. Milliseconds between two readings of the buffer; each reading that finds audio emits an event."
+        },
+        {
+          "name": "audio_chunk_size",
+          "type": "int",
+          "default": "0",
+          "doc": "Audio only. Bytes of audio in each event, taken from the end of the buffer and rounded down to whole frames; nothing is emitted while the buffer holds fewer. 0 emits a copy of the whole buffer at each interval. It may not exceed audio_max_size."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Consecutive reconnection attempts before the application exits with an error; 0 retries without limit. The count starts again after a connection that delivered data."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "aliases": [
+            "retry_backoff"
+          ],
+          "type": "int",
+          "default": "1000",
+          "doc": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s. retry_backoff, its older name, is still read; setting both is an error."
+        }
+      ],
+      "requires_output": true,
+      "notes": [
+        "Each event carries the number of its frame in the header X-Frame-Number, counted from 1 over every frame of the stream (those frame_interval skips included), and the address of the stream in X-Source-URL. Read them as origin.headers[\"x-frame-number\"]: the headers of the event itself are those of the last service that answered. (video only)",
+        "An audio event carries its format in the headers X-Audio-Codec, X-Audio-Sample-Rate, X-Audio-Bit-Depth, X-Audio-Sample-Format (int), X-Audio-Channels and X-Audio-Byte-Order (little-endian), and the address of the stream in X-Source-URL."
+      ]
+    },
+    "websocket": {
+      "doc": "Accepts WebSocket connections on the /ws path and emits each message as an event whose content is the message (text/plain for a text message, application/octet-stream for a binary one); without an output each result is sent back on the connection its message came from.",
+      "fields": [
+        {
+          "name": "host",
+          "type": "string",
+          "doc": "Address to listen on (an IP address or a host name). Left out, the source listens on all interfaces; 127.0.0.1 accepts local connections only."
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "default": "8080",
+          "doc": "Port the server listens on; 0 asks the operating system for a free port."
+        },
+        {
+          "name": "capacity",
+          "type": "int",
+          "default": "10",
+          "doc": "Largest number of client connections open at the same time, at least 1; a further connection is refused with HTTP status 503."
+        },
+        {
+          "name": "max_message_size",
+          "type": "int",
+          "default": "10485760",
+          "doc": "Largest message accepted from a client, in bytes (the default is 10 MB). A larger message closes the connection with status 1009 (message too big)."
+        }
+      ]
+    }
+  },
+  "sinks": {
+    "errorlog": {
+      "doc": "Writes each error event (its id, status and content) to the application log as a warning; it is what the error section of a graph usually names, and what a graph without one uses. It has no settings: a spec with any key is refused.",
+      "fields": []
+    },
+    "file": {
+      "doc": "Writes the content of each result to one file, one after the other with nothing between them; the file is created, or emptied if it exists, when the graph starts.",
+      "fields": [
+        {
+          "name": "file_name",
+          "type": "string",
+          "required": true,
+          "doc": "Path of the file the results are written to."
+        }
+      ]
+    },
+    "folder": {
+      "doc": "Writes the content of each result to a file of its own in a folder.",
+      "fields": [
+        {
+          "name": "folder_path",
+          "type": "string",
+          "required": true,
+          "doc": "Path of the folder the files are written to; it is created if it does not exist."
+        },
+        {
+          "name": "filename_pattern",
+          "type": "string",
+          "required": true,
+          "doc": "Name of the file of each result, in which {counter} or {index} is replaced by a count that starts from 1, and {timestamp}, {timestamp_ms} or {timestamp_ns} by the Unix time in seconds, milliseconds or nanoseconds. A pattern without one of these writes every result over the same file."
+        }
+      ]
+    },
+    "ignore": {
+      "doc": "Discards every result; for a graph whose results are not needed. It has no settings: a spec with any key is refused.",
+      "fields": []
+    },
+    "mjpeg": {
+      "doc": "Serves the results as a live MJPEG stream over HTTP to any number of clients; the content of each result must be a JPEG picture, which becomes one frame of the stream.",
+      "fields": [
+        {
+          "name": "host",
+          "type": "string",
+          "doc": "Address to listen on (an IP address or a host name). Left out, the sink listens on all interfaces; 127.0.0.1 accepts local connections only."
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "default": "8091",
+          "doc": "Port the HTTP server listens on; 0 asks the operating system for a free port. 8090 is the default port of the health endpoint."
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "default": "/stream",
+          "doc": "HTTP path that serves the stream; it must begin with a slash."
+        }
+      ]
+    },
+    "stdout": {
+      "doc": "Prints the status and the content of each result to standard output. It has no settings: a spec with any key is refused.",
+      "fields": []
+    },
+    "webhook": {
+      "doc": "Sends the content of each result with an HTTP POST to a URL; a delivery that still fails after its retries is logged.",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address the results are posted to."
+        },
+        {
+          "name": "params",
+          "type": "map of string",
+          "doc": "Query parameters added to the URL."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "doc": "Headers sent with every request; one with the name of a forwarded header replaces it."
+        },
+        {
+          "name": "parallelism",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of requests sent at the same time."
+        },
+        {
+          "name": "forward_headers",
+          "type": "list of string",
+          "doc": "Headers of the original request that are sent with the call; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names."
+        },
+        {
+          "name": "timeout",
+          "type": "int",
+          "default": "30",
+          "doc": "Seconds allowed for one delivery attempt."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Times a failed delivery is repeated. A delivery fails when the target cannot be reached, times out, or answers with one of the retry_on statuses."
+        },
+        {
+          "name": "retry_on",
+          "type": "list of int",
+          "default": "[500, 502, 503, 504]",
+          "doc": "Response statuses that are retried; connection failures and timeouts always are."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "100",
+          "doc": "Milliseconds before the first retry; doubled at each retry, up to 10 s."
+        }
+      ]
+    },
+    "websocket": {
+      "doc": "Opens a WebSocket connection to a URL when the graph starts and sends the content of each result on it as one message.",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address of the WebSocket endpoint the results are sent to."
+        },
+        {
+          "name": "msg_type",
+          "type": "int",
+          "default": "1",
+          "values": [
+            "1",
+            "2"
+          ],
+          "doc": "Kind of message the results are sent as: 1 for text, 2 for binary."
+        },
+        {
+          "name": "params",
+          "type": "map of string",
+          "doc": "Query parameters added to the URL."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "doc": "Headers sent with the request that opens the connection."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Reconnection attempts after the connection is lost: 0 does not reconnect, and every later message is logged and discarded; -1 keeps trying."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "1000",
+          "doc": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s."
+        }
+      ]
+    }
+  },
+  "nodes": {
+    "http": {
+      "doc": "Sends the content of each event to an HTTP service and replaces it with the response of the service.",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "URL of the service to call."
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "default": "POST",
+          "values": [
+            "CONNECT",
+            "DELETE",
+            "GET",
+            "HEAD",
+            "OPTIONS",
+            "PATCH",
+            "POST",
+            "PUT",
+            "TRACE"
+          ],
+          "ignore_case": true,
+          "doc": "HTTP method of the request; upper or lower case."
+        },
+        {
+          "name": "params",
+          "type": "map of string",
+          "doc": "Query parameters appended to the URL of every request."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "doc": "Headers sent with every request. They override the forwarded headers of the same name, the content type of the event and the one that follows from input_expr."
+        },
+        {
+          "name": "num_instances",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of events for which the service is called in parallel."
+        },
+        {
+          "name": "input_template",
+          "type": "string",
+          "role": "template",
+          "excludes": [
+            "input_expr"
+          ],
+          "doc": "Go template applied to the content of the incoming event to produce the body of the request. input_expr is the alternative: an expression produces a value, not text."
+        },
+        {
+          "name": "output_template",
+          "type": "string",
+          "role": "template",
+          "excludes": [
+            "output_expr"
+          ],
+          "doc": "Go template applied to the body of the response to produce the content of the resulting event. Applied to responses with a status below 400 only. output_expr is the alternative."
+        },
+        {
+          "name": "input_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "excludes": [
+            "input_template"
+          ],
+          "doc": "Expression over the incoming event that produces the body of the request. The Content-Type of the request follows the result (JSON or text; bytes are sent as image/jpeg or image/png when they are such an image, as application/octet-stream otherwise) unless headers sets one."
+        },
+        {
+          "name": "output_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "excludes": [
+            "output_template"
+          ],
+          "doc": "Expression over the response of the service (its body, headers and status) that produces the content of the resulting event. Applied to responses with a status below 400 only."
+        },
+        {
+          "name": "forward_headers",
+          "type": "list of string",
+          "doc": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: all of them are sent, the credentials of the caller (Authorization, Cookie, API keys) included. An empty list sends none; a list sends exactly the headers it names."
+        },
+        {
+          "name": "forward_params",
+          "type": "list of string",
+          "default": "[]",
+          "doc": "Query parameters of the original request that are appended to the URL as well; \"*\" stands for all. Left out: none is forwarded. An entry of params wins over a forwarded parameter of the same name."
+        },
+        {
+          "name": "timeout",
+          "type": "int",
+          "default": "30",
+          "doc": "Seconds allowed for one attempt: sending the request and reading the whole response."
+        },
+        {
+          "name": "circuit_breaker",
+          "type": "object",
+          "doc": "Stops calling a service that keeps failing: while the circuit is open, events get an error with status 503 without the service being called. A call counts as failed when the service cannot be reached, times out, or answers with a status of 500 or more after the retries. Left out: no circuit breaker.",
+          "fields": [
+            {
+              "name": "failure_threshold",
+              "type": "int",
+              "required": true,
+              "doc": "Consecutive failed calls after which the circuit opens; at least 1."
+            },
+            {
+              "name": "reset_timeout",
+              "type": "int",
+              "default": "30",
+              "doc": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period."
+            }
+          ]
+        },
+        {
+          "name": "retry_on",
+          "type": "list of int",
+          "default": "[500, 502, 503, 504]",
+          "doc": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Retries after a connection failure, a timeout or a response with a status of retry_on; 0 does not retry."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "100",
+          "doc": "Milliseconds before the first retry; doubled at each retry, up to 10 s. A retried response with a Retry-After header is retried no sooner than it says, within the same 10 s; when that wait would end after the deadline of the event, the response is returned instead."
+        }
+      ],
+      "calls_service": true,
+      "notes": [
+        "The content of the event is replaced by the body of the response of the service; its headers and status become those of the response. The ID and the origin of the event are kept.",
+        "A response with a status of 400 or more (after the retries) becomes an error event carrying the status and the body of the service. A service that cannot be reached gives status 502, a timeout 504.",
+        "The request carries, in increasing order of precedence: the headers of the original request selected by forward_headers, the Content-Type of the event being sent, X-Event-Id with the ID of the event, and the configured headers.",
+        "The forwarded headers are those of the original request (the origin of the event), at every node of the flow, not only the first. The headers of the response of one service are never sent to the next, apart from Content-Type.",
+        "Connection and framing headers (Host, Content-Length, Content-Encoding, Accept-Encoding, Expect, the hop-by-hop headers) are never forwarded, whatever forward_headers says.",
+        "With neither input_expr nor input_template, the content of the event is sent as it is.",
+        "An event on which input_expr or output_expr fails becomes an error event with status 422.",
+        "Error events from earlier nodes pass through without the service being called."
+      ]
+    },
+    "media": {
+      "doc": "Applies a list of image and audio operations (crop, resize, blur, conversion to a tensor, resampling ...) to the content of each event, in order and without calling a service, and makes the result the content of the event.",
+      "fields": [
+        {
+          "name": "input",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "doc": "Expression giving the value the operations work on, such as a named part (parts.image) or an image inside a JSON body (base64.decode(body.image_b64)). Left out: the content of the event."
+        },
+        {
+          "name": "ops",
+          "type": "list of operation",
+          "required": true,
+          "doc": "The operations, applied in order; at least one. An entry is a map with one key, the name of an operation, whose value is a map holding its parameters (resize: {width: 224, height: 224}); an operation without parameters may be written as its name alone (decode)."
+        },
+        {
+          "name": "output_part",
+          "type": "string",
+          "doc": "Stores the result as the named part of this name and leaves the content of the event as it is. Left out: the result becomes the content of the event."
+        },
+        {
+          "name": "num_instances",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of events processed in parallel; 1 also keeps the events in order."
+        }
+      ],
+      "operations": [
+        {
+          "name": "blur",
+          "doc": "Blurs the image, or regions of it, with a Gaussian. Each region is blurred on its own, so nothing outside a region bleeds into it. The result is the image with the regions (left out: all of it) blurred.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "sigma",
+              "type": "number",
+              "doc": "Standard deviation of the Gaussian, in pixels. One of sigma and kernel is required."
+            },
+            {
+              "name": "kernel",
+              "type": "int",
+              "doc": "Size of the Gaussian kernel in pixels, an odd number. With kernel and no sigma the blur is the one OpenCV gives for that size: kernel: 51 is cv2.GaussianBlur(roi, (51, 51), 0)."
+            },
+            {
+              "name": "regions",
+              "type": "list of box or expression",
+              "role": "expression",
+              "result": "list",
+              "doc": "The rectangles to blur; one that lies outside the image is ignored. Left out: the whole image."
+            },
+            {
+              "name": "format",
+              "type": "string",
+              "default": "xyxy",
+              "values": [
+                "xyxy",
+                "xywh"
+              ],
+              "doc": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height]."
+            },
+            {
+              "name": "normalized",
+              "type": "bool",
+              "default": "false",
+              "doc": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels."
+            },
+            {
+              "name": "max_boxes",
+              "type": "int",
+              "default": "1024",
+              "doc": "Largest number of boxes taken for one event; more makes the event fail with status 422."
+            }
+          ]
+        },
+        {
+          "name": "color",
+          "doc": "Converts the image to gray, or to colour. The result is the image in gray (one channel) or in colour.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "to",
+              "type": "string",
+              "required": true,
+              "values": [
+                "gray",
+                "rgb"
+              ],
+              "doc": "gray gives a gray image, rgb one in colour. The order of the channels of a tensor is set by to_tensor, not here."
+            }
+          ]
+        },
+        {
+          "name": "crop",
+          "doc": "Cuts a box, or several, out of one image: with box the result is one image, with boxes a list of images, one per box. A box partly outside the image is cut to it, and one that covers no pixel of it fails the event; an empty list of boxes gives an empty list of images. It takes one image, not a list.",
+          "accepts": [
+            "bytes",
+            "image"
+          ],
+          "produces": "image, or list of images with boxes",
+          "params": [
+            {
+              "name": "box",
+              "type": "box or expression",
+              "role": "expression",
+              "result": "list",
+              "excludes": [
+                "boxes"
+              ],
+              "doc": "The rectangle to cut out; the result is one image. One of box and boxes is required."
+            },
+            {
+              "name": "boxes",
+              "type": "list of box or expression",
+              "role": "expression",
+              "result": "list",
+              "excludes": [
+                "box"
+              ],
+              "doc": "The rectangles to cut out; the result is a list of images, one per box."
+            },
+            {
+              "name": "format",
+              "type": "string",
+              "default": "xyxy",
+              "values": [
+                "xyxy",
+                "xywh"
+              ],
+              "doc": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height]."
+            },
+            {
+              "name": "normalized",
+              "type": "bool",
+              "default": "false",
+              "doc": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels."
+            },
+            {
+              "name": "max_boxes",
+              "type": "int",
+              "default": "1024",
+              "doc": "Largest number of boxes taken for one event; more makes the event fail with status 422."
+            }
+          ]
+        },
+        {
+          "name": "decode",
+          "doc": "Decodes the image, so that bytes that are not an image are reported at this operation and not at the first one that needs the pixels. Rarely needed. The result is the image.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one"
+        },
+        {
+          "name": "draw_boxes",
+          "doc": "Outlines boxes on the image, and writes a label at each when labels is set. The result is the image with the boxes drawn; a box that lies outside the image is ignored.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "boxes",
+              "type": "list of box or expression",
+              "required": true,
+              "role": "expression",
+              "result": "list",
+              "doc": "The rectangles to outline."
+            },
+            {
+              "name": "labels",
+              "type": "list of string or expression",
+              "role": "expression",
+              "result": "list",
+              "doc": "The texts written at the boxes: a list with one element per box."
+            },
+            {
+              "name": "color",
+              "type": "list of int",
+              "default": "[0, 255, 0]",
+              "doc": "Colour of the outlines and labels, as [r, g, b] with values from 0 to 255."
+            },
+            {
+              "name": "thickness",
+              "type": "int",
+              "default": "2",
+              "doc": "Width of the outlines, in pixels; at least 1."
+            },
+            {
+              "name": "format",
+              "type": "string",
+              "default": "xyxy",
+              "values": [
+                "xyxy",
+                "xywh"
+              ],
+              "doc": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height]."
+            },
+            {
+              "name": "normalized",
+              "type": "bool",
+              "default": "false",
+              "doc": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels."
+            },
+            {
+              "name": "max_boxes",
+              "type": "int",
+              "default": "1024",
+              "doc": "Largest number of boxes taken for one event; more makes the event fail with status 422."
+            }
+          ]
+        },
+        {
+          "name": "encode",
+          "doc": "Encodes the image as a JPEG or a PNG. The result is the image in that format.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "format",
+              "type": "string",
+              "default": "jpeg",
+              "values": [
+                "jpeg",
+                "jpg",
+                "png"
+              ],
+              "doc": "Format of the result; jpg is another spelling of jpeg."
+            },
+            {
+              "name": "quality",
+              "type": "int",
+              "default": "80",
+              "doc": "Quality of the JPEG, from 1 to 100. Refused with format png."
+            }
+          ]
+        },
+        {
+          "name": "from_tensor",
+          "doc": "Turns a tensor that holds one image, of 1 channel (gray) or 3, into an image: the output of a model that produces a picture.",
+          "accepts": [
+            "tensor"
+          ],
+          "produces": "image",
+          "params": [
+            {
+              "name": "layout",
+              "type": "string",
+              "values": [
+                "NCHW",
+                "NHWC",
+                "CHW",
+                "HWC"
+              ],
+              "ignore_case": true,
+              "doc": "Order of the dimensions of the tensor; with N the tensor must be a batch of one. Left out: NCHW for a tensor of four dimensions, CHW for one of three. Upper or lower case."
+            },
+            {
+              "name": "order",
+              "type": "string",
+              "default": "rgb",
+              "values": [
+                "rgb",
+                "bgr"
+              ],
+              "ignore_case": true,
+              "doc": "Order of the channels of a tensor of 3 channels. Upper or lower case."
+            },
+            {
+              "name": "scale",
+              "type": "number",
+              "default": "1",
+              "doc": "Multiplies every value before it becomes a pixel value (0 to 255): 255 for a tensor of values from 0 to 1."
+            }
+          ]
+        },
+        {
+          "name": "pad_or_trim",
+          "doc": "Brings the audio to an exact length: it is cut, or padded with silence. The result is the audio at that length.",
+          "accepts": [
+            "bytes",
+            "audio"
+          ],
+          "produces": "audio",
+          "params": [
+            {
+              "name": "seconds",
+              "type": "number",
+              "excludes": [
+                "samples"
+              ],
+              "doc": "Length to produce, in seconds. One of seconds and samples is required."
+            },
+            {
+              "name": "samples",
+              "type": "int",
+              "excludes": [
+                "seconds"
+              ],
+              "doc": "Length to produce, as a number of frames (one sample per channel)."
+            }
+          ]
+        },
+        {
+          "name": "pcm",
+          "doc": "Converts audio to another sample format, or mixes it down to one channel; one of format and channels is required. The result is the audio in that form.",
+          "accepts": [
+            "bytes",
+            "audio"
+          ],
+          "produces": "audio",
+          "params": [
+            {
+              "name": "format",
+              "type": "string",
+              "values": [
+                "s16",
+                "f32"
+              ],
+              "doc": "Sample format to produce: s16 is 16-bit integers, f32 is 32-bit floats from -1 to 1. Left out: unchanged, except that integers of another size become 16-bit."
+            },
+            {
+              "name": "channels",
+              "type": "string",
+              "values": [
+                "mono"
+              ],
+              "doc": "mono mixes the channels down to one. Left out: the channels are unchanged."
+            }
+          ]
+        },
+        {
+          "name": "pixelate",
+          "doc": "Replaces the image, or regions of it, by blocks of one colour. The result is the image with the regions (left out: all of it) in blocks.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "block",
+              "type": "int",
+              "default": "16",
+              "doc": "Size of the blocks, in pixels; at least 2."
+            },
+            {
+              "name": "regions",
+              "type": "list of box or expression",
+              "role": "expression",
+              "result": "list",
+              "doc": "The rectangles to pixelate; one that lies outside the image is ignored. Left out: the whole image."
+            },
+            {
+              "name": "format",
+              "type": "string",
+              "default": "xyxy",
+              "values": [
+                "xyxy",
+                "xywh"
+              ],
+              "doc": "What the four numbers of a box given as a list are: xyxy is [left, top, right, bottom], xywh is [left, top, width, height]."
+            },
+            {
+              "name": "normalized",
+              "type": "bool",
+              "default": "false",
+              "doc": "The numbers of the boxes are fractions of the size of the image (0 to 1), not pixels."
+            },
+            {
+              "name": "max_boxes",
+              "type": "int",
+              "default": "1024",
+              "doc": "Largest number of boxes taken for one event; more makes the event fail with status 422."
+            }
+          ]
+        },
+        {
+          "name": "resample",
+          "doc": "Changes the sample rate of the audio with a polyphase filter, each event on its own. The result is the audio at that rate, as 16-bit integers whatever the size of the integer samples it was given, or as 32-bit floats when it was given floats.",
+          "accepts": [
+            "bytes",
+            "audio"
+          ],
+          "produces": "audio",
+          "params": [
+            {
+              "name": "rate",
+              "type": "int",
+              "required": true,
+              "doc": "Sample rate to produce, in Hz."
+            }
+          ]
+        },
+        {
+          "name": "resize",
+          "doc": "Brings the image to a size. The result is the image at the new size.",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images"
+          ],
+          "produces": "image, or list of images when given one",
+          "params": [
+            {
+              "name": "width",
+              "type": "int",
+              "doc": "Width to produce, in pixels. One of width and height is required; with mode stretch the other may be left out, and then follows from the shape of the image."
+            },
+            {
+              "name": "height",
+              "type": "int",
+              "doc": "Height to produce, in pixels. See width."
+            },
+            {
+              "name": "mode",
+              "type": "string",
+              "default": "stretch",
+              "values": [
+                "stretch",
+                "fit",
+                "fill",
+                "letterbox"
+              ],
+              "doc": "What happens to an image of another shape than width x height: stretch distorts it; fit makes it as large as fits inside; fill makes it cover the size and cuts what sticks out; letterbox fits it and pads to the size with pad_color. Every mode but stretch needs both width and height."
+            },
+            {
+              "name": "interpolation",
+              "type": "string",
+              "default": "bilinear",
+              "values": [
+                "bilinear",
+                "nearest",
+                "bicubic"
+              ],
+              "doc": "How the pixels of the result are computed."
+            },
+            {
+              "name": "pad_color",
+              "type": "list of int",
+              "default": "[0, 0, 0]",
+              "doc": "Colour of the padding of mode letterbox, as [r, g, b] with values from 0 to 255. Refused with another mode."
+            }
+          ]
+        },
+        {
+          "name": "to_tensor",
+          "doc": "Converts an image, a list of images, or audio to a tensor. For an image it computes (pixel * scale - mean) / std per channel, with pixel values from 0 to 255. For audio the tensor has the shape [frames], or [frames, channels] with several channels. An empty list of images fails the event (status 422).",
+          "accepts": [
+            "bytes",
+            "image",
+            "list of images",
+            "audio"
+          ],
+          "produces": "tensor",
+          "params": [
+            {
+              "name": "name",
+              "type": "string",
+              "doc": "Name of the tensor: the name of the model input it is for."
+            },
+            {
+              "name": "dtype",
+              "type": "string",
+              "default": "FP32",
+              "values": [
+                "FP32",
+                "FP16",
+                "UINT8",
+                "INT16"
+              ],
+              "ignore_case": true,
+              "doc": "Data type of the tensor: FP32, FP16 or UINT8 for an image (UINT8 holds the pixel values as they are); FP32 (samples from -1 to 1) or INT16 for audio. Upper or lower case."
+            },
+            {
+              "name": "layout",
+              "type": "string",
+              "default": "NCHW",
+              "values": [
+                "NCHW",
+                "NHWC",
+                "CHW",
+                "HWC"
+              ],
+              "ignore_case": true,
+              "doc": "Order of the dimensions of an image tensor. With a layout that starts with N the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first). Upper or lower case. Images only: with audio the event fails."
+            },
+            {
+              "name": "order",
+              "type": "string",
+              "default": "rgb",
+              "values": [
+                "rgb",
+                "bgr",
+                "gray"
+              ],
+              "ignore_case": true,
+              "doc": "Order of the channels of an image tensor; gray gives one channel. Upper or lower case. Images only: with audio the event fails."
+            },
+            {
+              "name": "scale",
+              "type": "number",
+              "default": "1",
+              "doc": "Multiplies every pixel value (0 to 255) first: 0.00392156862745098 (1/255) gives values from 0 to 1. Refused with dtype UINT8. Images only: with audio the event fails."
+            },
+            {
+              "name": "mean",
+              "type": "list of number",
+              "doc": "Subtracted from the scaled value: one number for all channels, or one per channel. Left out: nothing is subtracted. Refused with dtype UINT8. Images only: with audio the event fails."
+            },
+            {
+              "name": "std",
+              "type": "list of number",
+              "doc": "Divides the result of the subtraction: one number for all channels, or one per channel; never 0. Left out: no division. Refused with dtype UINT8. Images only: with audio the event fails."
+            }
+          ]
+        },
+        {
+          "name": "vad",
+          "doc": "Passes on audio that holds speech, as it is, and drops the rest: the level is measured in frames of frame_ms, the frames above threshold_db count as speech, and when they add up to less than min_speech_ms, or there is none, the node emits nothing for the event.",
+          "accepts": [
+            "bytes",
+            "audio"
+          ],
+          "produces": "audio",
+          "drops": true,
+          "params": [
+            {
+              "name": "threshold_db",
+              "type": "number",
+              "default": "-40",
+              "doc": "Level above which a frame counts as speech, in dB relative to full scale; at most 0."
+            },
+            {
+              "name": "min_speech_ms",
+              "type": "int",
+              "default": "200",
+              "doc": "Milliseconds of speech the audio must hold to be passed on. 0 passes any audio with some speech in it."
+            },
+            {
+              "name": "frame_ms",
+              "type": "int",
+              "default": "20",
+              "doc": "Length of the frames the level is measured on, in milliseconds."
+            }
+          ]
+        },
+        {
+          "name": "wav",
+          "doc": "Wraps the audio in a WAV file, for a service that expects one. The result is the bytes of the file, which no operation takes: wav comes last.",
+          "accepts": [
+            "bytes",
+            "audio"
+          ],
+          "produces": "WAV bytes"
+        }
+      ],
+      "notes": [
+        "The list of operations is checked at start-up: an unknown operation or parameter, or an operation that cannot follow the one before (a crop after to_tensor), refuses the graph. An operation can follow another when it accepts what the other produces. The first operation takes the value the node starts from, whatever it is: the content of the event, or the value of input.",
+        "An operation that fails for an event (bytes that are not an image, a picture larger than the size limit, a box of crop that covers no pixel of the picture) makes the event an error with status 422 that names the node and the operation.",
+        "An image operation takes an image, or bytes that encode one (JPEG, PNG), which are decoded when an operation needs the pixels. Given a list of images, an operation that accepts one works on each image and produces a list.",
+        "Boxes (box, boxes, regions) are written literally or, as a string, as an expression evaluated for each event: boxes: 'body.detections.map(d, d.box)'. A box is a list of four numbers, in the order format says, or a map with the keys xmin, ymin, xmax, ymax; x1, y1, x2, y2; or x, y, width, height (or w, h). A box partly outside the image is cut to it; one that covers no pixel of it fails the event for crop and is ignored by the other operations. A box whose right or bottom edge comes before its left or top edge (a negative width or height) fails the event for every operation.",
+        "The parameters given for the event are in the coordinates of one picture, and their operation then does not take a list of images: regions of blur, boxes and labels of draw_boxes, regions of pixelate. After a crop with boxes such an operation is refused at start-up, and a list that arrives with the event fails it with status 422. A foreach node processes the images of a list one by one.",
+        "An audio operation takes an audio buffer, as the RTSP source gives it, or a WAV file (integer PCM of 8 to 32 bits or 32-bit floats), which it reads into one.",
+        "When the result becomes the content of the event, the X-Audio-Sample-Rate, X-Audio-Bit-Depth, X-Audio-Sample-Format (int or float) and X-Audio-Channels headers describe the last audio of the operations, also when the result is no longer audio (after wav or to_tensor).",
+        "An operation that may drop events (vad) makes the node emit nothing for some events: such a node is refused at start-up in a graph that replies to its caller (no output), in a branch of an ensemble and in a foreach.",
+        "A list of images is serialized as a JSON array of base64 strings, and is a list in an expression.",
+        "Error events from earlier nodes pass through untouched."
+      ]
+    },
+    "openai": {
+      "doc": "Builds the request of an operation of the OpenAI API from each event, sends it to a service that speaks that API, and replaces the content of the event with the answer: the whole document, its text, or the JSON in its text.",
+      "fields": [
+        {
+          "name": "base_url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address of the API up to and including its version, such as https://api.openai.com/v1 or http://vllm:8000/v1; http or https. Query parameters in it are kept."
+        },
+        {
+          "name": "operation",
+          "type": "string",
+          "default": "chat",
+          "values": [
+            "chat",
+            "completion",
+            "embeddings",
+            "image_generation",
+            "moderation",
+            "rerank",
+            "responses",
+            "speech",
+            "transcription",
+            "translation"
+          ],
+          "doc": "Operation of the API that is called; see the operations of the node for the path, the required fields and the answer of each."
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "doc": "Path appended to base_url in place of that of the operation, for a server that serves it elsewhere; it starts with \"/\"."
+        },
+        {
+          "name": "api_key",
+          "type": "string",
+          "role": "secret",
+          "doc": "Sent as \"Authorization: Bearer <key>\"; left out or empty: not sent. Write it as an environment variable (\"${OPENAI_API_KEY:-}\"): a value that still holds a ${...} placeholder is refused at start-up instead of being sent as the key."
+        },
+        {
+          "name": "model",
+          "type": "string",
+          "doc": "Model to call: the model field of every request, whatever input_expr gives."
+        },
+        {
+          "name": "params",
+          "type": "map of any",
+          "doc": "Fields of the request, under the names the API gives them (temperature, max_tokens, response_format, tools, dimensions ...), sent as they are; the node does not check them. With input_expr they are set only where the request does not have the field yet."
+        },
+        {
+          "name": "param_exprs",
+          "type": "map of expression",
+          "role": "expression",
+          "result": "body",
+          "doc": "Fields of the request computed from the event: each key is the name of a field and each value an expression that gives it, such as input: 'body.texts'."
+        },
+        {
+          "name": "messages",
+          "type": "list of message",
+          "doc": "Messages of the request, in order. An entry is a map with role and content and no other key, or a map with the single key expr: an expression that gives one message (a map, with any field) or a list of them. content is a string, taken literally, or a list of entries with one key each: text (literal text) or expr (an expression whose value is sent by its type, see the notes). When every entry of a content gives text it is sent as one string, the entries joined by a line break; otherwise as a list of content parts."
+        },
+        {
+          "name": "input_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "doc": "Expression giving the whole request as a map, such as the request of a caller ('body'). params, param_exprs, messages and model are then applied to it, and the required fields of the operation are checked when the event arrives: a request without them fails with status 422."
+        },
+        {
+          "name": "image_detail",
+          "type": "string",
+          "values": [
+            "auto",
+            "low",
+            "high"
+          ],
+          "doc": "The detail of the image parts the node builds. Left out: not sent."
+        },
+        {
+          "name": "max_media_items",
+          "type": "int",
+          "default": "16",
+          "doc": "Largest number of images and audio items in the messages of one request; more makes the event fail with status 422."
+        },
+        {
+          "name": "stream",
+          "type": "bool",
+          "default": "false",
+          "doc": "Asks the service for the answer as a stream and assembles it into the document the service gives without one: the node still gives one result. timeout is then the time allowed for the first piece of the answer and between two pieces."
+        },
+        {
+          "name": "output",
+          "type": "string",
+          "default": "response",
+          "values": [
+            "response",
+            "text",
+            "json",
+            "tensor"
+          ],
+          "doc": "What the result is: response, the answer as the service gave it; text, the text of the answer (text/plain); json, the JSON in the text of the answer, the whole text or the first Markdown code fence in it that holds JSON (application/json); tensor, the vectors of embeddings as one FP32 tensor of shape [inputs, dimensions]. Each operation lists the values it allows."
+        },
+        {
+          "name": "tensor_name",
+          "type": "string",
+          "default": "embeddings",
+          "doc": "Name of the tensor of output: tensor; name it like the input of the model that takes it. Refused with another output."
+        },
+        {
+          "name": "max_tokens_per_minute",
+          "type": "int",
+          "doc": "Refuses events, with status 429 and a Retry-After header and without calling the service, while the service has reported this many tokens (input and output) for the calls of the node in the last minute. Left out or 0: no limit."
+        },
+        {
+          "name": "output_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "doc": "Expression over the result that produces the content of the resulting event: body is the result as output gives it (the document, the text as a string, the parsed JSON, the tensor), headers and status are those of the response, parts and origin those of the event."
+        },
+        {
+          "name": "output_part",
+          "type": "string",
+          "doc": "Stores the result as the named part of this name and leaves the content of the event as it is. Left out: the result becomes the content of the event."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "doc": "Headers sent with every request (OpenAI-Organization, the api-key of an Azure deployment). They override the others, Authorization included."
+        },
+        {
+          "name": "query",
+          "type": "map of string",
+          "doc": "Query parameters added to the address of every request (api-version)."
+        },
+        {
+          "name": "forward_headers",
+          "type": "list of string",
+          "default": "[]",
+          "doc": "Headers of the original request that are sent to the service; names are case-insensitive and \"*\" stands for all. Left out: none, unlike the http node, so that the service does not receive the credentials or cookies of the caller."
+        },
+        {
+          "name": "num_instances",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of events for which the service is called in parallel."
+        },
+        {
+          "name": "timeout",
+          "type": "int",
+          "default": "60",
+          "doc": "Seconds allowed for one attempt: sending the request and reading the whole answer. With stream, the seconds allowed for the first piece of the answer and then between two pieces."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Retries after a connection failure, a timeout or a response with a status of retry_on; 0 does not retry. A stream that has begun is not retried."
+        },
+        {
+          "name": "retry_on",
+          "type": "list of int",
+          "default": "[429, 500, 502, 503, 504]",
+          "doc": "Statuses of a response that are retried, as far as max_retries allows. Connection failures and timeouts are retried whatever the list says."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "100",
+          "doc": "Milliseconds before the first retry; doubled at each retry, up to 10 s. A retried response with a Retry-After header (a 429, typically) is retried no sooner than it says, within the same 10 s."
+        },
+        {
+          "name": "circuit_breaker",
+          "type": "object",
+          "doc": "Stops calling a service that keeps failing: while the circuit is open, events get an error with status 503 without the service being called. A call counts as failed when the service cannot be reached, times out, or answers with a status of 500 or more after the retries; a 429 does not count. Left out: no circuit breaker.",
+          "fields": [
+            {
+              "name": "failure_threshold",
+              "type": "int",
+              "required": true,
+              "doc": "Consecutive failed calls after which the circuit opens; at least 1."
+            },
+            {
+              "name": "reset_timeout",
+              "type": "int",
+              "default": "30",
+              "doc": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period."
+            }
+          ]
+        }
+      ],
+      "operations": [
+        {
+          "name": "chat",
+          "doc": "Chat completion: the model answers the messages. The answer is the response document; its text is the content of the message of the first choice (choices[0].message.content).",
+          "path": "/chat/completions",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "messages"
+          ],
+          "streams": true,
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ],
+          "messages": "messages"
+        },
+        {
+          "name": "completion",
+          "doc": "Text completion: the model continues the prompt. The answer is the response document; its text is that of the first choice (choices[0].text).",
+          "path": "/completions",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "prompt"
+          ],
+          "streams": true,
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ]
+        },
+        {
+          "name": "embeddings",
+          "doc": "Gives one vector per input. The answer is the response document (one vector per input in data, in order); with output: tensor the result is the vectors as one tensor.",
+          "path": "/embeddings",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "input"
+          ],
+          "outputs": [
+            "response",
+            "tensor"
+          ]
+        },
+        {
+          "name": "image_generation",
+          "doc": "Generates a picture from the prompt. The answer is the response document, from which output_expr takes the picture: 'image(base64.decode(body.data[0].b64_json))'.",
+          "path": "/images/generations",
+          "encoding": "json",
+          "requires": [
+            "prompt"
+          ],
+          "outputs": [
+            "response"
+          ]
+        },
+        {
+          "name": "moderation",
+          "doc": "Sends the input to the moderation endpoint. The answer is the response document, which has no text.",
+          "path": "/moderations",
+          "encoding": "json",
+          "requires": [
+            "input"
+          ],
+          "outputs": [
+            "response"
+          ]
+        },
+        {
+          "name": "rerank",
+          "doc": "Sends a query and documents to the rerank endpoint of vLLM and KubeAI, which is not an operation of OpenAI. The answer is the response document, which has no text.",
+          "path": "/rerank",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "query",
+            "documents"
+          ],
+          "outputs": [
+            "response"
+          ]
+        },
+        {
+          "name": "responses",
+          "doc": "The Responses API: the model answers the input of the request, which messages gives (or one string). The answer is the response document; its text is the output_text parts of the message items of output, joined.",
+          "path": "/responses",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "input"
+          ],
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ],
+          "messages": "input"
+        },
+        {
+          "name": "speech",
+          "doc": "Speech synthesis: the answer is audio, and the result is its bytes with the content type of the response (audio/mpeg for MP3 unless response_format in params chooses another). It has no text.",
+          "path": "/audio/speech",
+          "encoding": "json",
+          "requires": [
+            "model",
+            "input",
+            "voice"
+          ],
+          "outputs": [
+            "response"
+          ]
+        },
+        {
+          "name": "transcription",
+          "doc": "Speech recognition: the audio in the field file is uploaded. The answer is the response document, or the text itself when response_format in params is text, srt or vtt; its text is the text field of the document, or that answer.",
+          "path": "/audio/transcriptions",
+          "encoding": "multipart",
+          "requires": [
+            "model",
+            "file"
+          ],
+          "outputs": [
+            "response",
+            "text"
+          ]
+        },
+        {
+          "name": "translation",
+          "doc": "Uploads the audio in the field file to the translations endpoint; the request, the answer and its text are as for transcription.",
+          "path": "/audio/translations",
+          "encoding": "multipart",
+          "requires": [
+            "model",
+            "file"
+          ],
+          "outputs": [
+            "response",
+            "text"
+          ]
+        }
+      ],
+      "calls_service": true,
+      "notes": [
+        "The request is built in layers, a later one replacing a field an earlier one set: input_expr; params, for the fields the request does not have yet; param_exprs; messages; model. Without input_expr the content of the event is sent only where an expression names it.",
+        "A field of the request set in two places is refused at start-up: model together with model in params or param_exprs; a name in both params and param_exprs; messages together with the field they give (messages for chat, input for responses) in params or param_exprs.",
+        "stream and stream_options cannot be set in params or param_exprs: the stream setting of the node asks for a stream. A request from input_expr that asks for one (\"stream\": true) fails with status 400.",
+        "An operation whose required fields are set nowhere is refused at start-up: model is set in model, the messages in messages, the other fields in params or param_exprs. With input_expr they are checked when the event arrives.",
+        "messages is refused on an operation that takes no messages; those that take them: chat, responses. For responses they are sent as the input of the request.",
+        "stream is refused on an operation the node does not read as a stream; those it does: chat, completion.",
+        "output: text is refused on an operation whose answer has no text (those that have: chat, completion, responses, transcription, translation), output: json on one whose text is not written by a model (those that are: chat, completion, responses), output: tensor on another operation than embeddings, and tensor_name without output: tensor.",
+        "With output: text or json, an answer without text (the model called tools, or the content was filtered) fails the event with status 502, and so does, with json, a text that holds no JSON. With output: tensor the node asks for the vectors as base64 (encoding_format) unless the request sets another format.",
+        "In the content of a message, whether it comes from messages, param_exprs or input_expr, a value is sent by its type: a string as a text part; an image, or bytes that are a JPEG or a PNG, as an image part with a data URL; an audio buffer, or bytes that are a WAV or an MP3 file, as an audio part; a list as its elements; a map as it is, a content part written by hand. Anything else (a number, a tensor, null, other bytes) fails the event with status 422. Elsewhere in a request an image, an audio buffer and bytes are base64 strings, and a tensor its JSON object.",
+        "An operation sent as a multipart form (transcription, translation) sends each field of the request as a part of the form: an audio buffer as a file audio.wav, bytes and images as a file named by what they are, a string, a number or a boolean as a text field, a list as the field repeated (name[]), a map as its JSON. file must be one audio file: an audio buffer or the bytes of an audio file.",
+        "No header of the original request is sent to the service unless forward_headers names it. The request carries, in increasing order of precedence: the forwarded headers, Content-Type, X-Event-Id with the ID of the event, Authorization from api_key, and the configured headers.",
+        "The result carries the headers of the response, and X-OpenAI-Model, X-OpenAI-Finish-Reason, X-OpenAI-Input-Tokens and X-OpenAI-Output-Tokens when the answer has them. An answer cut at max_tokens is not an error: test headers[\"x-openai-finish-reason\"].",
+        "An answer with a status of 400 or more (after the retries) becomes an error event carrying the status and the body of the service. A service that cannot be reached gives status 502, a timeout 504, an answer that is not what the operation or output asks for 502. A redirect to another scheme or host than base_url is not followed: status 502.",
+        "Error events from earlier nodes pass through without the service being called."
+      ]
+    },
+    "openinference": {
+      "doc": "Sends each event as the input tensors of a model to an Open Inference Protocol v2 server (Triton, KServe) and replaces its content with the response of the model.",
+      "fields": [
+        {
+          "name": "address",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "Address of the inference server, as host:port. With protocol rest, http:// is assumed when the address has no scheme."
+        },
+        {
+          "name": "model_name",
+          "type": "string",
+          "required": true,
+          "doc": "Name of the model to call."
+        },
+        {
+          "name": "model_version",
+          "type": "string",
+          "doc": "Version of the model to call."
+        },
+        {
+          "name": "params",
+          "type": "map of any",
+          "doc": "Parameters sent to the model with every request. A value is a string, a boolean or a number: whole numbers are sent as integers, fractional numbers as text (0.75 becomes \"0.75\"). Lists and maps are refused at start-up."
+        },
+        {
+          "name": "num_instances",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of events for which the model is called in parallel."
+        },
+        {
+          "name": "input_tensor_spec",
+          "type": "list of object",
+          "required": true,
+          "doc": "The input tensors of the model, in the order they are sent: at least one.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "doc": "Name of the tensor, as the model declares it. input_exprs and input_templates refer to an input by this name."
+            },
+            {
+              "name": "datatype",
+              "type": "string",
+              "required": true,
+              "doc": "Data type of the tensor, in the names of the protocol: BOOL, INT8, UINT8, INT16, UINT16, INT32, UINT32, INT64, UINT64, FP16, FP32, FP64 or BYTES."
+            },
+            {
+              "name": "shape",
+              "type": "list of int",
+              "required": true,
+              "doc": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged."
+            },
+            {
+              "name": "data_field",
+              "type": "string",
+              "doc": "Not used: the node accepts the key and ignores it."
+            }
+          ]
+        },
+        {
+          "name": "output_tensor_spec",
+          "type": "list of object",
+          "doc": "Optional, and not used to read the response: every output of the response is returned, whatever it lists. Graphs written for older releases set it; an entry that is given must have a datatype and a shape.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "doc": "Name of the tensor, as the model declares it. input_exprs and input_templates refer to an input by this name."
+            },
+            {
+              "name": "datatype",
+              "type": "string",
+              "required": true,
+              "doc": "Data type of the tensor, in the names of the protocol: BOOL, INT8, UINT8, INT16, UINT16, INT32, UINT32, INT64, UINT64, FP16, FP32, FP64 or BYTES."
+            },
+            {
+              "name": "shape",
+              "type": "list of int",
+              "required": true,
+              "doc": "Shape of the tensor. A shape without -1 is sent as configured when the data holds exactly that many elements; -1 dimensions are resolved from the data (all but the last become 1, so [-1, -1] gives [1, N]). Data that does not fit is sent with a flat [1, N] shape, and a warning is logged."
+            },
+            {
+              "name": "data_field",
+              "type": "string",
+              "doc": "Not used: the node accepts the key and ignores it."
+            }
+          ]
+        },
+        {
+          "name": "timeout",
+          "type": "int",
+          "default": "30",
+          "doc": "Seconds allowed for one attempt of the call."
+        },
+        {
+          "name": "protocol",
+          "type": "string",
+          "default": "grpc",
+          "values": [
+            "grpc",
+            "rest"
+          ],
+          "ignore_case": true,
+          "doc": "Protocol spoken with the server: grpc, or rest (JSON over HTTP)."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Retries after a transient failure; 0 does not retry. With grpc these are a server that is unavailable or overloaded and a timeout; with rest, a failed connection, a timeout and a response with a status of 500 or more."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "100",
+          "doc": "Milliseconds before the first retry; doubled at each retry, up to 5 s. A negative value is refused."
+        },
+        {
+          "name": "circuit_breaker",
+          "type": "object",
+          "doc": "Stops calling a server that keeps failing: while the circuit is open, events get an error with status 503 without the server being called. A call counts as failed when the server cannot be reached, times out, is overloaded or reports an internal error, after the retries. Left out: no circuit breaker.",
+          "fields": [
+            {
+              "name": "failure_threshold",
+              "type": "int",
+              "required": true,
+              "doc": "Consecutive failed calls after which the circuit opens; at least 1."
+            },
+            {
+              "name": "reset_timeout",
+              "type": "int",
+              "default": "30",
+              "doc": "Seconds the circuit stays open before one trial call is let through: its success closes the circuit, its failure keeps it open for another period."
+            }
+          ]
+        },
+        {
+          "name": "input_templates",
+          "type": "list of object",
+          "doc": "Go templates that produce the data of input tensors from the content of the incoming event, one entry per tensor. input_exprs is the alternative: an expression produces a value, not text.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "required": true,
+              "doc": "Name of the input tensor, as in input_tensor_spec."
+            },
+            {
+              "name": "template",
+              "type": "string",
+              "required": true,
+              "role": "template",
+              "doc": "Go template that produces a flat JSON array, or a single value, whose elements match the data type of the tensor; anything else is an error."
+            }
+          ]
+        },
+        {
+          "name": "output_template",
+          "type": "string",
+          "role": "template",
+          "excludes": [
+            "output_expr"
+          ],
+          "doc": "Go template applied to the JSON document of the response to produce the content of the resulting event. output_expr is the alternative."
+        },
+        {
+          "name": "input_exprs",
+          "type": "list of object",
+          "doc": "Expressions that produce the data of input tensors from the incoming event, one entry per tensor.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "required": true,
+              "doc": "Name of the input tensor: it must be one of input_tensor_spec, and have a single expression."
+            },
+            {
+              "name": "expr",
+              "type": "string",
+              "required": true,
+              "role": "expression",
+              "result": "body",
+              "doc": "Expression that produces the data of the tensor: a tensor (pixels(body), parts.features), bytes (the raw contents of the tensor), or a flat list of values or a single value. Any other result (an image, text where numbers are expected) makes the event an error event with status 422."
+            }
+          ]
+        },
+        {
+          "name": "output_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "excludes": [
+            "output_template"
+          ],
+          "doc": "Expression over the response that produces the content of the resulting event: body is the JSON document of the response; parts holds the named parts of the event, with the output tensors added by name."
+        }
+      ],
+      "calls_service": true,
+      "notes": [
+        "The content of the event is replaced by a JSON document of the response (model_name, model_version, id, and outputs with the name, datatype, shape and data of each), or by the result of output_expr or output_template. The ID and the origin of the event are kept.",
+        "The output tensors of the model are attached to the resulting event as named parts, named like the outputs, so that the output of one model is the input of the next when the names match.",
+        "An input tensor has a template or an expression, not both: an entry of input_exprs and an entry of input_templates cannot name the same input.",
+        "An input that has neither is taken from the event when the event carries a tensor for it: a named part with the name of the input, or the content of the event when that is a tensor (for the input of the same name, or for the only input of the model). The data type of that tensor must be the one configured for the input.",
+        "With no input_exprs, no input_templates and no tensor carried by the event, the content of the event is sent as the raw data of the first input tensor.",
+        "The ID of the event is sent as the id of the inference request. No header or query parameter of the original request is sent to the server.",
+        "With protocol grpc the connection is not encrypted (no TLS). With protocol rest the request is posted to /v2/models/<model_name>/infer under the address, and model_version is sent in the request document, not in the URL.",
+        "A failed call becomes an error event: status 502 when the server cannot be reached, 504 on a timeout, 429 when it is overloaded, 500 for an internal error, and the corresponding 4xx when the server refuses the request (invalid argument, model not found).",
+        "Error events from earlier nodes pass through without the model being called."
+      ]
+    },
+    "transform": {
+      "doc": "Rewrites the content, the headers and the named parts of each event with expressions, without calling a service.",
+      "fields": [
+        {
+          "name": "expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "doc": "Expression that produces the content of the resulting event from the incoming one. Left out: the content is passed on unchanged."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "role": "expression",
+          "result": "string",
+          "doc": "Map from header name to an expression: each value is an expression that produces the value of that header (a string or a number). The other headers of the event are kept."
+        },
+        {
+          "name": "parts",
+          "type": "map of string",
+          "role": "expression",
+          "result": "body",
+          "doc": "Map from part name to an expression: each value is an expression that produces a named part of the resulting event (an image, a tensor, or any other value later nodes should find in parts). The other named parts of the event are kept."
+        },
+        {
+          "name": "num_instances",
+          "type": "int",
+          "default": "1",
+          "doc": "Number of events transformed in parallel; 1 also keeps the events in order."
+        }
+      ],
+      "notes": [
+        "At least one of expr, headers and parts is required.",
+        "All the expressions of the node see the incoming event: an expression of headers or parts does not see the result of expr.",
+        "With expr left out, content that is an image, an audio buffer or a tensor is passed on as it is: a node that only sets headers or parts on a video frame does not encode it.",
+        "The resulting event keeps the ID, origin, status and query parameters of the incoming one.",
+        "An event on which an expression fails becomes an error event with status 422.",
+        "Error events from earlier nodes pass through untouched."
+      ]
+    },
+    "websocket": {
+      "doc": "Sends the content of each event as a message to a WebSocket service and emits each message received from the service as a new event.",
+      "fields": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "role": "address",
+          "doc": "URL of the WebSocket service to connect to."
+        },
+        {
+          "name": "msg_type",
+          "aliases": [
+            "msgType"
+          ],
+          "type": "int",
+          "required": true,
+          "values": [
+            "1",
+            "2"
+          ],
+          "doc": "Type of the messages the node sends: 1 for text, 2 for binary."
+        },
+        {
+          "name": "params",
+          "type": "map of string",
+          "doc": "Query parameters appended to the URL."
+        },
+        {
+          "name": "headers",
+          "type": "map of string",
+          "doc": "HTTP headers sent with the opening handshake."
+        },
+        {
+          "name": "input_template",
+          "type": "string",
+          "role": "template",
+          "excludes": [
+            "input_expr"
+          ],
+          "doc": "Go template applied to the content of the incoming event to produce the message to send. An event it fails on becomes an error event with status 500. input_expr is the alternative: an expression produces a value, not text."
+        },
+        {
+          "name": "output_template",
+          "type": "string",
+          "role": "template",
+          "excludes": [
+            "output_expr"
+          ],
+          "doc": "Go template applied to each received message to produce the content of the resulting event. A message it fails on becomes an error event with status 500. output_expr is the alternative."
+        },
+        {
+          "name": "input_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "excludes": [
+            "input_template"
+          ],
+          "doc": "Expression over the incoming event that produces the message to send. An event it fails on becomes an error event with status 422."
+        },
+        {
+          "name": "output_expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "excludes": [
+            "output_template"
+          ],
+          "doc": "Expression over a received message that produces the content of the resulting event. A message has no content type: body is the decoded JSON when the message is a JSON object or array. A message it fails on becomes an error event with status 422."
+        },
+        {
+          "name": "max_retries",
+          "type": "int",
+          "default": "0",
+          "doc": "Retries of a connection attempt that fails, both when the node first connects and when it reconnects after losing the connection; 0 makes one first attempt and never reconnects, a negative value retries without limit."
+        },
+        {
+          "name": "retry_backoff_ms",
+          "type": "int",
+          "default": "1000",
+          "doc": "Milliseconds before the first new connection attempt; doubled at each attempt, up to 30 s. A negative value is refused."
+        }
+      ],
+      "calls_service": true,
+      "notes": [
+        "The messages received from the service are new events, not continuations of the events sent: they do not keep the ID or the origin, and nothing pairs a message with the event that caused it. The service may answer an event several times or not at all.",
+        "An ensemble branch that contains a websocket node is joined by arrival order.",
+        "Every flow has a connection of its own, opened when the flow is built and closed when its input ends.",
+        "With neither input_expr nor input_template, the content of the event is sent as it is; with neither output_expr nor output_template, a received message is the content of the resulting event as it is.",
+        "Nothing of the original request is sent to the service: the handshake carries the configured headers and params only.",
+        "An event that cannot be sent becomes an error event with status 502: the write failed even after reconnecting, or the session is over. Replies the service owed on a lost connection are lost with it.",
+        "Error events from earlier nodes pass through without being sent."
+      ]
+    }
+  },
+  "node_types": {
+    "ensemble": {
+      "doc": "Sends the event to all its branches at once and merges their results into one event.",
+      "fields": [
+        {
+          "name": "merge_mode",
+          "type": "string",
+          "required": true,
+          "values": [
+            "concat",
+            "concat_template",
+            "expr"
+          ],
+          "ignore_case": true,
+          "doc": "How the results of the branches become one event: expr with an expression (the form for new graphs), concat_template with a Go template, concat by joining them."
+        },
+        {
+          "name": "expr",
+          "type": "string",
+          "role": "expression",
+          "result": "body",
+          "doc": "With merge_mode expr (required then): the merged content, from results, the bodies of the branches in branch order."
+        },
+        {
+          "name": "template",
+          "type": "string",
+          "role": "template",
+          "doc": "With merge_mode concat_template (required then): the template that writes the merged content from the results of the branches."
+        },
+        {
+          "name": "on_error",
+          "type": "string",
+          "default": "fail_fast",
+          "values": [
+            "fail_fast",
+            "partial"
+          ],
+          "doc": "What happens when a branch fails or gives no result: fail_fast fails the event with the error of the first failed branch; partial merges the branches that succeeded (a failed one is null in results) and fails only when none did."
+        },
+        {
+          "name": "join_timeout_ms",
+          "type": "int",
+          "default": "0",
+          "doc": "Milliseconds to wait for all the branch results of one event; the branches still missing then count as failed. 0 waits without limit."
+        },
+        {
+          "name": "max_pending",
+          "type": "int",
+          "default": "1024",
+          "doc": "The number of events that may wait for branch results; beyond it the oldest is resolved as if its join timeout had expired."
+        }
+      ],
+      "notes": [
+        "It must have at least two branches.",
+        "A branch may not contain a node that may drop events (a media node with an operation that drops), nor a queue that drops."
+      ]
+    },
+    "foreach": {
+      "doc": "Runs its nodes, one after the other, on every element of a list, the elements in parallel, and gathers the results into one event.",
+      "fields": [
+        {
+          "name": "items",
+          "type": "string",
+          "required": true,
+          "role": "expression",
+          "result": "list",
+          "doc": "The list to go over: a list of pictures (parts.crops) or of values (body.detections). The body runs once per element, with the element as the content of the event; the result is the list of the results, in order."
+        },
+        {
+          "name": "on_error",
+          "type": "string",
+          "default": "fail_fast",
+          "values": [
+            "fail_fast",
+            "partial"
+          ],
+          "doc": "What happens when an element fails: fail_fast fails the event with that error; partial puts null in the place of the failed elements, and fails the event only when every element failed."
+        },
+        {
+          "name": "max_items",
+          "type": "int",
+          "default": "1024",
+          "doc": "The largest number of elements of one event; an event with more is an error with status 422."
+        }
+      ],
+      "notes": [
+        "It must have at least one node.",
+        "Its body may not contain a websocket node, a node that may drop events, nor a queue that drops."
+      ]
+    },
+    "sequence": {
+      "doc": "Runs its nodes one after the other: the result of one is the input of the next.",
+      "fields": [],
+      "notes": [
+        "It must have at least one node."
+      ]
+    },
+    "service": {
+      "doc": "Does one thing with the event: calls a service, or converts the event in the graph itself. config.kind says which (see the nodes), config.spec holds its settings.",
+      "fields": []
+    },
+    "switch": {
+      "doc": "Sends the event to the first branch whose condition matches (when, or condition, on the branch node). A branch with neither is the default branch.",
+      "fields": [],
+      "notes": [
+        "It must have at least two branches, and at most one default branch.",
+        "The condition is written on the branch node itself, whatever its type: a service node, or a sequence of several.",
+        "An event that matches no branch, when there is no default branch, becomes an error with status 422.",
+        "The branches run independently: events may leave the switch in another order than they arrived."
+      ]
+    }
+  },
+  "expressions": {
+    "language": "CEL (https://cel.dev), with optional values, the two-variable comprehensions, and the strings, encoders, math, lists, sets and bindings extensions of cel-go.",
+    "variables": [
+      {
+        "name": "body",
+        "where": "an expression over an event",
+        "doc": "The content of the event, by its content type: decoded JSON; a string; a picture, audio or a tensor; bytes; null when empty. In output_expr it is the response of the service."
+      },
+      {
+        "name": "parts",
+        "where": "an expression over an event",
+        "doc": "The named parts of the event, by name (parts.image). They survive the call of a service, which replaces body."
+      },
+      {
+        "name": "headers",
+        "where": "an expression over an event",
+        "doc": "The headers of the event, names in lower case (headers[\"content-type\"]). In output_expr, those of the response."
+      },
+      {
+        "name": "fields",
+        "where": "an expression over an event",
+        "doc": "The query parameters of the event."
+      },
+      {
+        "name": "status",
+        "where": "an expression over an event",
+        "doc": "The status of the event; in output_expr, that of the response."
+      },
+      {
+        "name": "content_type",
+        "where": "an expression over an event",
+        "doc": "The content type of the event."
+      },
+      {
+        "name": "id",
+        "where": "an expression over an event; the merge expression of an ensemble",
+        "doc": "The ID of the event."
+      },
+      {
+        "name": "origin",
+        "where": "an expression over an event; the merge expression of an ensemble",
+        "doc": "The request the source received, as a map: id, method, url, path, headers (names in lower case), fields."
+      },
+      {
+        "name": "results",
+        "where": "the merge expression of an ensemble",
+        "doc": "The bodies of the branch results, in branch order; null for a branch that failed under on_error: partial. It takes the place of body and of the other variables of an event."
+      }
+    ],
+    "functions": [
+      {
+        "name": "merge",
+        "signature": "merge(map, map) -> map",
+        "doc": "The first map with the entries of the second added; the second wins."
+      },
+      {
+        "name": "with",
+        "signature": "with(value, path, new) -> value",
+        "doc": "The value with what is at the dotted path (\"a.b.0.c\") replaced by new."
+      },
+      {
+        "name": "without",
+        "signature": "without(map, list of keys) -> map",
+        "doc": "The map without the listed keys."
+      },
+      {
+        "name": "group_by",
+        "signature": "group_by(list, path) -> map",
+        "doc": "A map from the value at the dotted path to the list of the elements that have it."
+      },
+      {
+        "name": "sum",
+        "signature": "sum(list) -> number",
+        "doc": "The sum of a list of numbers."
+      },
+      {
+        "name": "avg",
+        "signature": "avg(list) -> double",
+        "doc": "The average of a list of numbers."
+      },
+      {
+        "name": "zip",
+        "signature": "zip(list, list) -> list of pairs",
+        "doc": "The list of the pairs [a[i], b[i]]; the two lists must have the same length."
+      },
+      {
+        "name": "cosine",
+        "signature": "cosine(list, list) -> double",
+        "doc": "The cosine similarity of two lists of numbers of the same length."
+      },
+      {
+        "name": "data_url",
+        "signature": "data_url(value) -> string; data_url(value, content_type) -> string",
+        "doc": "The data URL (\"data:<type>;base64,...\") of a picture, audio or bytes; the content type is the value's own unless one is given."
+      },
+      {
+        "name": "wav",
+        "signature": "wav(audio) -> bytes",
+        "doc": "The bytes of a WAV file with the samples of an audio buffer."
+      },
+      {
+        "name": "pixels",
+        "signature": "pixels(picture) -> tensor; pixels(picture, order) -> tensor",
+        "doc": "The pixels of a picture as a UINT8 tensor of shape [height, width, 3] in RGB order; order may be \"rgb\", \"bgr\" or \"gray\" (one channel)."
+      },
+      {
+        "name": "image",
+        "signature": "image(bytes) -> picture",
+        "doc": "The picture encoded in the bytes (JPEG or PNG), for one that arrives inside JSON: image(base64.decode(body.image_b64))."
+      },
+      {
+        "name": "audio",
+        "signature": "audio(bytes) -> audio",
+        "doc": "The audio buffer of a WAV file given as bytes."
+      },
+      {
+        "name": "bytes",
+        "signature": "bytes(picture | audio | tensor) -> bytes",
+        "doc": "The encoded picture, the PCM samples of an audio buffer, or the raw elements of a tensor. The standard conversion, extended to these values."
+      },
+      {
+        "name": "string",
+        "signature": "string(picture | audio | tensor) -> string",
+        "doc": "The same bytes as text. The standard conversion, extended to these values."
+      }
+    ],
+    "notes": [
+      "Every expression is compiled when the graph is validated: a syntax error, an unknown variable or an unknown function stops the graph from starting. The names of the fields inside body are known only when an event arrives: a wrong one fails that event with status 422.",
+      "The numbers of JSON are doubles. Comparing one with an integer works (body.count > 1); arithmetic does not mix (body.count + 1 is an error: write body.count + 1.0, or int(body.count) + 1). An index must be an integer: list[int(body.i)].",
+      "A missing field is an error, not an empty value. Test with has(body.field), or give a default with body.?field.orValue(0).",
+      "A picture has width, height and content_type; an audio buffer sample_rate, bit_depth, channels, frames and duration (seconds); a tensor name, datatype, shape and elements.",
+      "Where an expression gives the content of an event or of a request: a map, a list, a number or a boolean becomes JSON; a string becomes text; a picture, audio or a tensor alone stays what it is; a picture or audio inside a map or a list becomes a base64 string, and a tensor its JSON object.",
+      "An expression has a cost limit per event (1000000 by default; expressions.cost_limit at the top of the graph changes it): about one unit per operation and per element visited or copied."
+    ]
+  }
+}
