@@ -24,7 +24,7 @@ The language model that writes the graph is the user's coding agent. Service Gra
 | 3 | **A model catalog** (task, model, service), from which the descriptor of a service that does not exist yet is derived. A basic one comes with `describe-service`; the user can give their own | Implemented |
 | 4 | **A dry run** (`servicegraph --dry-run`): one input is run through the graph without its source, its sinks or its services; every node that calls a service is answered with a recorded file, and the trace shows what went through each node | Implemented |
 | 5 | **A catalog** (`assets/catalog.json` of the `build-service-graph` skill): every kind, setting, media operation and expression function, kept in step with the code by the instructions of `AGENTS.md` and by tests; and `--validate` that reports every error, with warnings, also as JSON | Implemented |
-| 6 | **An evaluation set**: scenarios with known good outcomes and cases held out, to measure whether a change to any of the above makes agents better or worse | Implemented: six scenarios, one run |
+| 6 | **An evaluation set**: scenarios with known good outcomes and cases held out, to measure whether a change to any of the above makes agents better or worse | Implemented: eleven scenarios, three runs with three models |
 
 The output is one graph file. The brief, the descriptors and the cases are kept next to it: they are the record of what was asked. Each case is one dry run of the graph, which runs without the models.
 
@@ -438,6 +438,8 @@ It is about 100 KB, more than an agent should read for one node: the skill tells
 - `TestSkills_CatalogDescribesTheCode` compares the kinds with the three registries, and every setting with the JSON tags of the configuration type of its kind, nested keys included, in both directions; the keys of a graph file, of a node, of a queue and of an entry of `outputs` with the types of `pkg/model`; the settings of `ensemble` and `foreach` with those of `pkg/streams/flow`.
 - A test in `pkg/nodes/media` compares the operations with the registry of the node (names, what each accepts, whether it drops events) and builds each with every parameter described; one in `pkg/nodes/openaiclient` compares the operations with the node's table (path, encoding, required fields, streaming); one in `pkg/expr` compares the functions with the `cel.Function` declarations of the package and the variables with its constants.
 
+Two things are generated from the catalog. **The designer** takes its lists from it (`web/src/catalog.js`, which imports the file): the kinds, the settings of each and their older spellings, the values a setting accepts, the operations of the `media` and `openai` nodes. Its rules (ranges, what is required, what excludes what) stay in its code. **The JSON Schema of a graph file**, for editors, is written from it by `scripts/graph-schema.mjs` (Node, no dependency) to `docs/site/schema/graph.schema.json`, published with the documentation site. For both, the catalog records what a list of names cannot say: `aliases` (the older spellings still read), `ignore_case` (values read in either case), and for an `openai` operation the values of `output` it accepts and the field its messages go in.
+
 They check names and structure. A default that changes, a value no longer accepted, a rule that is new: none of these fails a test, and is caught only by the agent, or the person, who changes the code and follows `AGENTS.md`. A parameter added to a media operation is not caught either: the parameters are decoded into structs declared inside functions, which a test outside the code cannot list.
 
 The descriptions were written from the code on 18 December 2026, by reading every plugin against the README. That reading turned up a dozen places where the README, the code and the designer disagreed; each was resolved (see [Tasks](#tasks), phase 4), and on each of them the README, the catalog and the code now agree, and the designer where it checks the setting.
@@ -729,10 +731,10 @@ What it does not control: isolation is by instruction (the prompt tells the agen
 
 | Item | Risk or question | How it is settled |
 |---|---|---|
-| Requests are not checked | A graph sends a service what it does not take, the dry run passes because the stand-in answers anyway, and the fault shows only against the service. | The trace shows every request; the skill has the agent compare each with the descriptor, and names the layout of a tensor as the trap the shape hides. The evaluation scores the requests on their own (section 11): none was wrong in the first run, on six scenarios. If later runs show otherwise, the stand-ins can be given the descriptors again, as an option. |
+| Requests are not checked | A graph sends a service what it does not take, the dry run passes because the stand-in answers anyway, and the fault shows only against the service. | The trace shows every request; the skill has the agent compare each with the descriptor, and names the layout of a tensor as the trap the shape hides. The evaluation scores the requests on their own (section 11): none was wrong in three runs, on up to eleven scenarios and three models. If later runs show otherwise, the stand-ins can be given the descriptors again, as an option. |
 | Documents no tool reads | A misspelled key in a brief, a descriptor or a catalog, or a file that does not exist, goes unnoticed. | Each skill has a step that reads its documents against the schema; the schemas are tested against what the skills show. A check of their own was considered and not kept (see [Decisions](#decisions-and-rejected-alternatives)). |
 | Cases are not rerun | The cases are command lines in a report: a graph changed later is not checked against them unless someone reruns each. | The report gives the commands. A runner of the cases of a brief is listed under phase 6. |
-| The evaluation set is too easy | Every check passed in the first run. A set on which everything passes says that nothing is badly broken, and cannot tell a better skill from a worse one. | Harder scenarios are listed under phase 6 (decoding the output of a pose model, retrieval with three services, an ensemble, a camera with audio), and more than one run per scenario, with other agents and smaller models. A scenario is best taken from a graph an agent got wrong. |
+| The evaluation set is too easy | Every check passed in the first run, and all but one scenario in the next two. A set on which almost everything passes says that nothing is badly broken, and cannot tell a better skill from a worse one. | Harder scenarios are listed under phase 6 (decoding the output of a pose model, retrieval with three services, an ensemble, a camera with audio), and more than one run per scenario, with other agents and smaller models. A scenario is best taken from a graph an agent got wrong. |
 | Wrong descriptor, or a stale answer | The dry run passes and the graph fails on the real service, because the descriptor or a recorded answer is not what the service does. | No tool compares a descriptor with its service. The agent runs the graph against the service before hand-over when it is reachable and the user agrees; the report states when it was not. A descriptor says which of its examples were recorded and which written by hand. |
 | Few recorded answers | Recording is a manual step, and for an Open Inference model a laborious one: descriptors keep hand-written examples or none. A node without an answer stops a dry run. | An answer written from the descriptor is allowed, named so that it shows, and reported as written: the run then proves that the graph handles an answer of that form. If the lack of recordings proves to be what lets wrong graphs through, recording becomes an option of the dry run. |
 | The hand-over between the skills | The agent building a graph does not load `describe-service` and writes the descriptors from memory; or only one skill is installed. | The graph skill names the other at the step where it is needed, says what to do when it is missing, and forbids writing a descriptor without it. Both are installed by default. It worked in the one run made; the evaluation measures it. |
@@ -756,10 +758,10 @@ Sizes: S up to two days, M up to a week, L more than a week.
 | 1 | Skills, formats and model catalog; distribution | M | Done, 18 December 2026 |
 | 2, 3 | Dry run: one input through the graph on recorded answers, the trace | L | Done, 18 December 2026 |
 | 4 | Catalog, and `--validate` for agents | M | Done, 18 December 2026 |
-| 5 | Evaluation set, and a first run | M | Done, 18 December 2026: six scenarios of the dozen planned, one run |
-| 6 | By demand | — | — |
+| 5 | Evaluation set, and a first run | M | Done, 18 December 2026 |
+| 6 | By demand: the evaluation completed, the designer's lists and the JSON Schema of a graph generated from the catalog | — | Those three done, 18 December 2026; the rest by demand |
 
-The phases of the design are done. What remains is by demand (phase 6), and the first of it is to make the evaluation set able to tell a better skill from a worse one: in its first run every check passed.
+The phases of the design are done, and of phase 6 the evaluation, the designer's lists and the JSON Schema. What remains is by demand. The evaluation has started to tell where the skills are weak (a frame number no document gave, found by two models), but on eleven scenarios a run still passes almost every check: harder scenarios are what would make it tell a better skill from a worse one.
 
 ## Tasks
 
@@ -855,7 +857,7 @@ Not changed: the websocket source declares `max_message_size` as a 64-bit intege
 
 ### Phase 5 — Evaluation
 
-Done on 18 December 2026, in part: the set has six scenarios of the dozen the design asks for, and was run once. The code and the scenarios are in `test/eval`.
+Done on 18 December 2026. The set started with six scenarios and one run; phase 6 brought it to eleven, run with two more models (below). The code and the scenarios are in `test/eval`.
 
 - [x] Scenarios: four with descriptors given (`dog-breeds` and `ticket-triage`, which restate examples on answers recorded from their services; `breed-per-crop` and `scene-labels`, variants whose services do not exist and whose answers are written), one with tasks alone (`voicemail-triage`), one with a gap (`line-crossing`). Thirteen cases are held out.
 - [x] Scorer (`eval.Score`) and the command `evalset` (`prepare`, `score`); the requests scored on their own; tests that every scenario is consistent, that its reference passes, and that the scorer tells a wrong result from a right one.
@@ -895,12 +897,43 @@ What the agents reported, and what was changed for it:
 
 ### Phase 6 — By demand
 
-- [ ] Evaluation: the scenarios the first set lacks (decoding the output of a pose model, retrieval with an embedding, a store and a chat model, an ensemble with a merge, audio from a camera with silence dropped, a second gap), several runs per scenario, other agents and smaller models, and agents run where the repository cannot be read.
+Done on 18 December 2026:
+
+- [x] **Evaluation.** Five scenarios added, for eleven in all: `fall-alert` (the output of a pose model decoded, letterboxed coordinates brought back to the frame, an alert only when someone lies down), `ask-documents` (an embedding model, a vector store and a chat model; the model not asked when nothing is found), `two-classifiers` (an ensemble and a vote in its merge), `door-speech` (audio from a camera, silence dropped: a case that must emit nothing, `dropped: true`), `short-summary` (a second gap: a loop of unknown length). Twenty held-out cases in all. Run with two more models; results below.
+- [x] **Designer lists generated from the catalog** (`web/src/catalog.js`): kinds, settings and their older spellings, values, operations. The two Go tests that read the lists out of `web/src/validate.js` are gone: the designer cannot hold a list the catalog does not, and the catalog is held to the code. New tests of the designer check how the lists are taken.
+- [x] **JSON Schema of the graph derived from the catalog, for editors** (`scripts/graph-schema.mjs` writes `docs/site/schema/graph.schema.json`, draft-07, published at `https://scc-digitalhub.github.io/digitalhub-servicegraph/schema/graph.schema.json`). Tests of the designer check that the file is what the catalog gives, that every graph of the repository (examples, tests, references of the scenarios) is valid against it, and that it refuses what the application refuses: an unknown setting, kind, node type, media operation or parameter; a required setting left out; a value of the wrong type or outside its closed set; a setting given to a sink that has none. A value written as `${VAR}` is accepted where a number or a boolean is expected, as it is replaced before the graph is read. What it does not check: expressions, which media operations may follow which, and the rules between parts of a graph (a node that may drop events in a graph that replies): `--validate` has the last word.
+
+**Runs 2 and 3.** 18 December 2026; the eleven scenarios each run once by a general-purpose subagent of Claude Code on `sonnet` (run 2) and on `haiku` (run 3), in folders prepared outside the repository, isolated by instruction; the skills as they were after phase 4.
+
+| Scenario | Run 2, sonnet | Run 3, haiku |
+|---|---|---|
+| `dog-breeds`, `breed-per-crop`, `scene-labels`, `two-classifiers`, `ask-documents`, `door-speech` | 8 of 8 each | 8 of 8 each |
+| `ticket-triage` | 7 of 7 | 7 of 7 |
+| `voicemail-triage` (tasks) | 9 of 9 | 9 of 9 |
+| `line-crossing`, `short-summary` (gaps) | 6 of 6 each | 6 of 6 each |
+| `fall-alert` | 5 of 8 | 7 of 8 |
+| All | 81 of 84 | 83 of 84 |
+
+**What the runs found.** Both models failed `fall-alert` on the same fact: the brief asks for the frame number, and no document said where it is. Sonnet took it from the event ID, which happened to end in the number in its own run and failed under the scorer, where IDs differ; Haiku left the field out. The number is in the header `X-Frame-Number`, read as `origin.headers["x-frame-number"]`, and only the README of the pose example used it. The catalog now says so for the MJPEG and RTSP sources, with the headers of an RTSP audio event. **Run 4** reran `fall-alert` with the corrected catalog on both models: 8 of 8 each. This is the first change to the skills that the evaluation found and then confirmed.
+
+Everything else passed, held-out cases and requests included, on the smallest model too. As in the first run, every agent added the cases its brief lacked, on answers it wrote, which is most of why the held-out cases pass. What the agents reported, and what was changed for it:
+
+- The settings and operations of the catalog are lists of objects with a `name`, which a first `jq` query missed: the skill now shows `jq '.nodes.media.operations[] | select(.name == "crop")'`.
+- The brief names services, `--answer` names nodes: the skill now says to give one `--answer` per node that calls the service, by the name of the node.
+- A case that must emit nothing (silence) is reported by the dry run as a failure: the skill now says that this is the expected outcome when the trace shows that no service was called. The dry run itself is unchanged.
+- The dry run printed "no answer named" for a node the input does not reach, which read like an error: it now says that an answer is needed only if the input reaches the node.
+- The index of the highest score had no recipe, and an agent found one of its own: the expressions reference now gives `lists.range(size(d)).sortBy(i, -d[i])[0]`.
+- The catalog said that `parts` in the `output_expr` of an `openinference` node holds the output tensors; it holds the parts of the event as well, as the expressions reference said: corrected.
+- Left as they are: no rule for undoing a letterbox in coordinates (every agent derived it, rightly); a planned service's answer to silence is unknown; the trace does not show the fields of a multipart request.
+
+What the runs do not say: each scenario was run once per model; "other agents" are Claude models through one harness, not other products; and isolation is still by instruction, the folders being outside the repository but readable.
+
+By demand:
+
+- [ ] Harder scenarios, from graphs an agent got wrong; several runs per scenario; agents of other products; agents run where the repository cannot be read.
 - [ ] One complete example graph per protocol inside the skills.
 - [ ] A model catalog generated from a DigitalHub project: its models and its running services, as entries.
-- [ ] Designer lists generated from the catalog.
-- [ ] JSON Schema of the graph derived from the catalog, for editors.
-- [ ] Descriptors given to the dry run as an option, so that its stand-ins check the requests again, if the evaluation shows that wrong requests get through.
+- [ ] Descriptors given to the dry run as an option, so that its stand-ins check the requests again, if the evaluation shows that wrong requests get through. (Three runs, none with a wrong request.)
 - [ ] A runner of the cases of a brief: one command for all its dry runs.
 - [ ] A status for an answer (an error of a service replayed), and a scripted session for a WebSocket stand-in, which answers every message with the same file.
 - [ ] MCP server over validate and dry run.

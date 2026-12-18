@@ -1810,6 +1810,28 @@ The flag may be given before or after the file. Warnings the application logs at
 docker run --rm -v "$PWD/deploy:/config:ro" ghcr.io/scc-digitalhub/digitalhub-servicegraph --validate /config/pipeline.yaml
 ```
 
+### In an editor
+
+A JSON Schema of the graph file is published with the documentation, at <https://scc-digitalhub.github.io/digitalhub-servicegraph/schema/graph.schema.json> (in the repository: [`docs/site/schema/graph.schema.json`](docs/site/schema/graph.schema.json)). An editor with a YAML language server (VS Code with the YAML extension, JetBrains IDEs, Neovim) then completes kinds and settings, shows what each does, and marks a setting that does not exist, a value outside its closed set or a required setting left out, as you type. Name the schema on the first line of a graph:
+
+```yaml
+# yaml-language-server: $schema=https://scc-digitalhub.github.io/digitalhub-servicegraph/schema/graph.schema.json
+input:
+  kind: "http"
+```
+
+or, in VS Code, for every graph of a folder (`.vscode/settings.json`):
+
+```json
+{
+  "yaml.schemas": {
+    "https://scc-digitalhub.github.io/digitalhub-servicegraph/schema/graph.schema.json": ["pipeline*.yaml", "**/graphs/*.yaml"]
+  }
+}
+```
+
+The schema is generated from the same catalog as the designer's lists, and describes the code of the repository at the time it was published. It checks the structure and the settings; expressions, the operations a media node may chain, and the rules between parts of the graph are checked by `--validate`, which has the last word.
+
 ## Operations
 
 ### Graceful shutdown
@@ -1936,11 +1958,11 @@ Service Graph includes a web-based visual designer for creating and configuring 
 - **Visual Graph Editor**: Design the flow on a canvas: nested sequences, ensembles, switches and foreach nodes, with the outputs and the error sink
 - **Component Configuration**: Dialogs for every source, sink and node kind, including expressions, retries, circuit breakers, queues and branch conditions
 - **YAML Import/Export**: Load existing configurations and export new ones
-- **Validation**: The start-up checks of the application (see [Validating a Configuration](#validating-a-configuration)), shown while you edit; expressions and templates are compiled only by the application
+- **Validation**: The start-up checks of the application (see [Validating a Configuration](#validating-a-configuration)), shown while you edit; expressions and templates are compiled only by the application. The kinds, their settings, the values a setting accepts and the operations of the `media` and `openai` nodes are taken from the [catalog](skills/build-service-graph/assets/catalog.json) the coding agents read, which tests keep in step with the code
 - **Support for All Components**:
   - Sources: HTTP, WebSocket, MJPEG, RTSP
   - Sinks: Stdout, File, Folder, Ignore, Webhook, WebSocket, MJPEG; the `outputs` list with enabled flags
-  - Service nodes: HTTP, WebSocket, OpenInference, Transform, Media
+  - Service nodes: HTTP, WebSocket, OpenInference, OpenAI, Transform, Media
   - Flow types: Sequence, Ensemble, Switch, Foreach
 
 ### Getting Started

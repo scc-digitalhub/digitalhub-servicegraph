@@ -1,0 +1,26 @@
+{
+  "result": {
+    "points": [
+      {
+        "id": 3,
+        "version": 0,
+        "score": 0.81,
+        "payload": {
+          "text": "The X200 drill comes with a warranty of 24 months from the date of purchase.",
+          "source": "x200-manual.pdf"
+        }
+      },
+      {
+        "id": 7,
+        "version": 0,
+        "score": 0.63,
+        "payload": {
+          "text": "Batteries are covered for 12 months.",
+          "source": "x200-manual.pdf"
+        }
+      }
+    ]
+  },
+  "status": "ok",
+  "time": 0.0008
+}

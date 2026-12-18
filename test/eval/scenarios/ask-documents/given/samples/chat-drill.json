@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-written-by-hand",
+  "object": "chat.completion",
+  "created": 1797587341,
+  "model": "gemma3",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The X200 drill has a warranty of 24 months from the date of purchase; its batteries are covered for 12 months."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 160,
+    "completion_tokens": 30,
+    "total_tokens": 190
+  }
+}

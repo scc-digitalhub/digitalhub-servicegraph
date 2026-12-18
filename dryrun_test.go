@@ -130,7 +130,7 @@ func TestDryRun_ReportsWhatFails(t *testing.T) {
 		t.Fatalf("expected the run not to pass, got %v\n%s", err, out.String())
 	}
 	for _, want := range []string{
-		`node "caption" calls http://localhost:11434/v1 model gemma3 (openai): no answer named (--answer caption=<file>)`,
+		`node "caption" calls http://localhost:11434/v1 model gemma3 (openai): no answer named (needed only if the input reaches it: --answer caption=<file>)`,
 		`dry run: FAILED at node "caption"`,
 		`failure: dry run: node "caption" calls a service, and no answer is named for it`,
 	} {

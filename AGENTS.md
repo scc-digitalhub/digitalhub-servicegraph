@@ -28,7 +28,12 @@ Checks before you hand over a change: `gofmt -l .` prints nothing, `go vet ./...
 
 Then set `updated` to the date of the change. A change that touches none of these needs no update.
 
-The same change usually concerns two other places that describe settings: the README section of the kind, and the designer's checks (`SPEC_FIELDS` and the `validate*` functions in `web/src/validate.js`, tested with `npm test` in `web/`). Keep the three in agreement with the code.
+Two things are generated from the catalog, and follow it with no work of yours beyond one command:
+
+- **The designer** (`web/`) takes its lists from it (`web/src/catalog.js`): the kinds, the settings of each, the values a setting accepts, the operations. Its other checks, in the `validate*` functions of `web/src/validate.js`, are rules written by hand: when a change alters such a rule (a range, what is required), change the function too. `npm test` in `web/` runs its tests.
+- **The JSON Schema of a graph file**, for editors (`docs/site/schema/graph.schema.json`, published on the documentation site). Regenerate it with `node scripts/graph-schema.mjs` after every change to the catalog; a test of the designer fails while it is not what the catalog gives, and another checks it against every graph of the repository.
+
+The README section of the kind describes settings too: keep it in agreement with the code.
 
 Tests fail when the two drift apart: `TestSkills_CatalogDescribesTheCode` (in [`skill_test.go`](skill_test.go): the kinds against the registries, and every setting against the JSON tags of its type, nested keys included), and `TestSkillCatalog*` in `pkg/nodes/media`, `pkg/nodes/openaiclient` and `pkg/expr` (the operations, the functions). They check names and structure, not what the descriptions say: a changed default or a new rule passes them. Read the code, not only the test output.
 
@@ -73,10 +78,11 @@ A setting:
 - `required`: only when validation refuses the graph without it.
 - `default`: the value used when the setting is left out, written as in YAML (`"30"`, `"POST"`, `"[500, 502, 503, 504]"`). Leave it out when there is none or when it is derived from other settings (say how in `doc`). Never guess one.
 - `role`: `address` (something outside the graph), `secret` (a credential), `expression` (CEL; then `result`: `body` when the value becomes the content of the event or of the request, or `bool`, `list`, `string`, `number`), `template` (a Go template). Left out for plain data.
-- `values`: only for a closed set the code enforces. `excludes`: only when validation refuses the two together.
+- `values`: only for a closed set the code enforces; with `ignore_case: true` when the code reads the value in either case (it lowercases or uppercases it). `excludes`: only when validation refuses the two together.
+- `aliases`: older names of the setting that the code still reads (`retry_backoff` for `retry_backoff_ms` of the RTSP source). The designer and the schema accept them.
 - `fields`: the keys of an object, or of the elements of a list of objects, written the same way.
 - `doc`: plain sentences for someone writing a graph, with units (seconds, milliseconds, bytes). Say what happens when a setting is left out if that matters for safety (for `forward_headers`: every header of the caller is forwarded). No Markdown.
 
-A media operation has `name`, `doc`, `accepts` (the kinds of value it takes, as the node names them without the article: `bytes`, `image`, `list of images`, `audio`, `tensor`, `WAV bytes`), `produces`, `drops` when it may emit nothing, and `params` written as settings. An operation of the `openai` node has `name`, `doc`, `path`, `encoding` (`json` or `multipart`), `requires` and `streams`, as its table has them.
+A media operation has `name`, `doc`, `accepts` (the kinds of value it takes, as the node names them without the article: `bytes`, `image`, `list of images`, `audio`, `tensor`, `WAV bytes`), `produces`, `drops` when it may emit nothing, and `params` written as settings. An operation of the `openai` node has `name`, `doc`, `path`, `encoding` (`json` or `multipart`), `requires`, `streams`, `outputs` (the values of the node's `output` setting it accepts) and `messages` (the field of the request the messages go in, for an operation that takes them), as its table and its validation have them.
 
 Keep the file as it is laid out: indented by two spaces, the kinds of each section in alphabetical order, the settings of a kind in the order of its configuration type. The skill tells agents to read one kind at a time (`jq '.nodes.http' assets/catalog.json`).

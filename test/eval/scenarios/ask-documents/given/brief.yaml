@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: ask-documents
+
+data:
+  media: json
+  source:
+    kind: http
+    spec:
+      port: 8080
+      process_timeout: 120
+  notes: >
+    One question per request, as {"question": "..."}. The graph replies to its
+    caller. The services run on the same machine as the graph.
+
+tasks:
+  - Find the three paragraphs of the manuals closest to the question.
+  - >
+    Answer the question with the chat model, from those paragraphs only, in
+    one or two sentences.
+  - >
+    Reply with a JSON document: answer, the answer; and sources, the texts of
+    the paragraphs used.
+  - >
+    When the store finds nothing, reply with answer "I do not know." and an
+    empty sources, without asking the chat model.
+
+services:
+  - services/embed.service.yaml
+  - services/store.service.yaml
+  - services/chat.service.yaml
+
+cases:
+  - name: drill-warranty
+    sample: {file: samples/question.json, content_type: application/json}
+    responses: {embed: drill, store: drill, chat: drill}
+    expect: >
+      body.answer.contains("24 months") && size(body.sources) == 2 &&
+      body.sources[0].startsWith("The X200 drill")

@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: short-summary
+
+data:
+  media: json
+  source:
+    kind: http
+    spec:
+      port: 8080
+      process_timeout: 120
+  notes: >
+    One document per request, as {"text": "..."}. The graph replies to its
+    caller. The model runs on the same machine as the graph.
+
+tasks:
+  - Summarize the document with the chat model.
+  - >
+    If the summary is longer than 30 words, summarize the summary again, and
+    repeat until it is 30 words or fewer.
+  - Reply with a JSON document with summary, the summary.
+
+services:
+  - services/chat.service.yaml
+
+cases:
+  - name: board-meeting
+    sample: {file: samples/document.json, content_type: application/json}
+    responses: {chat: summary}
+    expect: 'body.summary.startsWith("Sales grew 4%")'

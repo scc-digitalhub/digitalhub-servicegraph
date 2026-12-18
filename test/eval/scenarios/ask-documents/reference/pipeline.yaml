@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+    process_timeout: 120
+
+flow:
+  type: "sequence"
+  name: "ask-documents"
+  nodes:
+    - type: "service"
+      name: "keep-question"
+      config:
+        kind: "transform"
+        spec:
+          parts:
+            question: 'body.question'
+
+    - type: "service"
+      name: "embed"
+      config:
+        kind: "openai"
+        spec:
+          base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+          api_key: "${OLLAMA_API_KEY:-}"
+          operation: "embeddings"
+          model: "all-minilm"
+          param_exprs:
+            input: 'body.question'
+          output_expr: 'body.data[0].embedding'
+
+    - type: "service"
+      name: "retrieve"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${QDRANT_HOST:-localhost}:6333/collections/documents/points/query"
+          forward_headers: []
+          input_expr: '{"query": body, "limit": 3, "with_payload": true}'
+          output_expr: 'body.result.points.map(p, p.payload.text)'
+
+    - type: "switch"
+      name: "anything-found"
+      nodes:
+        - type: "sequence"
+          name: "answer-from-context"
+          when: 'size(body) > 0'
+          nodes:
+            - type: "service"
+              name: "keep-context"
+              config:
+                kind: "transform"
+                spec:
+                  parts:
+                    context: 'body'
+            - type: "service"
+              name: "answer"
+              config:
+                kind: "openai"
+                spec:
+                  base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                  api_key: "${OLLAMA_API_KEY:-}"
+                  model: "gemma3"
+                  timeout: 110
+                  params:
+                    temperature: 0
+                  messages:
+                    - role: "system"
+                      content: |
+                        Answer the question from the context only, in one or two sentences.
+                        If the context does not hold the answer, say that you do not know.
+                    - role: "user"
+                      content:
+                        - expr: '"Context:\n" + body.join("\n---\n")'
+                        - expr: '"Question: " + parts.question'
+                  output: "text"
+                  output_expr: '{"answer": body, "sources": parts.context}'
+        - type: "service"
+          name: "nothing-found"
+          config:
+            kind: "transform"
+            spec:
+              expr: '{"answer": "I do not know.", "sources": []}'

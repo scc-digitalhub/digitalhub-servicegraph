@@ -80,8 +80,8 @@ func TestScenarios_AreConsistent(t *testing.T) {
 				if c.Held {
 					held++
 				}
-				if strings.TrimSpace(c.Expect) == "" {
-					t.Errorf("case %s expects nothing", c.Name)
+				if (strings.TrimSpace(c.Expect) == "") == !c.Dropped {
+					t.Errorf("case %s must have an expectation, or be dropped, and not both", c.Name)
 				}
 			}
 			if scenario.Kind == Given && held == 0 {

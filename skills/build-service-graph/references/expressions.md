@@ -68,6 +68,8 @@ String methods: `startsWith`, `endsWith`, `contains`, `matches`. Extensions: str
 
 Service Graph adds `merge`, `with`, `without`, `group_by`, `sum`, `avg`, `zip`, `cosine`, `data_url`, `wav`, `pixels`, `image`, `audio`, and `bytes` and `string` of a picture, audio or a tensor. `assets/catalog.json` has each with its signature and what it returns (`jq '.expressions.functions' assets/catalog.json`): read it before using one. The two that every graph needs: `merge(a, b)` is map `a` with the entries of `b` (`b` wins), and `without(obj, ["key"])` is `obj` without those keys.
 
+The index of the highest of a list of numbers (the class of the best score): `lists.range(size(d)).sortBy(i, -d[i])[0]`; the highest itself: `math.greatest(d)`.
+
 There is no assignment and no loop with state. To change one field of every element, map and merge:
 
 ```yaml

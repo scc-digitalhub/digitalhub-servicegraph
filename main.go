@@ -403,7 +403,7 @@ func dryRun(graphPath string, params map[string]string, options dryRunOptions, o
 		return fmt.Errorf("%s: %w", graphPath, err)
 	}
 	for _, call := range calls {
-		answer := "no answer named (" + answerFlag + " " + call.Node + "=<file>)"
+		answer := "no answer named (needed only if the input reaches it: " + answerFlag + " " + call.Node + "=<file>)"
 		if call.Answer != "" {
 			answer = "answered with " + call.Answer
 		}

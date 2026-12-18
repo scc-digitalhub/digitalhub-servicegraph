@@ -285,7 +285,10 @@
           "doc": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s."
         }
       ],
-      "requires_output": true
+      "requires_output": true,
+      "notes": [
+        "Each event carries the number of its frame in the header X-Frame-Number, counted from 1 over every frame of the stream (those frame_interval skips included), and the address of the stream in X-Source-URL. Read them as origin.headers[\"x-frame-number\"]: the headers of the event itself are those of the last service that answered."
+      ]
     },
     "rtsp": {
       "doc": "Reads the video or the audio of an RTSP stream and emits each video frame (MJPEG, or H.264 in the media variant) as an event whose content is the JPEG picture, or the audio as events whose content is raw little-endian PCM (audio/pcm).",
@@ -345,12 +348,19 @@
         },
         {
           "name": "retry_backoff_ms",
+          "aliases": [
+            "retry_backoff"
+          ],
           "type": "int",
           "default": "1000",
           "doc": "Milliseconds before the first reconnection attempt; doubled at each attempt, up to 30 s. retry_backoff, its older name, is still read; setting both is an error."
         }
       ],
-      "requires_output": true
+      "requires_output": true,
+      "notes": [
+        "Each event carries the number of its frame in the header X-Frame-Number, counted from 1 over every frame of the stream (those frame_interval skips included), and the address of the stream in X-Source-URL. Read them as origin.headers[\"x-frame-number\"]: the headers of the event itself are those of the last service that answered. (video only)",
+        "An audio event carries its format in the headers X-Audio-Codec, X-Audio-Sample-Rate, X-Audio-Bit-Depth, X-Audio-Sample-Format (int), X-Audio-Channels and X-Audio-Byte-Order (little-endian), and the address of the stream in X-Source-URL."
+      ]
     },
     "websocket": {
       "doc": "Accepts WebSocket connections on the /ws path and emits each message as an event whose content is the message (text/plain for a text message, application/octet-stream for a binary one); without an output each result is sent back on the connection its message came from.",
@@ -572,6 +582,7 @@
             "PUT",
             "TRACE"
           ],
+          "ignore_case": true,
           "doc": "HTTP method of the request; upper or lower case."
         },
         {
@@ -968,6 +979,7 @@
                 "CHW",
                 "HWC"
               ],
+              "ignore_case": true,
               "doc": "Order of the dimensions of the tensor; with N the tensor must be a batch of one. Left out: NCHW for a tensor of four dimensions, CHW for one of three. Upper or lower case."
             },
             {
@@ -978,6 +990,7 @@
                 "rgb",
                 "bgr"
               ],
+              "ignore_case": true,
               "doc": "Order of the channels of a tensor of 3 channels. Upper or lower case."
             },
             {
@@ -1184,6 +1197,7 @@
                 "UINT8",
                 "INT16"
               ],
+              "ignore_case": true,
               "doc": "Data type of the tensor: FP32, FP16 or UINT8 for an image (UINT8 holds the pixel values as they are); FP32 (samples from -1 to 1) or INT16 for audio. Upper or lower case."
             },
             {
@@ -1196,6 +1210,7 @@
                 "CHW",
                 "HWC"
               ],
+              "ignore_case": true,
               "doc": "Order of the dimensions of an image tensor. With a layout that starts with N the tensor is a batch: of one image, or of the images of a list, which must have one size (resize them first). Upper or lower case. Images only: with audio the event fails."
             },
             {
@@ -1207,6 +1222,7 @@
                 "bgr",
                 "gray"
               ],
+              "ignore_case": true,
               "doc": "Order of the channels of an image tensor; gray gives one channel. Upper or lower case. Images only: with audio the event fails."
             },
             {
@@ -1474,104 +1490,145 @@
       "operations": [
         {
           "name": "chat",
-          "doc": "Chat completion: the model answers the messages. The answer is the response document; its text is the content of the message of the first choice (choices[0].message.content). Values of output: response, text, json.",
+          "doc": "Chat completion: the model answers the messages. The answer is the response document; its text is the content of the message of the first choice (choices[0].message.content).",
           "path": "/chat/completions",
           "encoding": "json",
           "requires": [
             "model",
             "messages"
           ],
-          "streams": true
+          "streams": true,
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ],
+          "messages": "messages"
         },
         {
           "name": "completion",
-          "doc": "Text completion: the model continues the prompt. The answer is the response document; its text is that of the first choice (choices[0].text). Values of output: response, text, json.",
+          "doc": "Text completion: the model continues the prompt. The answer is the response document; its text is that of the first choice (choices[0].text).",
           "path": "/completions",
           "encoding": "json",
           "requires": [
             "model",
             "prompt"
           ],
-          "streams": true
+          "streams": true,
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ]
         },
         {
           "name": "embeddings",
-          "doc": "Gives one vector per input. The answer is the response document (one vector per input in data, in order); with output: tensor the result is the vectors as one tensor. Values of output: response, tensor.",
+          "doc": "Gives one vector per input. The answer is the response document (one vector per input in data, in order); with output: tensor the result is the vectors as one tensor.",
           "path": "/embeddings",
           "encoding": "json",
           "requires": [
             "model",
             "input"
+          ],
+          "outputs": [
+            "response",
+            "tensor"
           ]
         },
         {
           "name": "image_generation",
-          "doc": "Generates a picture from the prompt. The answer is the response document, from which output_expr takes the picture: 'image(base64.decode(body.data[0].b64_json))'. Values of output: response.",
+          "doc": "Generates a picture from the prompt. The answer is the response document, from which output_expr takes the picture: 'image(base64.decode(body.data[0].b64_json))'.",
           "path": "/images/generations",
           "encoding": "json",
           "requires": [
             "prompt"
+          ],
+          "outputs": [
+            "response"
           ]
         },
         {
           "name": "moderation",
-          "doc": "Sends the input to the moderation endpoint. The answer is the response document, which has no text. Values of output: response.",
+          "doc": "Sends the input to the moderation endpoint. The answer is the response document, which has no text.",
           "path": "/moderations",
           "encoding": "json",
           "requires": [
             "input"
+          ],
+          "outputs": [
+            "response"
           ]
         },
         {
           "name": "rerank",
-          "doc": "Sends a query and documents to the rerank endpoint of vLLM and KubeAI, which is not an operation of OpenAI. The answer is the response document, which has no text. Values of output: response.",
+          "doc": "Sends a query and documents to the rerank endpoint of vLLM and KubeAI, which is not an operation of OpenAI. The answer is the response document, which has no text.",
           "path": "/rerank",
           "encoding": "json",
           "requires": [
             "model",
             "query",
             "documents"
+          ],
+          "outputs": [
+            "response"
           ]
         },
         {
           "name": "responses",
-          "doc": "The Responses API: the model answers the input of the request, which messages gives (or one string). The answer is the response document; its text is the output_text parts of the message items of output, joined. Values of output: response, text, json.",
+          "doc": "The Responses API: the model answers the input of the request, which messages gives (or one string). The answer is the response document; its text is the output_text parts of the message items of output, joined.",
           "path": "/responses",
           "encoding": "json",
           "requires": [
             "model",
             "input"
-          ]
+          ],
+          "outputs": [
+            "response",
+            "text",
+            "json"
+          ],
+          "messages": "input"
         },
         {
           "name": "speech",
-          "doc": "Speech synthesis: the answer is audio, and the result is its bytes with the content type of the response (audio/mpeg for MP3 unless response_format in params chooses another). It has no text. Values of output: response.",
+          "doc": "Speech synthesis: the answer is audio, and the result is its bytes with the content type of the response (audio/mpeg for MP3 unless response_format in params chooses another). It has no text.",
           "path": "/audio/speech",
           "encoding": "json",
           "requires": [
             "model",
             "input",
             "voice"
+          ],
+          "outputs": [
+            "response"
           ]
         },
         {
           "name": "transcription",
-          "doc": "Speech recognition: the audio in the field file is uploaded. The answer is the response document, or the text itself when response_format in params is text, srt or vtt; its text is the text field of the document, or that answer. Values of output: response, text.",
+          "doc": "Speech recognition: the audio in the field file is uploaded. The answer is the response document, or the text itself when response_format in params is text, srt or vtt; its text is the text field of the document, or that answer.",
           "path": "/audio/transcriptions",
           "encoding": "multipart",
           "requires": [
             "model",
             "file"
+          ],
+          "outputs": [
+            "response",
+            "text"
           ]
         },
         {
           "name": "translation",
-          "doc": "Uploads the audio in the field file to the translations endpoint; the request, the answer and its text are as for transcription. Values of output: response, text.",
+          "doc": "Uploads the audio in the field file to the translations endpoint; the request, the answer and its text are as for transcription.",
           "path": "/audio/translations",
           "encoding": "multipart",
           "requires": [
             "model",
             "file"
+          ],
+          "outputs": [
+            "response",
+            "text"
           ]
         }
       ],
@@ -1698,6 +1755,7 @@
             "grpc",
             "rest"
           ],
+          "ignore_case": true,
           "doc": "Protocol spoken with the server: grpc, or rest (JSON over HTTP)."
         },
         {
@@ -1789,7 +1847,7 @@
           "excludes": [
             "output_template"
           ],
-          "doc": "Expression over the response that produces the content of the resulting event: body is the JSON document of the response, parts holds the output tensors by name."
+          "doc": "Expression over the response that produces the content of the resulting event: body is the JSON document of the response; parts holds the named parts of the event, with the output tensors added by name."
         }
       ],
       "calls_service": true,
@@ -1857,6 +1915,9 @@
         },
         {
           "name": "msg_type",
+          "aliases": [
+            "msgType"
+          ],
           "type": "int",
           "required": true,
           "values": [
@@ -1951,6 +2012,7 @@
             "concat_template",
             "expr"
           ],
+          "ignore_case": true,
           "doc": "How the results of the branches become one event: expr with an expression (the form for new graphs), concat_template with a Go template, concat by joining them."
         },
         {

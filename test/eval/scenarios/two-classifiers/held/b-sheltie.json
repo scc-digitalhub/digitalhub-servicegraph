@@ -1,0 +1,12 @@
+{
+  "predictions": [
+    {
+      "class": "shetland_sheepdog",
+      "confidence": 0.66
+    },
+    {
+      "class": "collie",
+      "confidence": 0.21
+    }
+  ]
+}

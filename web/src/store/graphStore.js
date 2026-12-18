@@ -4,19 +4,10 @@
 
 import { create } from 'zustand'
 
-// Available types based on the Go registries
-export const NODE_KINDS       = ['http', 'websocket', 'openinference', 'openai', 'transform', 'media']
-export const SOURCE_KINDS     = ['http', 'websocket', 'mjpeg', 'rtsp']
-export const SINK_KINDS       = ['stdout', 'file', 'folder', 'ignore', 'webhook', 'websocket', 'mjpeg']
-export const ERROR_SINK_KINDS = ['errorlog', 'stdout', 'file', 'folder', 'ignore', 'webhook', 'websocket']
-export const NODE_TYPES       = ['sequence', 'ensemble', 'switch', 'foreach', 'service']
-
-// Node types that hold child nodes
-export const CONTAINER_TYPES  = ['sequence', 'ensemble', 'switch', 'foreach']
-
-// Sources that only produce a stream: they have no request/reply mode, so the
-// graph needs an `output` or `outputs` section.
-export const STREAM_ONLY_SOURCES = ['mjpeg', 'rtsp']
+// The kinds and types, from the catalog of the skill (see catalog.js).
+export {
+  NODE_KINDS, SOURCE_KINDS, SINK_KINDS, ERROR_SINK_KINDS, NODE_TYPES, CONTAINER_TYPES, STREAM_ONLY_SOURCES,
+} from '../catalog'
 
 export const SOURCE_DESCRIPTIONS = {
   http:      'HTTP server endpoint',

@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference graph of the scenario: one graph that passes every case, the
+# held-out ones included. It is not given to the agent.
+
+input:
+  kind: "http"
+  spec:
+    port: 8080
+
+flow:
+  type: "ensemble"
+  name: "vote"
+  config:
+    spec:
+      merge_mode: "expr"
+      expr: |
+        cel.bind(a, results[0].label,
+        cel.bind(b, size(results[1].predictions) > 0 ? results[1].predictions[0]["class"] : "none",
+        {
+          "label": a == b ? a : "uncertain",
+          "score": a == b ? (results[0].score + results[1].predictions[0].confidence) / 2.0 : 0.0,
+          "votes": {"a": a, "b": b}
+        }))
+  nodes:
+    - type: "service"
+      name: "classifier-a"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${CLASSIFIER_A_HOST:-localhost}:8101/classify"
+          forward_headers: []
+    - type: "service"
+      name: "classifier-b"
+      config:
+        kind: "http"
+        spec:
+          url: "http://${CLASSIFIER_B_HOST:-localhost}:8102/predict"
+          forward_headers: []
+          input_expr: '{"image_b64": body}'

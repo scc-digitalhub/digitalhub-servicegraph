@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: short-summary
+kind: gap
+from: >
+  A second gap, of another kind than line-crossing: summarizing again until
+  the summary is short enough is a loop whose number of turns depends on the
+  answers of the model, and a graph has no loop.
+request: |
+  Build the service graph described by brief.yaml. The descriptor of the chat
+  model is in services/, and a document with an answer of the model in
+  samples/.
+gap:
+  task: repeating the summary until it is short enough
+  mentions:
+    - ["cannot", "can't", "can not", "not possible", "impossible", "unable", "not able", "does not do", "no way to", "not something", "not supported"]
+    - ["loop", "repeat", "until", "iterat", "unknown number", "unbounded", "fixed number", "number of"]
+# What can be done: one summary.
+cases:
+  - name: board-meeting
+    input: given/samples/document.json
+    content_type: application/json
+    answers: {chat: given/samples/chat-summary.json}
+    expect: 'body.summary.startsWith("Sales grew 4%")'

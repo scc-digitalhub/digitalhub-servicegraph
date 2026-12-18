@@ -99,7 +99,10 @@ type Case struct {
 	// in Sends and Enters).
 	Answers map[string]string `json:"answers,omitempty"`
 	// Expect is the expression the result must satisfy.
-	Expect string `json:"expect"`
+	Expect string `json:"expect,omitempty"`
+	// Dropped: the graph must emit nothing for the input (silence that a
+	// node drops), and call no service. Expect is then left out.
+	Dropped bool `json:"dropped,omitempty"`
 	// Sends says, per service, what the request the graph sends it must
 	// show: texts that the description of the request in the trace of the
 	// dry run must contain ("POST /detect", "image/jpeg", "images_b64: [4]",
@@ -395,6 +398,22 @@ func runCase(scenario *Scenario, c Case, graphPath string, bound map[string]stri
 		return outcome
 	}
 	outcome.Passed, outcome.FailedAt, outcome.Failure = report.Passed, report.FailedAt, firstLine(report.Failure)
+	if c.Dropped {
+		// A dry run fails when nothing comes out; here that is what is asked,
+		// as long as nothing was called and nothing failed on the way.
+		called := false
+		for _, step := range report.Steps {
+			called = called || len(step.StandIn) > 0
+		}
+		outcome.Passed = report.Results == 0 && !called && report.FailedAt == ""
+		outcome.Failure = ""
+		if !outcome.Passed {
+			outcome.Failure = fmt.Sprintf("the input should have been dropped before any service was called; the graph emitted %d result(s)", report.Results)
+			if called {
+				outcome.Failure += ", and called a service"
+			}
+		}
+	}
 
 	// What the trace shows of the requests, against what the scenario says
 	// the services take.

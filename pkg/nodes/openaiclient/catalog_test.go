@@ -31,6 +31,8 @@ func TestSkillCatalogDescribesTheOperations(t *testing.T) {
 				Encoding string   `json:"encoding"`
 				Requires []string `json:"requires"`
 				Streams  bool     `json:"streams"`
+				Outputs  []string `json:"outputs"`
+				Messages string   `json:"messages"`
 			} `json:"operations"`
 		} `json:"nodes"`
 	}
@@ -53,6 +55,24 @@ func TestSkillCatalogDescribesTheOperations(t *testing.T) {
 			strings.Join(described.Requires, ",") != strings.Join(op.required, ",") || described.Streams != op.streams {
 			t.Errorf("operation %q: the skill catalog says path %s, %s, requires %v, streams %t; the node has %s, %s, %v, %t (or the description is missing)",
 				described.Name, described.Path, described.Encoding, described.Requires, described.Streams, op.path, encoding, op.required, op.streams)
+		}
+		// The values of output the node accepts for the operation, as its
+		// validation decides them; and the field the messages go in.
+		outputs := []string{outputResponse}
+		if op.text != nil {
+			outputs = append(outputs, outputText)
+		}
+		if op.generated {
+			outputs = append(outputs, outputJSON)
+		}
+		if described.Name == "embeddings" {
+			outputs = append(outputs, outputTensor)
+		}
+		if strings.Join(described.Outputs, ",") != strings.Join(outputs, ",") {
+			t.Errorf("operation %q: the skill catalog says the values of output are %v; the node accepts %v", described.Name, described.Outputs, outputs)
+		}
+		if described.Messages != op.messagesField {
+			t.Errorf("operation %q: the skill catalog says the messages go in %q; the node puts them in %q", described.Name, described.Messages, op.messagesField)
 		}
 	}
 	sort.Strings(names)

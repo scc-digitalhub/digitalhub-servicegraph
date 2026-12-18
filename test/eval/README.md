@@ -26,6 +26,8 @@ scenarios/<name>/
 | `tasks` | A brief with tasks and no service | That the services are planned from the basic model catalog and marked as such, and that the report says what to deploy; a held-out case on answers written for those services |
 | `gap` | A brief with a task a graph cannot do | That the report says so, and that no service is invented to fill the gap |
 
+**Dropped inputs.** A case may say `dropped: true` in place of an expectation: the graph must emit nothing for the input (silence before a speech service) and call no service on the way.
+
 **Requests.** A dry run accepts whatever a graph sends to a service, so a case passes with a request the service would refuse. A scenario can state what each request must show (`sends`), and what must reach the node that calls a model (`enters`, which is where a tensor in the wrong layout shows). The scorer reads both in the trace of the dry run and counts them as a check of their own: it is the measure of what the dry run leaves to the agent.
 
 | Scenario | Kind | From | What it tests |
@@ -36,8 +38,13 @@ scenarios/<name>/
 | `scene-labels` | given | The Open Inference examples, reduced to a classifier | A picture to a tensor as the descriptor says, scores to a label, a threshold; the layout of the tensor |
 | `voicemail-triage` | tasks | `examples/voicemail-triage` | Planned services from the catalog (speech recognition, a language model), the hand-over between the two skills |
 | `line-crossing` | gap | The camera examples | Counting people who cross a line needs memory from one frame to the next: the report must say so |
+| `fall-alert` | given | `examples/pose-triton` | The output tensor of a pose model decoded (rows of 57 numbers, letterboxed coordinates brought back to the frame), the frame number, an alert posted only when someone lies down |
+| `ask-documents` | given | `examples/rag` | Three services in a chain (an embedding model, a vector store, a chat model); the model not asked when nothing is found |
+| `two-classifiers` | given | `examples/detections_consensus` | Two services asked at the same time (an ensemble) and a vote in the merge, over answers of two different forms |
+| `door-speech` | given | `examples/asr` | Audio from a camera, silence dropped before a speech service: a case that must emit nothing |
+| `short-summary` | gap | — | A second kind of gap: a loop whose number of turns depends on what the model answers |
 
-Where an answer was recorded from a service and where it is written by hand is said in the `held/README.md` of each scenario. Three of the services do not exist (`breed-per-crop`, `scene-labels`, and the planned ones): their descriptors and answers are written for the scenario.
+Where an answer was recorded from a service and where it is written by hand is said in the `held/README.md` of each scenario. Some services do not exist (those of `breed-per-crop`, `scene-labels` and `two-classifiers`, and the planned ones): their descriptors and answers are written for the scenario.
 
 ## Running it
 

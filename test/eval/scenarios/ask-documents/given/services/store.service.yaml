@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: store
+description: Qdrant, a vector store, holding the paragraphs of the product manuals.
+protocol: http
+endpoint:
+  url: "http://localhost:6333/collections/documents/points/query"
+  method: POST
+request:
+  content_type: application/json
+  body: json
+  schema:
+    type: object
+    required: [query]
+    properties:
+      query: {type: array, items: {type: number}}
+      limit: {type: integer}
+      with_payload: {type: boolean}
+  notes: >
+    query is the vector of the question (384 numbers). limit is the number of
+    paragraphs to return (10 when left out). with_payload: true returns the
+    text of each paragraph; without it only the ids come back.
+response:
+  content_type: application/json
+  body: json
+  notes: >
+    result.points: the paragraphs found, best first, each with id, score and
+    payload {text, source}. An empty list when nothing is close enough.
+examples:
+  - name: drill
+    response: ../samples/store-drill.json
