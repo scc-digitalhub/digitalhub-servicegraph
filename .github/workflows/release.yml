@@ -11,8 +11,9 @@
 #   GitHub release as a draft, attach the archives with their checksums, and
 #   only then publish it (scripts/install.sh downloads the archives of the
 #   latest release: a published release without them would make it fail).
-# The notes are generated; to write them, create the release as a draft
-# before pushing the tag. Do not publish it by hand: the workflow does.
+# The notes of the release are docs/release-notes/<tag>.md when the tagged
+# commit has it, otherwise generated from the pull requests. Do not publish
+# the release by hand: the workflow does.
 name: Release – images & binaries
 
 on:
@@ -132,9 +133,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            prerelease=""
-            case "$TAG" in *[_-]*) prerelease="--prerelease" ;; esac
-            gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" $prerelease --repo "$GITHUB_REPOSITORY"
+            options=(--draft --verify-tag --title "$TAG" --repo "$GITHUB_REPOSITORY")
+            case "$TAG" in *[_-]*) options+=(--prerelease) ;; esac
+            if [ -f "docs/release-notes/$TAG.md" ]; then
+              options+=(--notes-file "docs/release-notes/$TAG.md")
+            else
+              options+=(--generate-notes)
+            fi
+            gh release create "$TAG" "${options[@]}"
           fi
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
