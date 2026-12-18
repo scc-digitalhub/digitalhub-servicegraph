@@ -2,10 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Build and publish the multi-arch Docker images to ghcr.io on every release:
-# the default image, and the media variant (H.264 and libjpeg-turbo, tagged
-# with the suffix "-media").
-name: Release – build & publish image
+# On every release:
+# - build and publish the multi-arch Docker images to ghcr.io: the default
+#   image, and the media variant (H.264 and libjpeg-turbo, tagged with the
+#   suffix "-media");
+# - build the servicegraph binary for Linux, macOS and Windows and attach the
+#   archives, with their checksums, to the GitHub release (scripts/install.sh
+#   downloads them from there).
+name: Release – images & binaries
 
 on:
   release:
@@ -59,6 +63,8 @@ jobs:
           # Layer cache backed by the GitHub Actions cache
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ github.event.release.tag_name }}
           tags: |
             ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}
             ${{ env.IMAGE_NAME }}:latest
@@ -76,6 +82,8 @@ jobs:
           push: true
           cache-from: type=gha,scope=media
           cache-to: type=gha,mode=max,scope=media
+          build-args: |
+            VERSION=${{ github.event.release.tag_name }}
           tags: |
             ${{ env.IMAGE_NAME }}:${{ github.event.release.tag_name }}-media
             ${{ env.IMAGE_NAME }}:latest-media
@@ -86,3 +94,33 @@ jobs:
         run: |
           echo "Image digest ${{ steps.build-and-push.outputs.digest }}"
           echo "Media image digest ${{ steps.build-and-push-media.outputs.digest }}"
+
+  # The default binary for every platform (pure Go: cross-compiled on one
+  # runner), attached to the release. The media variant needs C libraries of
+  # the target platform and is distributed as an image only.
+  binaries:
+    name: Build & upload binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # required to attach files to the release
+    env:
+      # Passed through the environment, not written into the scripts: a tag
+      # name is text chosen by whoever creates the release.
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build the archives
+        run: make dist VERSION="$TAG"
+
+      # --clobber: running the workflow again for a release replaces its files.
+      - name: Attach the archives to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

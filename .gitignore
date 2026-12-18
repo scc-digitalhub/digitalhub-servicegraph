@@ -44,3 +44,6 @@ output/
 # Documentation site: build output and tools (make docs-build, make docs-serve)
 /site/
 /.venv-docs/
+
+# Release archives (make dist)
+/dist/

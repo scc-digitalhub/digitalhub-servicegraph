@@ -17,6 +17,60 @@ The core architecture revolves around:
 - **Flows**: Processing pipelines composed of nodes that transform, filter, aggregate, or route data
 - **Sinks**: Output destinations that handle processed data (e.g., files, webhooks, WebSocket clients)
 
+## Installation
+
+Service Graph is one binary, `servicegraph`, with no dependencies. Install it with one command on Linux or macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/scc-digitalhub/digitalhub-servicegraph/main/scripts/install.sh | sh
+```
+
+The [script](scripts/install.sh) downloads the archive of your platform from the [latest release](https://github.com/scc-digitalhub/digitalhub-servicegraph/releases/latest), checks it against the checksums published with the release, and puts the binary in `/usr/local/bin` when you can write there, otherwise in `~/.local/bin`. It does not use `sudo`. Then:
+
+```bash
+servicegraph --version
+```
+
+```text
+servicegraph <version> (jpeg_codec=go h264=false)
+```
+
+Binaries are attached to the releases after 0.2.0; for 0.2.0 itself use the container image or build from source.
+
+Settings of the script, as environment variables given to `sh`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `SERVICEGRAPH_VERSION` | The release to install: its tag, as on the [releases page](https://github.com/scc-digitalhub/digitalhub-servicegraph/releases) | The latest |
+| `SERVICEGRAPH_INSTALL_DIR` | The folder the binary goes in | `/usr/local/bin` if writable, else `~/.local/bin` |
+| `SERVICEGRAPH_BASE_URL` | Where the archives and `checksums.txt` are, in place of the GitHub release: a mirror inside a network without access to GitHub | — |
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/scc-digitalhub/digitalhub-servicegraph/main/scripts/install.sh \
+  | SERVICEGRAPH_VERSION=<version> SERVICEGRAPH_INSTALL_DIR="$HOME/bin" sh
+```
+
+**By hand.** Each release has one archive per platform, holding the binary, and a `checksums.txt` (SHA-256):
+
+| Platform | Archive |
+|---|---|
+| Linux, x86-64 / ARM64 | `servicegraph_linux_amd64.tar.gz`, `servicegraph_linux_arm64.tar.gz` |
+| macOS, Intel / Apple Silicon | `servicegraph_darwin_amd64.tar.gz`, `servicegraph_darwin_arm64.tar.gz` |
+| Windows, x86-64 / ARM64 | `servicegraph_windows_amd64.zip`, `servicegraph_windows_arm64.zip` |
+
+The names do not carry the version, so `https://github.com/scc-digitalhub/digitalhub-servicegraph/releases/latest/download/<archive>` is always the latest, and `.../releases/download/<version>/<archive>` a given release. On Windows, download the `.zip`, unpack it, and put `servicegraph.exe` in a folder of your `PATH`. A binary downloaded with a browser on macOS is quarantined: clear the mark with `xattr -d com.apple.quarantine servicegraph` (one fetched by the script, with `curl`, is not).
+
+**As a container image.** `ghcr.io/scc-digitalhub/digitalhub-servicegraph:<version>` (and `latest`) for `linux/amd64` and `linux/arm64`; the binary is the entry point, so the arguments are those of `servicegraph`:
+
+```bash
+docker run --rm -p 8080:8080 -v "$PWD/pipeline.yaml:/app/pipeline.yaml:ro" \
+  ghcr.io/scc-digitalhub/digitalhub-servicegraph /app/pipeline.yaml
+```
+
+**From source**, with Go 1.26 or later: `make build` (or `go build -o servicegraph .`) in a clone of the repository; `make dist` builds the archives of every platform into `dist/`.
+
+These are all the default build. The media variant, for H.264 cameras and faster JPEG handling, needs C libraries and comes as the image tagged `<version>-media`, or built from source: see [Build Variants](#build-variants).
+
 ## Build Variants
 
 Service Graph is built in two variants. They run the same graphs; they differ in two things that need C libraries.
@@ -31,10 +85,10 @@ Service Graph is built in two variants. They run the same graphs; they differ in
 
 **When the media variant matters.** For H.264 cameras, always: the default variant cannot read them. For JPEG, when a graph encodes or decodes many large frames: on a 1080p frame libjpeg-turbo encodes in about 2.4 ms against 14 ms, and decodes in 1.6 ms against 9 ms (one core, arm64). A graph that sends one 1080p stream at 30 frames per second to a service as JPEG keeps a core busy in the default variant. A graph that sends its frames to a model as tensors does not encode them at all and gains nothing from it (see [Images, audio and tensors](#images-audio-and-tensors)).
 
-The two tags are independent: build with only `openh264` or only `libjpegturbo` to get one of the two. The pictures the two JPEG implementations produce are not byte for byte the same, but differ by about one level out of 255 per pixel value on average. On start-up the application logs what it was built with:
+The two tags are independent: build with only `openh264` or only `libjpegturbo` to get one of the two. The pictures the two JPEG implementations produce are not byte for byte the same, but differ by about one level out of 255 per pixel value on average. On start-up the application logs its version and what it was built with (`servicegraph --version` prints the same):
 
 ```
-level=INFO msg="Service Graph starting" jpeg_codec=libjpeg-turbo h264=true
+level=INFO msg="Service Graph starting" version=<version> jpeg_codec=libjpeg-turbo h264=true
 ```
 
 **Building the media variant.** It needs a C compiler and the two libraries with their headers:
@@ -357,7 +411,7 @@ output:
 ```
 
 ### Errorlog Sink
-Captures error events produced by the pipeline and writes them to the application log. Assign it to the top-level `error` field so that processing errors are routed here instead of being silently dropped.
+Captures error events produced by the pipeline and writes them to the application log. It is what the top-level `error` field usually names, and what a graph without an `error` section uses.
 
 **Configuration:** None required.
 
@@ -648,6 +702,10 @@ A video frame reaches a model as a tensor of its pixels, without being encoded a
         - name: "image"
           datatype: "UINT8"
           shape: [1, -1, -1, 3]
+      output_tensor_spec:
+        - name: "mask"
+          datatype: "UINT8"
+          shape: [1, -1, -1]
       input_exprs:
         - name: "image"
           expr: 'pixels(body)'
@@ -672,6 +730,10 @@ Failures are reported with a status that tells whose they are: 502 when the serv
         - name: "input"
           datatype: "FP32"
           shape: [1, 3, 224, 224]
+      output_tensor_spec:
+        - name: "output"
+          datatype: "FP32"
+          shape: [1, 1000]
 ```
 
 #### OpenAI Node
@@ -1866,6 +1928,68 @@ npm run dev
 - **Edit YAML**: Toggle the YAML view to see and edit the configuration
 
 See the [Web Designer README](web/README.md) for detailed documentation.
+
+## Generating Graphs with a Coding Agent
+
+A coding agent (Claude Code, Codex, Cursor, GitHub Copilot and others) can write a graph from a description of the data, the tasks and the services to call. Service Graph gives it two **skills**: procedures to follow, with the reference they need, in the form agents load on their own when a task calls for it ([Agent Skills](https://agentskills.io)). They live in the [`skills/`](skills/) folder of the repository:
+
+| Skill | What it does |
+|---|---|
+| [`build-service-graph`](skills/build-service-graph/) | Writes a graph from a brief and the descriptors of the services it calls |
+| [`describe-service`](skills/describe-service/) | Writes the descriptor of a service: of one that runs, from the service itself; of one that does not exist yet, from a model catalog. It also answers "which models can I use for this?" and "what do I need to deploy?" on its own, without any graph |
+
+The first calls on the second whenever a service has no descriptor yet. Install both.
+
+### Installing the skills
+
+With the [`skills`](https://github.com/vercel-labs/skills) tool (it needs Node.js), in the root of your project:
+
+```bash
+npx skills add scc-digitalhub/digitalhub-servicegraph
+```
+
+It finds the skills in the `skills/` folder of the repository, asks which of them to install and for which agents, and puts them where each agent reads: `.agents/skills/` for Codex, Cursor, GitHub Copilot and others (`dhcli init --agent` puts the DigitalHub skills there too), `.claude/skills/` for Claude Code. `npx skills update` brings them up to date later.
+
+That installs the skills of the `main` branch, which may describe more than the release you run. To get those of a release, name its tag:
+
+```bash
+npx skills add scc-digitalhub/digitalhub-servicegraph@<version>
+```
+
+Without Node.js, copy the two folders of [`skills/`](skills/) in the repository, at the tag you run, into `.agents/skills/` (or `.claude/skills/`) of your project.
+
+### What the agent does
+
+Ask for a graph in your own words ("a graph that takes a picture over HTTP, finds the dogs with our detector and replies with their breeds"). The agent writes a folder:
+
+```
+dog-breeds/
+  brief.yaml                    what you asked: the data, the tasks, the services, cases
+  services/detector.service.yaml   what each service takes and returns
+  samples/                      inputs of the cases, answers of the services
+  pipeline.yaml                 the graph
+```
+
+- The **brief** is your request, written down: what an event carries and where it comes from, the tasks in order, the services the graph may call, and the cases that say when the result is right (an input, and an [expression](#expressions) the result must satisfy). The agent shows it to you before it writes the graph.
+- A **service descriptor** says how one service is called and what it answers: the address, the form of the request and of the response, what the fields mean (the format of boxes, the size and normalization a model expects), and recorded answers. Most graphs that fail are valid graphs that read a field the service does not return, or prepare a picture the wrong way; the descriptor is where those facts are written, and the agent is told to ask you for what it cannot establish, not to guess. A descriptor belongs to the service: every graph that calls it reuses it.
+
+The formats are described in the skills ([brief.md](skills/build-service-graph/references/brief.md), [descriptor.md](skills/describe-service/references/descriptor.md)) and by JSON Schemas next to them.
+
+### When the services do not exist yet
+
+You do not need a running service for every task. Name only the task ("transcribe what is said"), or a model ("use Whisper"), and the agent derives the service from a **model catalog**: a file that maps each task to the models that do it, and each model to the ways of serving it, with the description of the service that results.
+
+- The `describe-service` skill carries a basic catalog, [`model-catalog.yaml`](skills/describe-service/assets/model-catalog.yaml): thirteen tasks (object detection, pose estimation, image and text embeddings, sound classification, text recognition, text generation, image understanding, function calling, content safety, reranking, speech recognition and synthesis), each with a model the [examples](examples/README.md) were run with and how it was served. It is a starting point, not a recommendation; every entry says whether it was run, and where.
+- **Your own catalog** comes first: point the agent at a file of the same form (your models, your platform), and it is listed in the brief under `catalogs`.
+- **Ask for the catalog**: "which models can I use to read licence plates?" is answered from the catalogs; "give me a catalog to fill in" gets you a copy of the basic one to adapt.
+
+A service derived this way is marked `status: planned` in its descriptor, with what must be deployed (the model, what serves it, the catalog entry it came from). The agent writes the graph against it and checks it; the graph cannot run until the service is deployed and agrees with its descriptor, and the agent's report lists what to deploy. It does not deploy anything unless you ask. See [model-catalog.md](skills/describe-service/references/model-catalog.md).
+
+### Checking a generated graph
+
+The agent checks its graph with [`--validate`](#validating-a-configuration), as you would: every setting, the structure and every expression. That says the graph is one the application accepts. It does not say that it does what was asked: no command reads the brief or the descriptors yet, so the agent checks by reading that the graph calls only the services of the brief, each as its descriptor says, and tells you so in its report. With your agreement, and when the services run, it starts the graph and sends the samples of the cases.
+
+A dry run is planned to take the reading over (`servicegraph --dry-run pipeline.yaml --brief brief.yaml`): the graph run on the samples of the brief against stand-ins that answer with the examples of the descriptors, which also checks the brief and the descriptors themselves. The design is in [docs/design/agent-generation-design.md](docs/design/agent-generation-design.md).
 
 ## Examples
 

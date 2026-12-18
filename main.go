@@ -47,12 +47,34 @@ const validateFlag = "--validate"
 const usage = `Usage:
   servicegraph <config.yaml> [key=value ...]             run the graph
   servicegraph --validate <config.yaml> [key=value ...]  check the graph without running it
+  servicegraph --version                                 print the version and what the binary was built with
+  servicegraph --help                                    print this text
   servicegraph --healthcheck                             probe the health endpoint of a running instance`
+
+// version is the release the binary was built from. It is set at build time
+// (-ldflags "-X main.version=..."; see the Makefile); a plain "go build"
+// leaves it as it is here.
+var version = "dev"
+
+// versionLine says which release this binary is and what it was built with:
+// the media variant (build tags openh264 and libjpegturbo) differs from the
+// default one in the last two.
+func versionLine() string {
+	return fmt.Sprintf("servicegraph %s (jpeg_codec=%s h264=%t)", version, payload.JPEGCodec, h264.Available)
+}
 
 func main() {
 	initLogger()
 	if len(os.Args) >= 2 && os.Args[1] == "--healthcheck" {
 		healthCheck()
+		return
+	}
+	if len(os.Args) >= 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
+		fmt.Println(usage)
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "--version" {
+		fmt.Println(versionLine())
 		return
 	}
 	// The validate flag may come before or after the configuration file.
@@ -218,6 +240,7 @@ func simpleYaml(path string, params map[string]string) {
 	// What this binary was built with: the media variant (build tags
 	// openh264 and libjpegturbo) differs from the default one in these two.
 	slog.Info("Service Graph starting",
+		slog.String("version", version),
 		slog.String("jpeg_codec", payload.JPEGCodec),
 		slog.Bool("h264", h264.Available))
 
