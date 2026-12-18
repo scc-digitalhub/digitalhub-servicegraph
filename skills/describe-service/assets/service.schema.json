@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/scc-digitalhub/digitalhub-servicegraph/skills/describe-service/assets/service.schema.json",
+  "title": "Service Graph service descriptor",
+  "description": "How one service a graph calls is called, and what it answers. A fact that was not established is left out, never guessed. No tool reads it; its examples are the answers a graph is dry-run on.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "protocol",
+    "endpoint"
+  ],
+  "properties": {
+    "name": {
+      "description": "The name briefs and cases refer to.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "protocol": {
+      "description": "How the service is called: the kind of node that calls it.",
+      "enum": [
+        "http",
+        "openinference",
+        "openai",
+        "websocket"
+      ]
+    },
+    "endpoint": {
+      "$ref": "#/$defs/endpoint"
+    },
+    "request": {
+      "description": "What the service takes. Not for protocol openai.",
+      "$ref": "#/$defs/message"
+    },
+    "response": {
+      "description": "What the service returns. Not for protocol openai.",
+      "$ref": "#/$defs/message"
+    },
+    "operations": {
+      "description": "Protocol openai: the operations of the API the server serves for the model.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "chat",
+          "responses",
+          "completion",
+          "embeddings",
+          "moderation",
+          "rerank",
+          "image_generation",
+          "transcription",
+          "translation",
+          "speech"
+        ]
+      }
+    },
+    "capabilities": {
+      "$ref": "#/$defs/capabilities"
+    },
+    "notes": {
+      "description": "What the fields do not say, and what was learned by calling the service.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Whether the service exists. planned: it is still to be deployed, and the descriptor says what it will be (derived from a model catalog, not read from the service). Absent or existing: it runs.",
+      "enum": [
+        "existing",
+        "planned"
+      ]
+    },
+    "deployment": {
+      "$ref": "#/$defs/deployment"
+    },
+    "examples": {
+      "description": "Answers of the service, as files.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/example"
+      }
+    }
+  },
+  "$defs": {
+    "endpoint": {
+      "description": "Where the service is. Hosts and secrets as ${VAR} or ${VAR:-default}, written exactly as in the graph: nodes are matched to descriptors by these.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "description": "http, websocket.",
+          "type": "string"
+        },
+        "method": {
+          "description": "http. Default POST.",
+          "type": "string"
+        },
+        "address": {
+          "description": "openinference: host:port.",
+          "type": "string"
+        },
+        "transport": {
+          "description": "openinference.",
+          "enum": [
+            "grpc",
+            "rest"
+          ]
+        },
+        "model_name": {
+          "description": "openinference.",
+          "type": "string"
+        },
+        "model_version": {
+          "description": "openinference.",
+          "type": "string"
+        },
+        "base_url": {
+          "description": "openai: the address of the API up to and including its version, such as http://vllm:8000/v1.",
+          "type": "string"
+        },
+        "api_key": {
+          "description": "openai: as a placeholder, \"${VAR:-}\". Never the key itself.",
+          "type": "string"
+        },
+        "model": {
+          "description": "openai.",
+          "type": "string"
+        }
+      }
+    },
+    "message": {
+      "description": "A request or a response.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "content_type": {
+          "type": "string"
+        },
+        "body": {
+          "description": "The form of the body.",
+          "enum": [
+            "image",
+            "audio",
+            "json",
+            "text",
+            "bytes",
+            "none"
+          ]
+        },
+        "params": {
+          "description": "Query parameters of a request the service understands: name to description.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "schema": {
+          "description": "The JSON Schema of a JSON body.",
+          "type": "object"
+        },
+        "tensors": {
+          "description": "openinference: the inputs or the outputs of the model.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tensor"
+          }
+        },
+        "notes": {
+          "description": "What a schema does not say: units, the format of boxes, the order of a list, what an empty result looks like.",
+          "type": "string"
+        }
+      }
+    },
+    "tensor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "datatype",
+        "shape"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "datatype": {
+          "description": "An Open Inference data type: FP32, UINT8, INT64, BYTES ...",
+          "type": "string",
+          "minLength": 1
+        },
+        "shape": {
+          "description": "-1 stands for any size.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          }
+        },
+        "content": {
+          "description": "What an input holds: image or audio (then preprocessing says how it is made), or values.",
+          "type": "string"
+        },
+        "preprocessing": {
+          "$ref": "#/$defs/preprocessing"
+        },
+        "meaning": {
+          "description": "What the values are: of an output above all.",
+          "type": "string"
+        }
+      }
+    },
+    "preprocessing": {
+      "description": "How a picture or audio becomes an input tensor, in the terms of the media node's operations.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "resize": {
+          "description": "The mode of resize.",
+          "enum": [
+            "stretch",
+            "fit",
+            "fill",
+            "letterbox"
+          ]
+        },
+        "pad_color": {
+          "description": "[r, g, b], with letterbox.",
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "layout": {
+          "enum": [
+            "NCHW",
+            "NHWC",
+            "CHW",
+            "HWC"
+          ]
+        },
+        "order": {
+          "enum": [
+            "rgb",
+            "bgr",
+            "gray"
+          ]
+        },
+        "scale": {
+          "description": "The tensor holds (pixel * scale - mean) / std, pixels from 0 to 255.",
+          "type": "number"
+        },
+        "mean": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "std": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "sample_rate": {
+          "description": "Audio: in Hz.",
+          "type": "integer"
+        },
+        "channels": {
+          "description": "Audio.",
+          "enum": [
+            "mono"
+          ]
+        },
+        "seconds": {
+          "description": "Audio: the length the model takes.",
+          "type": "number"
+        },
+        "samples": {
+          "description": "Audio: the length the model takes, in samples.",
+          "type": "integer"
+        }
+      }
+    },
+    "capabilities": {
+      "description": "Protocol openai: what the model can do. A capability that was not established is left out: absent is \"not known\", not \"no\".",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "images": {
+          "description": "Takes pictures in messages.",
+          "type": "boolean"
+        },
+        "audio": {
+          "description": "Takes audio in messages.",
+          "type": "boolean"
+        },
+        "json_schema": {
+          "description": "Follows a schema given as response_format.",
+          "type": "boolean"
+        },
+        "tools": {
+          "description": "Calls functions.",
+          "type": "boolean"
+        }
+      }
+    },
+    "example": {
+      "description": "One answer of the service, kept as a file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "response"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "request": {
+          "description": "The request, as a file relative to the descriptor.",
+          "type": "string"
+        },
+        "response": {
+          "description": "The answer, as a file relative to the descriptor.",
+          "type": "string",
+          "minLength": 1
+        },
+        "content_type": {
+          "description": "Of the answer, when it is not that of the descriptor.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Of the answer, when it is not 200: an error the graph must handle.",
+          "type": "integer"
+        },
+        "recorded": {
+          "description": "The date the answer was recorded from the running service. Absent: written by hand.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        }
+      }
+    },
+    "deployment": {
+      "description": "What the service is made of: what must be deployed for the descriptor of a planned service to be true. It may stay once the service runs, as the record of where it came from.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "description": "The task the service performs: the id of a task of a model catalog.",
+          "type": "string"
+        },
+        "model": {
+          "description": "The model: its name, or its address in a model hub. Required for a planned service.",
+          "type": "string"
+        },
+        "runtime": {
+          "description": "What serves the model: a model server (ollama, triton), a DigitalHub runtime (kubeai-text, vllmserve-text, openinference), a service of one's own.",
+          "type": "string"
+        },
+        "catalog": {
+          "description": "The catalog entry the descriptor was derived from: <catalog>:<task>/<model>/<serving>.",
+          "type": "string"
+        },
+        "notes": {
+          "description": "What is left to do or to confirm.",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

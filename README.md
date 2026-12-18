@@ -1613,7 +1613,7 @@ go run main.go <config.yaml> [key=value ...]
 ./servicegraph <config.yaml> [key=value ...]
 ```
 
-Add `--validate` to check the configuration, with the parameters applied, without running it (see [Validating a Configuration](#validating-a-configuration)).
+Add `--validate` to check the configuration, with the parameters applied, without running it (see [Validating a Configuration](#validating-a-configuration)). Add `--dry-run` with `--input` to run one input through it without its source, sinks or services (see [Checking a generated graph](#checking-a-generated-graph)).
 
 ### Examples
 
@@ -1966,14 +1966,14 @@ Ask for a graph in your own words ("a graph that takes a picture over HTTP, find
 dog-breeds/
   brief.yaml                    what you asked: the data, the tasks, the services, cases
   services/detector.service.yaml   what each service takes and returns
-  samples/                      inputs of the cases, answers of the services
+  samples/                      inputs of the cases, recorded answers of the services
   pipeline.yaml                 the graph
 ```
 
-- The **brief** is your request, written down: what an event carries and where it comes from, the tasks in order, the services the graph may call, and the cases that say when the result is right (an input, and an [expression](#expressions) the result must satisfy). The agent shows it to you before it writes the graph.
+- The **brief** is your request, written down: what an event carries and where it comes from, the tasks in order, the services the graph may call, and the cases that say when the result is right (an input, the answer each service gives, and an [expression](#expressions) the result must satisfy). The agent shows it to you before it writes the graph.
 - A **service descriptor** says how one service is called and what it answers: the address, the form of the request and of the response, what the fields mean (the format of boxes, the size and normalization a model expects), and recorded answers. Most graphs that fail are valid graphs that read a field the service does not return, or prepare a picture the wrong way; the descriptor is where those facts are written, and the agent is told to ask you for what it cannot establish, not to guess. A descriptor belongs to the service: every graph that calls it reuses it.
 
-The formats are described in the skills ([brief.md](skills/build-service-graph/references/brief.md), [descriptor.md](skills/describe-service/references/descriptor.md)) and by JSON Schemas next to them.
+The formats are described in the skills ([brief.md](skills/build-service-graph/references/brief.md), [descriptor.md](skills/describe-service/references/descriptor.md)) and by JSON Schemas next to them. The brief and the descriptors are documents for the agent and for you: the binary does not read them.
 
 ### When the services do not exist yet
 
@@ -1983,13 +1983,70 @@ You do not need a running service for every task. Name only the task ("transcrib
 - **Your own catalog** comes first: point the agent at a file of the same form (your models, your platform), and it is listed in the brief under `catalogs`.
 - **Ask for the catalog**: "which models can I use to read licence plates?" is answered from the catalogs; "give me a catalog to fill in" gets you a copy of the basic one to adapt.
 
-A service derived this way is marked `status: planned` in its descriptor, with what must be deployed (the model, what serves it, the catalog entry it came from). The agent writes the graph against it and checks it; the graph cannot run until the service is deployed and agrees with its descriptor, and the agent's report lists what to deploy. It does not deploy anything unless you ask. See [model-catalog.md](skills/describe-service/references/model-catalog.md).
+A service derived this way is marked `status: planned` in its descriptor, with what must be deployed (the model, what serves it, the catalog entry it came from). The agent writes the graph against it; the graph cannot run until the service is deployed and agrees with its descriptor, and the agent's report lists what to deploy. It does not deploy anything unless you ask. See [model-catalog.md](skills/describe-service/references/model-catalog.md).
 
 ### Checking a generated graph
 
-The agent checks its graph with [`--validate`](#validating-a-configuration), as you would: every setting, the structure and every expression. That says the graph is one the application accepts. It does not say that it does what was asked: no command reads the brief or the descriptors yet, so the agent checks by reading that the graph calls only the services of the brief, each as its descriptor says, and tells you so in its report. With your agreement, and when the services run, it starts the graph and sends the samples of the cases.
+`--dry-run` runs **one input** through a graph and says whether the flow fails. No source and no sink of the graph is started, and no service is called:
 
-A dry run is planned to take the reading over (`servicegraph --dry-run pipeline.yaml --brief brief.yaml`): the graph run on the samples of the brief against stand-ins that answer with the examples of the descriptors, which also checks the brief and the descriptors themselves. The design is in [docs/design/agent-generation-design.md](docs/design/agent-generation-design.md).
+```bash
+servicegraph --dry-run dog-breeds/pipeline.yaml --input samples/dogs.jpg \
+    --answer detect=samples/detector-four-dogs.json \
+    --answer classify=samples/breeds-four-dogs.json \
+    --expect 'body.count == 4'
+```
+
+The graph is validated first, as [`--validate`](#validating-a-configuration) does. Then:
+
+1. **The input** is delivered as the source of the graph would deliver it, built with the code of that source:
+
+   | Source | `--input` is |
+   |---|---|
+   | `http` | The body of a request. Its content type is what the file shows it to be, or `--content-type`; `--header <name>=<value>` adds a header and `--field <name>=<value>` a query field |
+   | `websocket` | One message, text when the file is text |
+   | `mjpeg`, `rtsp` with `media_type: video` | A picture, which stands for a frame of the camera, delivered `--frames <n>` times (once by default). Or a video, delivered as its first frames (10, or `--frames`), one out of `frame_interval` as the source keeps them |
+   | `rtsp` with `media_type: audio` | An audio file, in chunks of the source's `audio_chunk_size`, or whole when it sets none |
+
+   Reading a video, or audio that is not a WAV file of integer PCM, needs [`ffmpeg`](https://ffmpeg.org) on the `PATH`. Without it, give a picture or a WAV file.
+
+2. **Every node that calls a service** (`http`, `openai`, `openinference`, `websocket`) is pointed at a **stand-in**: a server on a local port that answers every call of that node with the file named for it, `--answer <node>=<file>`, where `<node>` is the node's `name`. The node itself is not changed: it builds, sends and reads as in production. The file is the answer as the service sends it: the body of an HTTP response, the document an OpenAI operation returns, and for a model over the Open Inference Protocol the JSON document of its answer (`{"outputs": [{"name", "datatype", "shape", "data"}]}`), served over gRPC or REST as the node asks. A node with no answer fails when the input reaches it; a node the input does not reach needs none.
+
+3. **The result** is checked with `--expect`, an [expression](#expressions) every result must satisfy. Without it the run passes when the graph does not fail. An input that is meant to fail is expected by testing the status (`--expect 'status == 422'`); any other expectation is about a result and does not pass on an error.
+
+The report is the trace of the input: what entered and left every node, what each stand-in received and answered, and the result. This is a copy of the `label_replacement` example with one field misspelled (`d.bbox` for `d.box`):
+
+```text
+pipeline.yaml: valid
+  source: http, results to stdout
+  flow:   sequence(transform, http, media, http)
+  node "object-detection" calls http://localhost:8081/detect (http): answered with detector-four-objects.json
+  node "dog-breed-classifier" calls http://localhost:8083/predict (http): answered with breeds-four-breeds.json
+input: dogs.jpg, image/jpeg 1280x853, as the body of an HTTP request
+dry run: FAILED at node "crop"
+  object-detection-workflow  image/jpeg 1280x853  ->  error 422
+  keep-image                 image/jpeg 1280x853  ->  image/jpeg 1280x853, parts: image
+  object-detection           image/jpeg 1280x853, parts: image  ->  json {count, detections: [4] of {box, label, score}, image_b64, status}, parts: image
+                             stand-in: received POST /detect, image/jpeg 1280x853; answered with detector-four-objects.json
+  crop                       json {count, detections: [4] of {box, label, score}, image_b64, status}, parts: image  ->  error 422
+                             error: node "crop": ops[0] (crop): boxes: expression failed: no such key: bbox (expression: body.detections.map(d, d.bbox))
+  dog-breed-classifier       error 422  ->  same
+  failure: the graph failed (status 422): node "crop": ops[0] (crop): boxes: expression failed: no such key: bbox (expression: body.detections.map(d, d.bbox))
+```
+
+That graph is valid: `--validate` accepts it. The dry run finds what validation cannot see, because it runs the graph on what the service answers. A run that passes prints the same trace, and the body of the result when it is text.
+
+`--json` prints the report as one JSON document. `key=value` arguments override settings as when the graph runs.
+
+| Result | Standard output | Standard error | Exit status |
+|---|---|---|---|
+| The run passed | The graph as valid, what its nodes call, the trace and the result | — | 0 |
+| The graph is not valid | — | `<graph>: invalid: <reason>` | 1 |
+| The run cannot be made: no input, a file that cannot be read, an answer named for a node the graph does not have, an expectation that is not an expression | The graph as valid | The reason | 1 |
+| The graph failed on the input, or the result is not the one expected | The report | `the dry run did not pass` | 1 |
+
+**What a dry run does not check.** A stand-in accepts whatever it is sent: a request the real service would refuse (JSON where it takes a picture, a field it requires left out, a tensor in the wrong layout) passes. The trace shows every request, so that it can be compared with what the service takes; the `build-service-graph` skill has the agent do that against the service descriptors. One run is one input on one set of answers: each case of a brief is a run of its own, and what depends on several inputs or on time is not exercised. Neither the brief nor the descriptors are read. And nothing proves that a recorded answer is what the service gives today; for that the graph is run against the services.
+
+The repository's own test data ([`pkg/dryrun/testdata`](pkg/dryrun/testdata/)) dry-runs three of the example graphs on answers recorded from their services.
 
 ## Examples
 

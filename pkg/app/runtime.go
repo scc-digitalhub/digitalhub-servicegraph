@@ -282,9 +282,46 @@ func release(flows []streams.Flow) {
 	}
 }
 
+// Observer is told of every event that enters and that leaves a node of a
+// flow (see App.Observe): node is the node, label how logs name it, leaving
+// says which side of the node the event was seen on. It is called from the
+// goroutines of the flow, several at once for the branches of an ensemble
+// and the elements of a foreach, and must not hold them up.
+type Observer func(node *model.Node, label string, leaving bool, event any)
+
+// Observe makes the flows the application builds from now on report the
+// events of their nodes to o. It is how a dry run (package dryrun) follows
+// an event through a graph; an application that serves traffic has none.
+func (a *App) Observe(o Observer) {
+	a.observer = o
+}
+
+// Release closes what the flows built with GenerateFlow share (connection
+// pools, gRPC connections), for a caller that builds flows without running
+// the application. RunWithContext does it itself when the run ends.
+func (a *App) Release() {
+	a.releaseShared()
+}
+
 // wire connects the instantiated nodes to outlet according to the structure
 // of the graph and returns the end of the resulting flow. It cannot fail.
+// With an observer, every node is wired between two taps that report what
+// enters and what leaves it.
 func (a *App) wire(outlet streams.Source, inst *instance) streams.Flow {
+	observe := a.observer
+	if observe == nil {
+		return a.wireNode(outlet, inst)
+	}
+	tap := func(leaving bool) streams.Flow {
+		return flow.NewMap(func(e any) any {
+			observe(inst.node, inst.label, leaving, e)
+			return e
+		}, 1)
+	}
+	return a.wireNode(outlet.Via(tap(false)), inst).Via(tap(true))
+}
+
+func (a *App) wireNode(outlet streams.Source, inst *instance) streams.Flow {
 	node := inst.node
 	if node.Queue != nil {
 		outlet = outlet.Via(a.newQueue(node, inst.label))

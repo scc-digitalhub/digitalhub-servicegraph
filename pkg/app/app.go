@@ -67,6 +67,8 @@ type App struct {
 	// drops rate-limits the log lines about events dropped by node queues.
 	dropMu sync.Mutex
 	drops  map[string]*dropLog
+	// observer, when set, is told of the events of every node (see Observe).
+	observer Observer
 
 	// state is the lifecycle state reported by the readiness endpoint.
 	state atomic.Int32

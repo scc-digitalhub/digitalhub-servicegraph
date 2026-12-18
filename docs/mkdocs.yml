@@ -117,6 +117,7 @@ validation:
 nav:
   - Home: index.md
   - Getting started:
+      - Installation: getting-started/installation.md
       - Quick start: getting-started/quick-start.md
       - Build variants: getting-started/build-variants.md
       - Validating a configuration: getting-started/validation.md
@@ -129,6 +130,7 @@ nav:
       - Strict validation: guide/strict-validation.md
       - Operations: guide/operations.md
       - Visual designer: guide/designer.md
+      - Generating graphs with an agent: guide/agent.md
   - Reference:
       - Sources:
           - reference/sources/index.md

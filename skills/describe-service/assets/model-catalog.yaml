@@ -1,0 +1,598 @@
+# SPDX-FileCopyrightText: © 2026 DSLab - Fondazione Bruno Kessler
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# A basic model catalog for service graphs: task -> model -> service.
+#
+# For each task a graph may be asked to do, the models that do it, and for
+# each model the ways to serve it, each with the description of the service
+# that results (a service descriptor without a name: see
+# references/model-catalog.md and model-catalog.schema.json).
+#
+# It is a starting point, not a recommendation of these models over others:
+# every entry is a model the examples of the repository were run with, small
+# enough for a laptop CPU. "verified" says where and when an entry was run;
+# an entry without it is written from documentation, and the service must be
+# checked against its descriptor once it runs. Copy the file to make a
+# catalog of your own models.
+#
+# The addresses of the Ollama entries use OLLAMA_BASE_URL and OLLAMA_API_KEY,
+# not the OPENAI_* names a shell often already holds for a hosted provider:
+# a key set for one service must not travel to another.
+
+name: servicegraph-basic
+description: Models the examples of Service Graph were run with, and how each was served.
+updated: "2026-12-18"
+
+tasks:
+  - id: object-detection
+    description: Find the objects in a picture, each with a box, a label and a score.
+    input: image
+    output: A list of detections (label, score, box).
+    models:
+      - id: yolov8n
+        name: Ultralytics YOLOv8n (the 80 classes of COCO)
+        source: https://docs.ultralytics.com/models/yolov8/
+        license: AGPL-3.0
+        notes: >
+          Small and fast on a CPU. Misses small and distant objects. Other
+          YOLO weights (licence plates, hard hats, a model trained on your
+          own classes) are served the same way. AGPL-3.0: check what that
+          means for your use.
+        serving:
+          - id: http-service
+            platform: any
+            runtime: A small service to write around the Ultralytics library (Python).
+            how: >
+              No standard server returns detections as JSON. The examples use
+              a small Flask service, examples/label_replacement/object_detection_server.py,
+              with its Dockerfile: take it as it is. On DigitalHub, deploy it
+              as a container (skill dh-deploy-container-service) or as a
+              Python serve function (skill dh-author-and-run-python).
+            verified: examples/label_replacement, 2026-12-18
+            service:
+              protocol: http
+              endpoint:
+                url: "http://${DETECTOR_HOST:-localhost}:8081/detect"
+                method: POST
+              request:
+                content_type: image/jpeg
+                body: image
+                params:
+                  threshold: "Lowest score of a detection, from 0 to 1. Default 0.5."
+                notes: The picture itself is the body, JPEG or PNG.
+              response:
+                content_type: application/json
+                body: json
+                notes: >
+                  {"status", "count", "detections": [{"label", "score",
+                  "box": {"xmin", "ymin", "xmax", "ymax"}}], "image_b64"}.
+                  box is in whole pixels of the picture sent; label is a COCO
+                  class name. No object: count 0 and an empty list, status
+                  200. image_b64 is the picture sent, in base64. An error is
+                  status 400 or 500 with {"error": "..."}.
+          - id: onnx-openinference
+            platform: any
+            runtime: An Open Inference server (Triton, KServe, examples/onnx-server) with the model exported to ONNX.
+            how: >
+              Export the model with non-maximum suppression inside it
+              (Ultralytics: export(format='onnx', imgsz=640, nms=True)) and
+              put the file in the model folder of the server. On DigitalHub,
+              run the server as a container (skill
+              dh-deploy-container-service). No code of your own is in the
+              path: the graph prepares the tensor and reads the output.
+            service:
+              protocol: openinference
+              endpoint:
+                address: "${DETECTOR_ADDRESS:-localhost:8001}"
+                transport: grpc
+                model_name: detector
+              request:
+                tensors:
+                  - name: images
+                    datatype: FP32
+                    shape: [1, 3, 640, 640]
+                    content: image
+                    preprocessing:
+                      width: 640
+                      height: 640
+                      resize: letterbox
+                      pad_color: [114, 114, 114]
+                      layout: NCHW
+                      order: rgb
+                      scale: 0.00392156862745098
+              notes: >
+                Not run: the input is that of the pose model of the same
+                family and export, which was. The output was not checked:
+                read its name and shape from the model metadata (GET
+                /v2/models/<name>) once the model is served, and its meaning
+                from the Ultralytics documentation of the export. Coordinates
+                are those of the 640 x 640 letterboxed picture.
+
+  - id: pose-estimation
+    description: Find the people in a picture, each with a box and the position of 17 body keypoints.
+    input: image
+    output: A tensor with one row per person (box, score, keypoints).
+    models:
+      - id: yolov8n-pose
+        name: Ultralytics YOLOv8n-pose
+        source: https://docs.ultralytics.com/tasks/pose/
+        license: AGPL-3.0
+        notes: About 70 ms a frame on a laptop CPU. People who are small or far away are missed.
+        serving:
+          - id: onnx-openinference
+            platform: any
+            runtime: An Open Inference server (Triton, KServe, examples/onnx-server) with the model exported to ONNX.
+            how: >
+              Export with non-maximum suppression inside the model
+              (YOLO('yolov8n-pose.pt').export(format='onnx', imgsz=640,
+              nms=True, max_det=300, simplify=True):
+              examples/pose-triton/setup.sh; without max_det, Ultralytics 8.4
+              exports 1,000 rows, not the 300 described here) and
+              put the file in the model folder of the server. On DigitalHub,
+              run the server as a container (skill
+              dh-deploy-container-service).
+            verified: examples/pose-triton, 2026-12-17
+            service:
+              protocol: openinference
+              endpoint:
+                address: "${POSE_ADDRESS:-localhost:8001}"
+                transport: grpc
+                model_name: pose
+              request:
+                tensors:
+                  - name: images
+                    datatype: FP32
+                    shape: [1, 3, 640, 640]
+                    content: image
+                    preprocessing:
+                      width: 640
+                      height: 640
+                      resize: letterbox
+                      pad_color: [114, 114, 114]
+                      layout: NCHW
+                      order: rgb
+                      scale: 0.00392156862745098
+              response:
+                tensors:
+                  - name: output0
+                    datatype: FP32
+                    shape: [1, 300, 57]
+                    meaning: >
+                      Up to 300 people, one row of 57 numbers each: the box
+                      (x1, y1, x2, y2), the score, the class (0, person),
+                      then 17 keypoints of (x, y, confidence) in the order of
+                      COCO. Coordinates are pixels of the 640 x 640
+                      letterboxed picture: undo the scale and the padding to
+                      get back to the frame. Rows after the last person have
+                      a score of 0.
+
+  - id: image-embedding
+    description: Turn a picture into a vector, to search pictures by similarity or to label them without a classifier.
+    input: image
+    output: A vector of 512 numbers.
+    models:
+      - id: clip-vit-b32
+        name: OpenAI CLIP ViT-B/32, picture half (ONNX, 8-bit)
+        source: https://huggingface.co/Xenova/clip-vit-base-patch32
+        license: MIT
+        notes: >
+          Pictures and texts get vectors in the same space: compare a picture
+          with the vectors of label texts (cosine) for zero-shot labels. The
+          text half takes token numbers, which a graph cannot make: it needs
+          a small tokenizer service (examples/visual-search/tokenizer_server.py).
+          The 8-bit model missed some descriptions the full one is known for.
+        serving:
+          - id: onnx-openinference
+            platform: any
+            runtime: An Open Inference server (Triton, KServe, examples/onnx-server) with the ONNX file.
+            how: >
+              Download onnx/vision_model_quantized.onnx (and
+              text_model_quantized.onnx for the text half) as
+              examples/visual-search/setup.sh does, and put it in the model
+              folder of the server. On DigitalHub, run the server as a
+              container (skill dh-deploy-container-service).
+            verified: examples/visual-search, 2026-12-17
+            service:
+              protocol: openinference
+              endpoint:
+                address: "${CLIP_ADDRESS:-localhost:8001}"
+                transport: grpc
+                model_name: clip-image
+              request:
+                tensors:
+                  - name: pixel_values
+                    datatype: FP32
+                    shape: [1, 3, 224, 224]
+                    content: image
+                    preprocessing:
+                      width: 224
+                      height: 224
+                      resize: fill
+                      layout: NCHW
+                      order: rgb
+                      scale: 0.00392156862745098
+                      mean: [0.48145466, 0.4578275, 0.40821073]
+                      std: [0.26862954, 0.26130258, 0.27577711]
+                notes: Resize with bicubic interpolation (interpolation "bicubic" of the media node).
+              response:
+                tensors:
+                  - name: image_embeds
+                    datatype: FP32
+                    shape: [1, 512]
+                    meaning: The embedding of the picture.
+
+  - id: sound-classification
+    description: Say what is heard in audio (an alarm, a siren, glass breaking, a dog, speech) among 521 kinds of sound.
+    input: audio
+    output: A tensor of scores, one row per second of audio and one column per class.
+    models:
+      - id: yamnet
+        name: Google YAMNet (ONNX, with its spectrogram inside)
+        source: https://huggingface.co/audiomagic/yamnet-onnx
+        license: Apache-2.0
+        notes: >
+          Takes the waveform, so the graph needs no feature extraction.
+          25 ms for two seconds of audio on a laptop CPU. Hears real
+          recordings well and synthetic test sounds badly.
+        serving:
+          - id: onnx-openinference
+            platform: any
+            runtime: An Open Inference server (Triton, KServe, examples/onnx-server) with the ONNX file.
+            how: >
+              Download the model as examples/sound-alarm/setup.sh does (with
+              yamnet_class_map.csv, which names the classes) and put it in
+              the model folder of the server. On DigitalHub, run the server
+              as a container (skill dh-deploy-container-service).
+            verified: examples/sound-alarm, 2026-12-17
+            service:
+              protocol: openinference
+              endpoint:
+                address: "${YAMNET_ADDRESS:-localhost:8001}"
+                transport: grpc
+                model_name: yamnet
+              request:
+                tensors:
+                  - name: waveform
+                    datatype: FP32
+                    shape: [-1]
+                    content: audio
+                    preprocessing:
+                      sample_rate: 16000
+                      channels: mono
+                notes: Samples as 32-bit floats from -1 to 1 (pcm with format f32, then to_tensor).
+              response:
+                tensors:
+                  - name: output_0
+                    datatype: FP32
+                    shape: [-1, 521]
+                    meaning: >
+                      The score of each of the 521 classes for every frame of
+                      0.96 s of the audio, the frames 0.48 s apart. The score
+                      of a class for the whole audio is its highest over the
+                      frames. The numbers of the classes are those of
+                      yamnet_class_map.csv (70 Bark, 317 Police car (siren)).
+
+  - id: text-recognition
+    description: Read the text in a picture (a document, a receipt, a licence plate).
+    input: image
+    output: The text, and its lines with their position and score.
+    models:
+      - id: rapidocr
+        name: PaddleOCR's models run by RapidOCR (ONNX Runtime)
+        source: https://github.com/RapidAI/RapidOCR
+        notes: >
+          On licence plates it was right on some and a vision-language model
+          on others: asking both, in an ensemble, was better than either.
+          Runs on a CPU.
+        serving:
+          - id: http-service
+            platform: any
+            runtime: The OCR service of the examples (Python), examples/ocr-server.
+            how: >
+              Build examples/ocr-server (its Dockerfile) and run it. On
+              DigitalHub, deploy the image as a container (skill
+              dh-deploy-container-service).
+            verified: examples/plate-reader and examples/document-intake, 2026-12-17
+            service:
+              protocol: http
+              endpoint:
+                url: "http://${OCR_HOST:-localhost}:8088/ocr"
+                method: POST
+              request:
+                content_type: image/jpeg
+                body: image
+                params:
+                  min_score: "Lowest score of a line, from 0 to 1. Default 0.5."
+                notes: The picture itself is the body, JPEG or PNG.
+              response:
+                content_type: application/json
+                body: json
+                notes: >
+                  {"text", "lines": [{"text", "score", "box"}]}. lines are
+                  ordered top to bottom, then left to right; text is the
+                  lines joined by line breaks. box is the four corners of the
+                  line, [[x, y], ...], in pixels: not the box format of the
+                  media node. No text: an empty list and an empty text. An
+                  error is status 400 with {"error": "..."}.
+
+  - id: text-generation
+    description: Answer, summarize, classify or extract from text with a language model; fill a JSON form (a schema).
+    input: text
+    output: Text, or JSON under a schema.
+    models:
+      - id: gemma3
+        name: Google Gemma 3, as Ollama serves it (gemma3)
+        source: https://ollama.com/library/gemma3
+        notes: >
+          Follows a JSON schema given as response_format. Has no function
+          calling in Ollama. An answer takes 2 to 10 seconds on a laptop CPU.
+          Its judgement needs the rule spelled out in the prompt: asked to
+          mark what is urgent, it marked every question of money urgent.
+        serving:
+          - id: ollama
+            platform: local
+            runtime: Ollama
+            how: Install Ollama (or run the image ollama/ollama) and "ollama pull gemma3". It serves the OpenAI API on port 11434.
+            verified: examples/llm-triage, 2026-12-18
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                api_key: "${OLLAMA_API_KEY:-}"
+                model: gemma3
+              operations: [chat, responses, completion]
+              capabilities:
+                images: true
+                json_schema: true
+                tools: false
+          - id: digitalhub-openai
+            platform: digitalhub
+            runtime: kubeai-text or vllmserve-text
+            how: >
+              A kubeai-text or vllmserve-text function serves a model from a
+              hub over the OpenAI API (skill dh-serve-ml-and-llm). The
+              address of the service is in status.service.url of its run
+              (dhcli services -p <project> -o json); the base URL is that
+              address followed by the path of the API, /v1 for vLLM.
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${CHAT_BASE_URL}"
+                api_key: "${CHAT_API_KEY:-}"
+                model: "${CHAT_MODEL}"
+              operations: [chat]
+              notes: >
+                Not run. What the model can do (pictures, a JSON schema,
+                tools) depends on the model deployed and on the server's
+                settings: establish it with one call each, or ask.
+
+  - id: image-understanding
+    description: Answer a question about a picture, describe it, or read fields from it, with a vision-language model.
+    input: image
+    output: Text, or JSON under a schema.
+    models:
+      - id: gemma3
+        name: Google Gemma 3, as Ollama serves it (gemma3)
+        source: https://ollama.com/library/gemma3
+        notes: >
+          Names the make of a car or the breed of a dog plausibly; dropped
+          digits when reading long numbers (use OCR for those). 2 to 5
+          seconds a picture on a laptop CPU.
+        serving:
+          - id: ollama
+            platform: local
+            runtime: Ollama
+            how: Install Ollama (or run the image ollama/ollama) and "ollama pull gemma3". It serves the OpenAI API on port 11434.
+            verified: examples/vision-chat, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                api_key: "${OLLAMA_API_KEY:-}"
+                model: gemma3
+              operations: [chat, responses]
+              capabilities:
+                images: true
+                json_schema: true
+                tools: false
+
+  - id: function-calling
+    description: Turn a request in words into the call of one function among those offered (a device API, a search).
+    input: text
+    output: The name of the function and its arguments.
+    models:
+      - id: qwen2-5-3b
+        name: Alibaba Qwen2.5 3B, as Ollama serves it (qwen2.5:3b)
+        source: https://ollama.com/library/qwen2.5
+        notes: >
+          One round: the model chooses a function, the graph calls it with a
+          switch. A graph does not loop until the model is done.
+        serving:
+          - id: ollama
+            platform: local
+            runtime: Ollama
+            how: Install Ollama (or run the image ollama/ollama) and "ollama pull qwen2.5:3b".
+            verified: examples/voice-actions, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                api_key: "${OLLAMA_API_KEY:-}"
+                model: "qwen2.5:3b"
+              operations: [chat]
+              capabilities:
+                tools: true
+
+  - id: content-safety
+    description: Judge whether a question, or an answer of a model, is safe, and say which kind of harm it is.
+    input: text
+    output: The word safe, or unsafe with the codes of the categories.
+    models:
+      - id: llama-guard3-1b
+        name: Meta Llama Guard 3 1B, as Ollama serves it (llama-guard3:1b)
+        source: https://ollama.com/library/llama-guard3
+        notes: >
+          Called as a chat model: the text to judge as the user message (and
+          the answer to judge as the assistant message). It answers in fixed
+          text, not JSON: "safe", or "unsafe" and, on the next line, the
+          codes of the categories (S1 ...). About 0.15 s a judgement. It
+          refused a question about chest pain as specialized advice: decide
+          what each category should lead to.
+        serving:
+          - id: ollama
+            platform: local
+            runtime: Ollama
+            how: Install Ollama (or run the image ollama/ollama) and "ollama pull llama-guard3:1b". Ollama has no /moderations endpoint.
+            verified: examples/answer-guard, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                api_key: "${OLLAMA_API_KEY:-}"
+                model: "llama-guard3:1b"
+              operations: [chat]
+
+  - id: text-embedding
+    description: Turn a text into a vector, to search texts by meaning or to compare them.
+    input: text
+    output: A vector of 384 numbers per text.
+    models:
+      - id: all-minilm
+        name: all-MiniLM, as Ollama serves it (all-minilm)
+        source: https://ollama.com/library/all-minilm
+        notes: Small and fast. Several texts in one call.
+        serving:
+          - id: ollama
+            platform: local
+            runtime: Ollama
+            how: Install Ollama (or run the image ollama/ollama) and "ollama pull all-minilm".
+            verified: examples/rag, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
+                api_key: "${OLLAMA_API_KEY:-}"
+                model: all-minilm
+              operations: [embeddings]
+          - id: digitalhub-openai
+            platform: digitalhub
+            runtime: vllmserve-pooling
+            how: >
+              A vllmserve-pooling function serves an embedding model from a
+              hub over the OpenAI API (skill dh-serve-ml-and-llm). The
+              address of the service is in status.service.url of its run
+              (dhcli services -p <project> -o json).
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${EMBED_BASE_URL}"
+                api_key: "${EMBED_API_KEY:-}"
+                model: "${EMBED_MODEL}"
+              operations: [embeddings]
+              notes: Not run. The size of the vectors is that of the model deployed.
+
+  - id: reranking
+    description: Order passages by how well each answers a question, after a search and before a language model reads them.
+    input: text
+    output: A score per passage.
+    models:
+      - id: bge-reranker-v2-m3
+        name: BAAI bge-reranker-v2-m3 (GGUF, 438 MB)
+        source: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
+        license: Apache-2.0
+        notes: >
+          Multilingual. About 0.3 s a question on a laptop CPU. A much
+          smaller reranker (jina-reranker-v1-turbo-en) scored every passage
+          almost the same and was not usable.
+        serving:
+          - id: llama-cpp
+            platform: any
+            runtime: The server of llama.cpp (image ghcr.io/ggml-org/llama.cpp:server), started with --rerank.
+            how: >
+              Download the GGUF file as examples/rag-rerank/setup.sh does and
+              start the server with -m <file> --rerank (the reranker service
+              of examples/rag-rerank/docker-compose.yml). On DigitalHub, run
+              the image as a container (skill dh-deploy-container-service).
+              Ollama has no rerank endpoint.
+            verified: examples/rag-rerank, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${RERANK_BASE_URL:-http://localhost:8086/v1}"
+                api_key: "${RERANK_API_KEY:-}"
+                model: reranker
+              operations: [rerank]
+
+  - id: speech-recognition
+    description: Write down what is said in a recording or on an audio stream; or translate it into English.
+    input: audio
+    output: The text (and, when asked, the language and the timing).
+    models:
+      - id: faster-whisper-small
+        name: OpenAI Whisper small, as faster-whisper (Systran/faster-whisper-small)
+        source: https://huggingface.co/Systran/faster-whisper-small
+        license: MIT
+        notes: >
+          Many languages. Takes a WAV or MP3 file, or the audio of a stream.
+          On a stream, drop silence in the graph first (vad), so that it is
+          called only when someone speaks. Slow on a CPU: 10 to 20 seconds
+          for a voicemail. The translation operation translates into English
+          only.
+        serving:
+          - id: speaches
+            platform: local
+            runtime: Speaches (image ghcr.io/speaches-ai/speaches:latest-cpu)
+            how: >
+              Run the image with its port published (docker run -p 8000:8000
+              ghcr.io/speaches-ai/speaches:latest-cpu; the speaches service of
+              examples/voice-assistant/docker-compose.yml also keeps the
+              downloaded models in a volume). It downloads the model on first
+              use and serves the OpenAI API on port 8000.
+            verified: examples/voicemail-triage, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+                api_key: "${SPEECH_API_KEY:-}"
+                model: Systran/faster-whisper-small
+              operations: [transcription, translation]
+          - id: digitalhub-openai
+            platform: digitalhub
+            runtime: kubeai-speech or vllmserve-speech
+            how: >
+              A kubeai-speech or vllmserve-speech function serves a speech
+              model over the OpenAI API (skill dh-serve-ml-and-llm). The
+              address of the service is in status.service.url of its run
+              (dhcli services -p <project> -o json).
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${SPEECH_BASE_URL}"
+                api_key: "${SPEECH_API_KEY:-}"
+                model: "${SPEECH_MODEL}"
+              operations: [transcription]
+              notes: Not run. Whether translation is served depends on the server.
+
+  - id: speech-synthesis
+    description: Say a text aloud.
+    input: text
+    output: Audio (MP3 by default).
+    models:
+      - id: kokoro-82m
+        name: Kokoro 82M (speaches-ai/Kokoro-82M-v1.0-ONNX)
+        source: https://huggingface.co/speaches-ai/Kokoro-82M-v1.0-ONNX
+        notes: The request names a voice (af_heart in the examples).
+        serving:
+          - id: speaches
+            platform: local
+            runtime: Speaches (image ghcr.io/speaches-ai/speaches:latest-cpu)
+            how: Run the image with its port published (docker run -p 8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu); it serves the OpenAI API on port 8000.
+            verified: examples/voice-assistant, 2026-12-17
+            service:
+              protocol: openai
+              endpoint:
+                base_url: "${SPEECH_BASE_URL:-http://localhost:8000/v1}"
+                api_key: "${SPEECH_API_KEY:-}"
+                model: speaches-ai/Kokoro-82M-v1.0-ONNX
+              operations: [speech]

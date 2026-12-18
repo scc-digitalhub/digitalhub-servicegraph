@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-O7P3MGHRGDG7GIKA7IUPFLRZCW",
+  "object": "chat.completion",
+  "created": 1797587342,
+  "model": "gemma3",
+  "system_fingerprint": "fp_ollama",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"category\": \"information\",\n  \"urgent\": false,\n  \"summary\": \"Question about Saturday opening hours.\"\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 83,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens": 32,
+    "total_tokens": 115
+  }
+}

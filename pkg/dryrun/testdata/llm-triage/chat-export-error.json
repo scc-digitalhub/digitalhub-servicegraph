@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-OMETC3WJPWGELSZZ5VMU57I7K6",
+  "object": "chat.completion",
+  "created": 1797587341,
+  "model": "gemma3",
+  "system_fingerprint": "fp_ollama",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"category\": \"technical\",\n  \"urgent\": false,\n  \"summary\": \"Export button error - PDF format.\"\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 98,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens": 33,
+    "total_tokens": 131
+  }
+}

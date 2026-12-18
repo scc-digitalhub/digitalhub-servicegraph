@@ -1,0 +1,175 @@
+{
+  "annotated_image": {
+    "filename": "annotated_20261218_071750_603.jpg",
+    "height": 853,
+    "path": "images/annotated_20261218_071750_603.jpg",
+    "width": 1280
+  },
+  "count": 4,
+  "replaced_detections": [
+    {
+      "box": {
+        "xmax": 1120,
+        "xmin": 593,
+        "ymax": 801,
+        "ymin": 2
+      },
+      "classification_class_id": 33,
+      "classification_score": 0.27607494592666626,
+      "index": 0,
+      "label": "collie",
+      "original_label": "person",
+      "score": 0.8908084034919739
+    },
+    {
+      "box": {
+        "xmax": 450,
+        "xmin": 267,
+        "ymax": 811,
+        "ymin": 452
+      },
+      "classification_class_id": 99,
+      "classification_score": 0.9801503419876099,
+      "index": 1,
+      "label": "shetland_sheepdog",
+      "original_label": "dog",
+      "score": 0.7228556871414185
+    },
+    {
+      "box": {
+        "xmax": 1255,
+        "xmin": 899,
+        "ymax": 807,
+        "ymin": 475
+      },
+      "classification_class_id": 99,
+      "classification_score": 0.974898099899292,
+      "index": 2,
+      "label": "shetland_sheepdog",
+      "original_label": "dog",
+      "score": 0.5487634539604187
+    },
+    {
+      "box": {
+        "xmax": 784,
+        "xmin": 504,
+        "ymax": 834,
+        "ymin": 296
+      },
+      "classification_class_id": 16,
+      "classification_score": 0.9229555130004883,
+      "index": 3,
+      "label": "border_collie",
+      "original_label": "cow",
+      "score": 0.5290222764015198
+    }
+  ],
+  "results": [
+    {
+      "index": 0,
+      "prediction": {
+        "breed": "collie",
+        "class_id": 33,
+        "score": 0.27607494592666626
+      },
+      "predictions": [
+        {
+          "breed": "collie",
+          "class_id": 33,
+          "score": 0.27607494592666626
+        },
+        {
+          "breed": "japanese_spaniel",
+          "class_id": 61,
+          "score": 0.1914033144712448
+        },
+        {
+          "breed": "border_collie",
+          "class_id": 16,
+          "score": 0.16309933364391327
+        }
+      ],
+      "status": "success"
+    },
+    {
+      "index": 1,
+      "prediction": {
+        "breed": "shetland_sheepdog",
+        "class_id": 99,
+        "score": 0.9801503419876099
+      },
+      "predictions": [
+        {
+          "breed": "shetland_sheepdog",
+          "class_id": 99,
+          "score": 0.9801503419876099
+        },
+        {
+          "breed": "papillon",
+          "class_id": 84,
+          "score": 0.006351970136165619
+        },
+        {
+          "breed": "collie",
+          "class_id": 33,
+          "score": 0.004167656879872084
+        }
+      ],
+      "status": "success"
+    },
+    {
+      "index": 2,
+      "prediction": {
+        "breed": "shetland_sheepdog",
+        "class_id": 99,
+        "score": 0.974898099899292
+      },
+      "predictions": [
+        {
+          "breed": "shetland_sheepdog",
+          "class_id": 99,
+          "score": 0.974898099899292
+        },
+        {
+          "breed": "collie",
+          "class_id": 33,
+          "score": 0.010912204161286354
+        },
+        {
+          "breed": "papillon",
+          "class_id": 84,
+          "score": 0.005593338515609503
+        }
+      ],
+      "status": "success"
+    },
+    {
+      "index": 3,
+      "prediction": {
+        "breed": "border_collie",
+        "class_id": 16,
+        "score": 0.9229555130004883
+      },
+      "predictions": [
+        {
+          "breed": "border_collie",
+          "class_id": 16,
+          "score": 0.9229555130004883
+        },
+        {
+          "breed": "collie",
+          "class_id": 33,
+          "score": 0.0737820565700531
+        },
+        {
+          "breed": "eskimo_dog",
+          "class_id": 43,
+          "score": 0.0008052099146880209
+        }
+      ],
+      "status": "success"
+    }
+  ],
+  "status": "success",
+  "top_k": 3
+}

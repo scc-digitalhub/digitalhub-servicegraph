@@ -6,17 +6,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/app"
+	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/dryrun"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/model"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/sources/rtsp/h264"
 	"github.com/scc-digitalhub/digitalhub-servicegraph/pkg/streams/payload"
@@ -44,9 +48,38 @@ import (
 // would be at start-up, and the process exits without running it.
 const validateFlag = "--validate"
 
+// dryRunFlag selects the dry run: one input is run through the graph, with
+// every service it calls replaced by a stand-in (see package dryrun), and the
+// process exits. The other flags are its options.
+const (
+	dryRunFlag = "--dry-run"
+	// inputFlag names the input file; answerFlag the file a node that calls
+	// a service is answered with (<node>=<file>, once per node); expectFlag
+	// an expression the result must satisfy.
+	inputFlag  = "--input"
+	answerFlag = "--answer"
+	expectFlag = "--expect"
+	// framesFlag is the number of frames a camera source delivers.
+	framesFlag = "--frames"
+	// contentTypeFlag, headerFlag and fieldFlag describe an HTTP request:
+	// its content type, a header and a query field (<name>=<value>).
+	contentTypeFlag = "--content-type"
+	headerFlag      = "--header"
+	fieldFlag       = "--field"
+	// jsonFlag asks for the report as a JSON document.
+	jsonFlag = "--json"
+)
+
 const usage = `Usage:
   servicegraph <config.yaml> [key=value ...]             run the graph
   servicegraph --validate <config.yaml> [key=value ...]  check the graph without running it
+  servicegraph --dry-run <config.yaml> --input <file> [--answer <node>=<file> ...] [--expect <expression>]
+               [--frames <n>] [--content-type <type>] [--header <name>=<value> ...] [--field <name>=<value> ...]
+               [--json] [key=value ...]
+                                                         run one input through the graph without starting its
+                                                         source or sinks and without calling a service: every
+                                                         node that calls one is answered with the file named
+                                                         for it
   servicegraph --version                                 print the version and what the binary was built with
   servicegraph --help                                    print this text
   servicegraph --healthcheck                             probe the health endpoint of a running instance`
@@ -77,15 +110,44 @@ func main() {
 		fmt.Println(versionLine())
 		return
 	}
-	// The validate flag may come before or after the configuration file.
-	validate := false
+	// The flags may come before or after the configuration file.
+	validate, dry, dryRunOptionGiven := false, false, ""
+	var options dryRunOptions
 	args := make([]string, 0, len(os.Args))
-	for _, arg := range os.Args[1:] {
-		if arg == validateFlag {
+	for i := 1; i < len(os.Args); i++ {
+		arg := os.Args[i]
+		// A flag with a value is written --flag value or --flag=value.
+		flag, value, joined := strings.Cut(arg, "=")
+		valued := map[string]bool{inputFlag: true, answerFlag: true, expectFlag: true, framesFlag: true,
+			contentTypeFlag: true, headerFlag: true, fieldFlag: true}[flag]
+		switch {
+		case arg == validateFlag:
 			validate = true
-			continue
+		case arg == dryRunFlag:
+			dry = true
+		case arg == jsonFlag:
+			options.json, dryRunOptionGiven = true, arg
+		case valued:
+			if !joined {
+				if i+1 >= len(os.Args) {
+					fmt.Fprintf(os.Stderr, "%s needs a value\n", flag)
+					os.Exit(1)
+				}
+				i++
+				value = os.Args[i]
+			}
+			if err := options.set(flag, value); err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				os.Exit(1)
+			}
+			dryRunOptionGiven = flag
+		default:
+			args = append(args, arg)
 		}
-		args = append(args, arg)
+	}
+	if !dry && dryRunOptionGiven != "" {
+		fmt.Fprintf(os.Stderr, "%s is an option of %s\n", dryRunOptionGiven, dryRunFlag)
+		os.Exit(1)
 	}
 	if len(args) < 1 {
 		fmt.Println(usage)
@@ -100,6 +162,18 @@ func main() {
 	if validate {
 		if err := validateConfig(configPath, params, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: invalid: %v\n", configPath, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if dry {
+		// The nodes log every failed event; in a dry run a failure is in
+		// the report. LOG_LEVEL still decides when it is set.
+		if os.Getenv("LOG_LEVEL") == "" {
+			slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+		}
+		if err := dryRun(configPath, params, options, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -147,6 +221,129 @@ func validateConfig(path string, params map[string]string, out io.Writer) error 
 	fmt.Fprintf(out, "%s: valid\n", path)
 	fmt.Fprintf(out, "  source: %s\n", describeSource(graph))
 	fmt.Fprintf(out, "  flow:   %s\n", describeFlow(graph.Flow))
+	return nil
+}
+
+// dryRunOptions are the options of a dry run.
+type dryRunOptions struct {
+	dryrun.Options
+	// json: the report is written as one JSON document.
+	json bool
+}
+
+// set sets the option a flag with a value stands for.
+func (o *dryRunOptions) set(flag, value string) error {
+	// pair reads <name>=<value> into a map.
+	pair := func(into *map[string]string, what string) error {
+		name, content, ok := strings.Cut(value, "=")
+		if !ok || name == "" {
+			return fmt.Errorf("%s %q must be written <%s>=<value>", flag, value, what)
+		}
+		if *into == nil {
+			*into = map[string]string{}
+		}
+		if _, twice := (*into)[name]; twice {
+			return fmt.Errorf("%s is given twice for %q", flag, name)
+		}
+		(*into)[name] = content
+		return nil
+	}
+	switch flag {
+	case inputFlag:
+		if o.Input.File != "" {
+			return fmt.Errorf("a dry run has one input: %s is given twice", flag)
+		}
+		o.Input.File = value
+	case answerFlag:
+		return pair(&o.Answers, "node")
+	case expectFlag:
+		o.Expect = value
+	case framesFlag:
+		frames, err := strconv.Atoi(value)
+		if err != nil || frames < 1 {
+			return fmt.Errorf("%s %q must be a number of frames, 1 or more", flag, value)
+		}
+		o.Input.Frames = frames
+	case contentTypeFlag:
+		o.Input.ContentType = value
+	case headerFlag:
+		return pair(&o.Input.Headers, "name")
+	case fieldFlag:
+		return pair(&o.Input.Fields, "name")
+	}
+	return nil
+}
+
+// errDryRunFailed is what a dry run ends with when the graph failed on the
+// input, or its result is not the one expected: the report says where and
+// why.
+var errDryRunFailed = errors.New("the dry run did not pass")
+
+// dryRun runs one input through a graph, and writes what happened.
+//
+// The graph is validated first, as --validate does, with the parameter
+// overrides applied. Then the input is delivered as the source of the graph
+// would deliver it, and goes through the nodes. No source and no sink is
+// started, and no service is called: every node that calls one is pointed at
+// a stand-in on a loopback port, which answers with the file named for the
+// node (see package dryrun). The report is the trace of the input through
+// the nodes, with what every stand-in received, and the result.
+//
+// An error says that the graph is invalid, that the run could not be made,
+// or that it did not pass.
+func dryRun(graphPath string, params map[string]string, options dryRunOptions, out io.Writer) error {
+	// With --json the document is the only thing on the output.
+	text := out
+	if options.json {
+		text = io.Discard
+	}
+	graph, err := loadGraph(graphPath, params)
+	if err != nil {
+		return fmt.Errorf("%s: invalid: %w", graphPath, err)
+	}
+	if _, err := app.NewApp(*graph); err != nil {
+		return fmt.Errorf("%s: invalid: %w", graphPath, err)
+	}
+	// The run changes the graph it is given, and an application keeps what
+	// it parsed of one: the graph is read again for the run.
+	if graph, err = loadGraph(graphPath, params); err != nil {
+		return fmt.Errorf("%s: invalid: %w", graphPath, err)
+	}
+	fmt.Fprintf(text, "%s: valid\n", graphPath)
+	fmt.Fprintf(text, "  source: %s\n", describeSource(graph))
+	fmt.Fprintf(text, "  flow:   %s\n", describeFlow(graph.Flow))
+	calls, err := dryrun.Calls(graph, options.Answers)
+	if err != nil {
+		return fmt.Errorf("%s: %w", graphPath, err)
+	}
+	for _, call := range calls {
+		answer := "no answer named (" + answerFlag + " " + call.Node + "=<file>)"
+		if call.Answer != "" {
+			answer = "answered with " + call.Answer
+		}
+		fmt.Fprintf(text, "  node %q calls %s (%s): %s\n", call.Node, call.Address, call.Kind, answer)
+	}
+
+	report, err := dryrun.Run(context.Background(), graph, options.Options)
+	if err != nil {
+		return err
+	}
+	if options.json {
+		document, err := json.MarshalIndent(struct {
+			Graph string        `json:"graph"`
+			Calls []dryrun.Call `json:"calls"`
+			*dryrun.Report
+		}{graphPath, calls, report}, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, string(document))
+	} else {
+		dryrun.WriteReport(text, report)
+	}
+	if !report.Passed {
+		return errDryRunFailed
+	}
 	return nil
 }
 

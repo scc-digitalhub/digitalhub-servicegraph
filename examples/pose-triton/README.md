@@ -36,7 +36,7 @@ docker compose up -d
 
 `setup.sh` makes what is not kept in the repository:
 
-- `models/pose.onnx`: [Ultralytics YOLOv8n-pose](https://docs.ultralytics.com/tasks/pose/) (AGPL-3.0, like the YOLO models of the other examples), exported to ONNX **with non-maximum suppression inside the model** (`nms=True`). Without it the model's output is 8,400 overlapping candidates, which an expression could sort out only slowly. The export runs in the detector image of [detections_consensus](../detections_consensus/), built first if needed (about 1.5 GB).
+- `models/pose.onnx`: [Ultralytics YOLOv8n-pose](https://docs.ultralytics.com/tasks/pose/) (AGPL-3.0, like the YOLO models of the other examples), exported to ONNX **with non-maximum suppression inside the model** (`nms=True`). Without it the model's output is 8,400 overlapping candidates, which an expression could sort out only slowly. The export also sets `max_det=300`, the 300 rows the graph declares and reads: Ultralytics 8.4 exports 1,000 rows otherwise. The export runs in the detector image of [detections_consensus](../detections_consensus/), built first if needed (about 1.5 GB).
 - `go2rtc/lying-1.jpg` and `go2rtc/lying-2.jpg`: two public-domain photographs from Wikimedia Commons: [a woman in the corpse pose](https://commons.wikimedia.org/wiki/File:Helen_yoga2.jpg) (by Alintoft) and [a yoga session on the deck of the USS Theodore Roosevelt](https://commons.wikimedia.org/wiki/File:USS_Theodore_Roosevelt_operations_150920-N-CH038-050.jpg) (U.S. Navy).
 - `go2rtc/scene.mp4`: a 25-second video: the street scene of the [pipeline](../pipeline/) example (15 s, people walking), then the two photographs (5 s each).
 

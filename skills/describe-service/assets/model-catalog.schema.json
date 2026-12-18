@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/scc-digitalhub/digitalhub-servicegraph/skills/describe-service/assets/model-catalog.schema.json",
+  "title": "Service Graph model catalog",
+  "description": "For each task a graph may be asked to do, the models that do it, and for each model the ways to serve it, each with the description of the service that results. A service that does not exist yet is derived from it. No tool reads it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "tasks"
+  ],
+  "properties": {
+    "name": {
+      "description": "Identifies the catalog in the entries descriptors refer to.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "updated": {
+      "description": "The date the catalog was last revised.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/task"
+      }
+    }
+  },
+  "$defs": {
+    "task": {
+      "description": "Something a graph may be asked to do with a service.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "input",
+        "output",
+        "models"
+      ],
+      "properties": {
+        "id": {
+          "description": "Names the task: object-detection, speech-recognition.",
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "description": {
+          "description": "What the task is, in the words a request would use.",
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "description": "What the service works on.",
+          "enum": [
+            "image",
+            "video",
+            "audio",
+            "json",
+            "text"
+          ]
+        },
+        "output": {
+          "description": "What comes back, in words.",
+          "type": "string"
+        },
+        "models": {
+          "description": "The models that do the task, the one to propose first at the top.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/model"
+          }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "serving"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "description": "Where the model comes from: a page, or its address in a hub.",
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "notes": {
+          "description": "When to choose the model, and what it is weak at.",
+          "type": "string"
+        },
+        "serving": {
+          "description": "The ways to make a service of the model.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/serving"
+          }
+        }
+      }
+    },
+    "serving": {
+      "description": "One way to serve a model, and the service that results.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "platform",
+        "runtime",
+        "how",
+        "service"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "platform": {
+          "description": "Where this way applies: a developer's machine, DigitalHub, or anywhere.",
+          "enum": [
+            "local",
+            "digitalhub",
+            "any"
+          ]
+        },
+        "runtime": {
+          "description": "What serves the model: a model server (ollama, triton), a DigitalHub runtime (kubeai-text, openinference), a service to write.",
+          "type": "string",
+          "minLength": 1
+        },
+        "how": {
+          "description": "How to bring the service up, and where to read more.",
+          "type": "string",
+          "minLength": 1
+        },
+        "verified": {
+          "description": "Where and when this way was run. Absent: written from documentation; the service must be checked against its descriptor once it runs.",
+          "type": "string"
+        },
+        "service": {
+          "description": "The service that results: a service descriptor (see service.schema.json) without name, status, deployment and examples, which are given when a descriptor is made of it.",
+          "type": "object"
+        }
+      }
+    }
+  }
+}
